@@ -2387,8 +2387,8 @@ fn source_badge(source: DetectionSource, theme: &Theme) -> (&'static str, Color)
 fn token_context_style(tokens: &TokenUsage, theme: &Theme) -> Style {
     match tokens.effective_context_percent() {
         Some(pct) if pct >= 85 => Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
-        Some(pct) if pct >= 60 => Style::default().fg(theme.wait),
-        _ => Style::default().fg(theme.idle),
+        Some(pct) if pct >= 60 => Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+        _ => Style::default().fg(theme.accent),
     }
 }
 
@@ -2404,7 +2404,8 @@ fn build_preview_token_footer(
 
     let inner_budget = max_width.saturating_sub(2); // leading + trailing space
     let fitted = truncate_to_width(&summary, inner_budget);
-    let ctx_style = token_context_style(tokens, theme);
+    let ctx_style = token_context_style(tokens, theme).add_modifier(Modifier::BOLD);
+    let metric_style = Style::default().fg(theme.text).add_modifier(Modifier::BOLD);
 
     let mut spans = vec![Span::raw(" ")];
     let mut parts = fitted.split(" · ");
@@ -2412,15 +2413,12 @@ fn build_preview_token_footer(
         let first_style = if first.starts_with("ctx ") {
             ctx_style
         } else {
-            Style::default().fg(theme.text)
+            metric_style
         };
         spans.push(Span::styled(first.to_string(), first_style));
         for rest in parts {
             spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
-            spans.push(Span::styled(
-                rest.to_string(),
-                Style::default().fg(theme.text),
-            ));
+            spans.push(Span::styled(rest.to_string(), metric_style));
         }
     }
     spans.push(Span::raw(" "));
@@ -2561,6 +2559,7 @@ fn is_detail_decoration_char(ch: char) -> bool {
             | '○'
             | '■'
             | '□'
+            | '⬝'
             | '◆'
             | '◇'
             | '☤'
