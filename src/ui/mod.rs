@@ -1,0 +1,599 @@
+pub mod app;
+pub mod keymap;
+pub mod render;
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Stdout, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossterm::event::{self, Event};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+use tracing_subscriber::EnvFilter;
+
+use crate::actions::{
+    copy_to_clipboard, format_pane_locator, jump_to_local_pane, osc52_clipboard_sequence,
+    send_prompt, send_quick_key, QuickKey,
+};
+use crate::config::{log_path, Config};
+use crate::model::TrackedPane;
+use crate::state::{Notifier, TerminalAlert};
+use crate::supervisor::{Supervisor, SupervisorHandle};
+use crate::ui::app::{AppState, InputMode};
+use crate::ui::keymap::{map_key_event, UiCommand};
+
+const UI_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+struct ActionFeedback {
+    message: String,
+    is_error: bool,
+    trigger_refresh: bool,
+    terminal_alert: Option<TerminalAlert>,
+}
+
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<(Terminal<CrosstermBackend<Stdout>>, Self)> {
+        enable_raw_mode().context("failed to enable terminal raw mode")?;
+        let guard = Self;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
+        Ok((terminal, guard))
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = stdout.flush();
+}
+
+fn install_panic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
+}
+
+fn init_file_tracing() {
+    let path = log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .with_ansi(false)
+        .with_writer(file)
+        .try_init();
+}
+
+fn spawn_input_reader(
+    stop: Arc<AtomicBool>,
+) -> (mpsc::UnboundedReceiver<Event>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let handle = std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match event::poll(INPUT_POLL_INTERVAL) {
+                Ok(true) => match event::read() {
+                    Ok(ev) => {
+                        if tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                Ok(false) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    (rx, handle)
+}
+
+fn write_terminal_alert(terminal: &mut Terminal<CrosstermBackend<Stdout>>, alert: &TerminalAlert) {
+    let seq = alert.to_escape_sequence();
+    let writer = terminal.backend_mut();
+    let _ = writer.write_all(seq.as_bytes());
+    let _ = writer.flush();
+}
+
+#[cfg(unix)]
+async fn wait_for_termination_signal(
+    sigterm: &mut tokio::signal::unix::Signal,
+    sighup: &mut tokio::signal::unix::Signal,
+) {
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = sighup.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_termination_signal() {
+    std::future::pending::<()>().await;
+}
+
+pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
+    init_file_tracing();
+    install_panic_hook();
+
+    let (mut terminal, _guard) = TerminalGuard::enter()?;
+    terminal.clear().context("failed to clear terminal")?;
+
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("failed to register SIGTERM handler")?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("failed to register SIGHUP handler")?;
+
+    let mut supervisor = Supervisor::spawn(config.clone(), extra_hosts);
+    let mut notifier = Notifier::new(config.notifications.clone());
+
+    let mut app = AppState::new();
+    app.update_snapshot(supervisor.snapshot_rx.borrow().clone());
+
+    let stop_input = Arc::new(AtomicBool::new(false));
+    let (mut input_rx, input_thread) = spawn_input_reader(Arc::clone(&stop_input));
+    let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionFeedback>();
+    let mut ui_tick = tokio::time::interval(UI_TICK_INTERVAL);
+    ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let config = Arc::new(config);
+    let mut needs_redraw = true;
+    let mut loop_result: Result<()> = Ok(());
+
+    loop {
+        if needs_redraw {
+            let now = Instant::now();
+            app.clear_expired_toast(now);
+            if let Err(err) = terminal
+                .draw(|frame| render::draw(frame, &mut app, now))
+                .context("failed to draw TUI frame")
+            {
+                loop_result = Err(err);
+                break;
+            }
+            needs_redraw = false;
+        }
+
+        #[cfg(unix)]
+        let term_fut = wait_for_termination_signal(&mut sigterm, &mut sighup);
+        #[cfg(not(unix))]
+        let term_fut = wait_for_termination_signal();
+
+        tokio::select! {
+            biased;
+            _ = term_fut => {
+                break;
+            }
+            maybe_event = input_rx.recv() => {
+                let Some(ev) = maybe_event else {
+                    break;
+                };
+                match ev {
+                    Event::Key(key) => {
+                        let cmd = map_key_event(app.mode, key);
+                        if handle_command(
+                            cmd,
+                            &mut app,
+                            &supervisor,
+                            &config,
+                            &action_tx,
+                        ) {
+                            break;
+                        }
+                        needs_redraw = true;
+                    }
+                    Event::Resize(_, _) => {
+                        needs_redraw = true;
+                    }
+                    _ => {}
+                }
+            }
+            changed = supervisor.snapshot_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let snapshot = supervisor.snapshot_rx.borrow_and_update().clone();
+                app.update_snapshot(snapshot);
+                needs_redraw = true;
+            }
+            maybe_sup_event = supervisor.events_rx.recv() => {
+                if let Some(sup_event) = maybe_sup_event {
+                    if let Some(alert) = notifier.notify_event(&sup_event, &app.snapshot) {
+                        write_terminal_alert(&mut terminal, &alert);
+                    }
+                }
+            }
+            maybe_feedback = action_rx.recv() => {
+                if let Some(feedback) = maybe_feedback {
+                    if let Some(alert) = &feedback.terminal_alert {
+                        write_terminal_alert(&mut terminal, alert);
+                    }
+                    app.set_toast(feedback.message, feedback.is_error, Instant::now());
+                    if feedback.trigger_refresh {
+                        supervisor.refresh_now();
+                    }
+                    needs_redraw = true;
+                }
+            }
+            _ = ui_tick.tick() => {
+                needs_redraw = true;
+            }
+        }
+    }
+
+    stop_input.store(true, Ordering::Relaxed);
+    supervisor.shutdown();
+    let _ = input_thread.join();
+    loop_result
+}
+
+/// Applies a single `UiCommand`. Returns `true` if the application should quit.
+fn handle_command(
+    cmd: UiCommand,
+    app: &mut AppState,
+    supervisor: &SupervisorHandle,
+    config: &Arc<Config>,
+    action_tx: &mpsc::UnboundedSender<ActionFeedback>,
+) -> bool {
+    match cmd {
+        UiCommand::None => false,
+        UiCommand::Quit => true,
+        UiCommand::SelectNext => {
+            if let Some(key) = app.select_next() {
+                if let Some(ack_key) = app.unacked_done_key(&key) {
+                    supervisor.acknowledge(&ack_key);
+                }
+            }
+            false
+        }
+        UiCommand::SelectPrev => {
+            if let Some(key) = app.select_prev() {
+                if let Some(ack_key) = app.unacked_done_key(&key) {
+                    supervisor.acknowledge(&ack_key);
+                }
+            }
+            false
+        }
+        UiCommand::SelectNextAttention => {
+            if let Some(key) = app.select_next_attention() {
+                if let Some(ack_key) = app.unacked_done_key(&key) {
+                    supervisor.acknowledge(&ack_key);
+                }
+            } else {
+                app.set_toast("No panes currently need attention", false, Instant::now());
+            }
+            false
+        }
+        UiCommand::ScrollPreviewUp(n) => {
+            app.scroll_preview_up(n);
+            false
+        }
+        UiCommand::ScrollPreviewDown(n) => {
+            app.scroll_preview_down(n);
+            false
+        }
+        UiCommand::SnapPreviewBottom => {
+            app.snap_preview_bottom();
+            false
+        }
+        UiCommand::EnterCompose => {
+            if !app.enter_compose() {
+                app.set_toast("No pane selected", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::EnterQuickAction => {
+            if !app.enter_quick_action() {
+                app.set_toast("No pane selected", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::CancelModal => {
+            app.cancel_modal();
+            false
+        }
+        UiCommand::ToggleHelp => {
+            app.mode = if app.mode == InputMode::Help {
+                InputMode::Browse
+            } else {
+                InputMode::Help
+            };
+            false
+        }
+        UiCommand::CycleFilter => {
+            app.cycle_filter();
+            false
+        }
+        UiCommand::ToggleSort => {
+            app.toggle_sort();
+            false
+        }
+        UiCommand::ForceRefresh => {
+            supervisor.refresh_now();
+            app.set_toast("Refreshing all hosts...", false, Instant::now());
+            false
+        }
+        UiCommand::JumpLocal => {
+            let Some(pane) = app.selected_pane().cloned() else {
+                app.set_toast("No pane selected", true, Instant::now());
+                return false;
+            };
+            if pane.key.host != "local" {
+                app.set_toast(
+                    format!(
+                        "Jump is local-only; press [c] to copy locator for {}",
+                        pane.key.host
+                    ),
+                    true,
+                    Instant::now(),
+                );
+                return false;
+            }
+            spawn_jump_local(pane, action_tx.clone());
+            false
+        }
+        UiCommand::CopyLocator => {
+            let Some(pane) = app.selected_pane().cloned() else {
+                app.set_toast("No pane selected", true, Instant::now());
+                return false;
+            };
+            let ssh_target = app.ssh_target_for(&pane.key.host).map(ToString::to_string);
+            spawn_copy_locator(pane, ssh_target, action_tx.clone());
+            false
+        }
+        UiCommand::SendQuickKey(quick_key) => {
+            let Some(pane) = app.modal_target_pane().cloned() else {
+                app.cancel_modal();
+                app.set_toast("Target pane closed; action cancelled", true, Instant::now());
+                return false;
+            };
+            app.cancel_modal();
+            spawn_send_quick_key(
+                pane,
+                quick_key,
+                supervisor,
+                Arc::clone(config),
+                action_tx.clone(),
+            );
+            false
+        }
+        UiCommand::ComposeChar(ch) => {
+            app.composer_insert_char(ch);
+            false
+        }
+        UiCommand::ComposeNewline => {
+            app.composer_insert_newline();
+            false
+        }
+        UiCommand::ComposeBackspace => {
+            app.composer_backspace();
+            false
+        }
+        UiCommand::ComposeDelete => {
+            app.composer_delete();
+            false
+        }
+        UiCommand::ComposeLeft => {
+            app.composer_move_left();
+            false
+        }
+        UiCommand::ComposeRight => {
+            app.composer_move_right();
+            false
+        }
+        UiCommand::ComposeUp => {
+            app.composer_move_up();
+            false
+        }
+        UiCommand::ComposeDown => {
+            app.composer_move_down();
+            false
+        }
+        UiCommand::ComposeHome => {
+            app.composer_move_home();
+            false
+        }
+        UiCommand::ComposeEnd => {
+            app.composer_move_end();
+            false
+        }
+        UiCommand::ComposeSubmit => {
+            let Some(pane) = app.modal_target_pane().cloned() else {
+                app.cancel_modal();
+                app.set_toast("Target pane closed; action cancelled", true, Instant::now());
+                return false;
+            };
+            let text = app.composer_text();
+            if text.trim().is_empty() {
+                app.set_toast("Prompt is empty", true, Instant::now());
+                return false;
+            }
+            app.cancel_modal();
+            spawn_send_prompt(
+                pane,
+                text,
+                supervisor,
+                Arc::clone(config),
+                action_tx.clone(),
+            );
+            false
+        }
+    }
+}
+
+fn spawn_send_quick_key(
+    pane: TrackedPane,
+    quick_key: QuickKey,
+    supervisor: &SupervisorHandle,
+    config: Arc<Config>,
+    action_tx: mpsc::UnboundedSender<ActionFeedback>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = action_tx.send(ActionFeedback {
+            message: format!("Host '{}' is unavailable", pane.key.host),
+            is_error: true,
+            trigger_refresh: false,
+            terminal_alert: None,
+        });
+        return;
+    };
+
+    tokio::spawn(async move {
+        let label = quick_key.display_label();
+        let target = pane.key.to_string();
+        match send_quick_key(transport.as_ref(), &pane.key.pane_id, quick_key, &config).await {
+            Ok(_) => {
+                debug!(target = %target, key = %label, "sent quick key");
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Sent '{label}' to {target}"),
+                    is_error: false,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+            Err(err) => {
+                warn!(target = %target, key = %label, error = %err, "failed to send quick key");
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Send failed ({target}): {err}"),
+                    is_error: true,
+                    trigger_refresh: false,
+                    terminal_alert: None,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_send_prompt(
+    pane: TrackedPane,
+    text: String,
+    supervisor: &SupervisorHandle,
+    config: Arc<Config>,
+    action_tx: mpsc::UnboundedSender<ActionFeedback>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = action_tx.send(ActionFeedback {
+            message: format!("Host '{}' is unavailable", pane.key.host),
+            is_error: true,
+            trigger_refresh: false,
+            terminal_alert: None,
+        });
+        return;
+    };
+
+    tokio::spawn(async move {
+        let target = pane.key.to_string();
+        match send_prompt(transport.as_ref(), &pane.key.pane_id, &text, &config).await {
+            Ok(_) => {
+                debug!(target = %target, "sent prompt");
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Sent prompt to {target}"),
+                    is_error: false,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+            Err(err) => {
+                warn!(target = %target, error = %err, "failed to send prompt");
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Prompt failed ({target}): {err}"),
+                    is_error: true,
+                    trigger_refresh: false,
+                    terminal_alert: None,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_jump_local(pane: TrackedPane, action_tx: mpsc::UnboundedSender<ActionFeedback>) {
+    tokio::spawn(async move {
+        let target = format!(
+            "{}:{}.{} ({})",
+            pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index, pane.raw.pane_id
+        );
+        match jump_to_local_pane(
+            &pane.raw.session_name,
+            pane.raw.window_index,
+            &pane.raw.pane_id,
+        )
+        .await
+        {
+            Ok(()) => {
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Jumped to {target}"),
+                    is_error: false,
+                    trigger_refresh: false,
+                    terminal_alert: None,
+                });
+            }
+            Err(err) => {
+                let _ = action_tx.send(ActionFeedback {
+                    message: err.to_string(),
+                    is_error: true,
+                    trigger_refresh: false,
+                    terminal_alert: None,
+                });
+            }
+        }
+    });
+}
+
+fn spawn_copy_locator(
+    pane: TrackedPane,
+    ssh_target: Option<String>,
+    action_tx: mpsc::UnboundedSender<ActionFeedback>,
+) {
+    tokio::spawn(async move {
+        let locator = format_pane_locator(&pane, ssh_target.as_deref());
+        let target = pane.key.to_string();
+        match copy_to_clipboard(&locator).await {
+            Ok(()) => {
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Copied locator for {target}"),
+                    is_error: false,
+                    trigger_refresh: false,
+                    terminal_alert: None,
+                });
+            }
+            Err(_) => {
+                let osc52 = osc52_clipboard_sequence(&locator);
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Copied locator for {target} (OSC 52)"),
+                    is_error: false,
+                    trigger_refresh: false,
+                    terminal_alert: Some(TerminalAlert::Osc52(osc52)),
+                });
+            }
+        }
+    });
+}

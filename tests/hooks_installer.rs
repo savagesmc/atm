@@ -1,0 +1,819 @@
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use atm::config::{Config, HostConfig};
+use atm::detector::detect_pane;
+use atm::hooks::templates::{
+    clear_hook_command, hook_command, is_atm_managed_standalone, merge_hermes_yaml,
+    merge_json_hooks, opencode_plugin_source, pi_extension_source, HERMES_BEGIN_MARKER,
+    HERMES_END_MARKER, HOOK_COMMAND_MARKER, STANDALONE_FILE_MARKER,
+};
+use atm::hooks::{
+    apply_local_hooks_in_home, build_remote_read_script, build_remote_write_script,
+    parse_remote_read_output, plan_remote_actions, resolve_remote_transport, HookActionKind,
+    HookAgent, InstallOptions,
+};
+use atm::model::{AgentKind, AgentState, DetectionSource, RawPane, WaitKind};
+use chrono::Utc;
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+fn find_backups_in_dir(dir: &Path, base_name: &str) -> Vec<String> {
+    let prefix = format!("{base_name}.bak.");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            found.push(name);
+        }
+    }
+    found.sort();
+    found
+}
+
+fn run_posix_script_with_home(home: &Path, script: &str) -> String {
+    let mut child = Command::new("sh")
+        .arg("-s")
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sh");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(script.as_bytes())
+        .expect("write script");
+
+    let output = child.wait_with_output().expect("wait sh");
+    assert!(
+        output.status.success(),
+        "sh script failed: status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("utf-8 stdout")
+}
+
+#[test]
+fn claude_codex_agy_json_round_trip_merge_idempotent_and_uninstall() {
+    let cases = [
+        (
+            HookAgent::Claude,
+            vec![
+                "UserPromptSubmit",
+                "PermissionRequest",
+                "Stop",
+                "StopFailure",
+                "SessionEnd",
+            ],
+        ),
+        (
+            HookAgent::Codex,
+            vec![
+                "UserPromptSubmit",
+                "PermissionRequest",
+                "Stop",
+                "Interrupt",
+                "SessionEnd",
+            ],
+        ),
+        (HookAgent::Agy, vec!["PreInvocation", "Stop"]),
+    ];
+
+    for (agent, expected_events) in cases {
+        // 1. Fresh install
+        let fresh = merge_json_hooks(None, agent, false)
+            .expect("fresh install")
+            .expect("fresh output");
+        let fresh_json: Value = serde_json::from_str(&fresh).expect("valid fresh json");
+        let hooks_obj = fresh_json["hooks"].as_object().expect("hooks object");
+        for ev in &expected_events {
+            assert!(
+                hooks_obj.contains_key(*ev),
+                "{agent}: missing expected event {ev}"
+            );
+        }
+        assert_eq!(
+            count_occurrences(&fresh, HOOK_COMMAND_MARKER),
+            expected_events.len(),
+            "{agent}: expected one atm-hook per event"
+        );
+
+        // Fresh idempotency
+        assert!(
+            merge_json_hooks(Some(&fresh), agent, false)
+                .expect("fresh re-install")
+                .is_none(),
+            "{agent}: fresh re-install must be unchanged"
+        );
+
+        // 2. Merge into existing file with unrelated settings and existing user hooks
+        let existing = serde_json::json!({
+            "theme": "solarized",
+            "permissions": {
+                "allow": ["Read"]
+            },
+            "hooks": {
+                "Stop": [
+                    {
+                        "matcher": "custom",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "echo user-stop-hook"
+                            }
+                        ]
+                    }
+                ],
+                "Notification": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": "notify-send done"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let existing_str = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&existing).expect("serialize existing")
+        );
+
+        let merged = merge_json_hooks(Some(&existing_str), agent, false)
+            .expect("merge into existing")
+            .expect("merged output");
+        let merged_json: Value = serde_json::from_str(&merged).expect("valid merged json");
+
+        assert_eq!(merged_json["theme"], "solarized");
+        assert_eq!(merged_json["permissions"]["allow"][0], "Read");
+        assert_eq!(
+            merged_json["hooks"]["Notification"][0]["hooks"][0]["command"],
+            "notify-send done"
+        );
+
+        let stop_entries = merged_json["hooks"]["Stop"].as_array().expect("Stop array");
+        assert_eq!(stop_entries.len(), 2, "{agent}: user + atm Stop entries");
+        assert_eq!(
+            stop_entries[0]["hooks"][0]["command"], "echo user-stop-hook",
+            "{agent}: user Stop hook must be preserved"
+        );
+        assert!(
+            stop_entries[1]["hooks"][0]["command"]
+                .as_str()
+                .expect("atm Stop cmd")
+                .contains(HOOK_COMMAND_MARKER),
+            "{agent}: atm Stop hook appended"
+        );
+
+        // 3. Idempotent re-install
+        let second = merge_json_hooks(Some(&merged), agent, false).expect("second install");
+        assert!(
+            second.is_none(),
+            "{agent}: second install must return None (Unchanged)"
+        );
+
+        // 4. Uninstall cleanly restores original user hooks and removes all atm hooks
+        let uninstalled = merge_json_hooks(Some(&merged), agent, true)
+            .expect("uninstall")
+            .expect("uninstall output");
+        assert!(
+            !uninstalled.contains(HOOK_COMMAND_MARKER),
+            "{agent}: uninstall must remove all atm-hook entries"
+        );
+        let restored_json: Value =
+            serde_json::from_str(&uninstalled).expect("valid uninstalled json");
+        assert_eq!(
+            restored_json, existing,
+            "{agent}: uninstall must exactly restore original user config"
+        );
+
+        // 5. Idempotent re-uninstall
+        assert!(
+            merge_json_hooks(Some(&uninstalled), agent, true)
+                .expect("second uninstall")
+                .is_none(),
+            "{agent}: second uninstall must be Unchanged"
+        );
+    }
+}
+
+#[test]
+fn agy_hooks_explicitly_omit_pre_tool_use() {
+    let rendered = merge_json_hooks(None, HookAgent::Agy, false)
+        .expect("agy hooks")
+        .expect("agy output");
+    let parsed: Value = serde_json::from_str(&rendered).expect("valid json");
+    let hooks = parsed["hooks"].as_object().expect("hooks object");
+
+    assert!(hooks.contains_key("PreInvocation"));
+    assert!(hooks.contains_key("Stop"));
+    assert!(
+        !hooks.contains_key("PreToolUse"),
+        "agy must never install a PreToolUse hook"
+    );
+    assert_eq!(hooks.len(), 2);
+}
+
+#[test]
+fn hermes_yaml_fresh_merge_comments_colliding_key_idempotent_and_uninstall() {
+    // 1. Fresh install
+    let fresh = merge_hermes_yaml(None, false)
+        .expect("fresh hermes")
+        .expect("fresh output");
+    assert!(fresh.contains("hooks:\n"));
+    assert!(fresh.contains(HERMES_BEGIN_MARKER));
+    assert!(fresh.contains(HERMES_END_MARKER));
+    for event in [
+        "pre_llm_call",
+        "pre_approval_request",
+        "on_human_input_request",
+        "on_human_input_resolved",
+        "on_session_prompt_settled",
+        "agent_loop_stopped",
+        "api_request_error",
+        "on_session_end",
+    ] {
+        assert!(
+            fresh.contains(&format!("{event}:")),
+            "missing event {event}"
+        );
+    }
+    assert_eq!(count_occurrences(&fresh, HOOK_COMMAND_MARKER), 8);
+    assert!(
+        merge_hermes_yaml(Some(&fresh), false)
+            .expect("fresh re-install")
+            .is_none(),
+        "fresh hermes re-install must be unchanged"
+    );
+
+    // 2. Existing file without hooks section, preserving comments and formatting
+    let without_hooks = "# User Hermes configuration\nmodel: claude-sonnet\n# Keep this comment\ntemperature: 0.2\n";
+    let installed_no_hooks = merge_hermes_yaml(Some(without_hooks), false)
+        .expect("install without hooks")
+        .expect("updated yaml");
+    assert!(installed_no_hooks.starts_with(without_hooks));
+    assert!(installed_no_hooks.contains(HERMES_BEGIN_MARKER));
+    assert!(
+        merge_hermes_yaml(Some(&installed_no_hooks), false)
+            .expect("reinstall without hooks")
+            .is_none(),
+        "reinstall must be idempotent"
+    );
+    let uninstalled_no_hooks = merge_hermes_yaml(Some(&installed_no_hooks), true)
+        .expect("uninstall without hooks")
+        .expect("restored yaml");
+    assert_eq!(
+        uninstalled_no_hooks, without_hooks,
+        "uninstall must restore original YAML byte-for-byte"
+    );
+
+    // 3. Existing file WITH hooks section, comments, another hook, AND a colliding event key
+    let with_existing_hooks = concat!(
+        "# Hermes config header\n",
+        "model: gpt-5\n",
+        "\n",
+        "hooks:\n",
+        "  # User custom hooks\n",
+        "  custom_event:\n",
+        "    - 'echo custom'\n",
+        "  pre_llm_call:\n",
+        "    - 'echo user-pre-llm'\n",
+        "\n",
+        "# Trailing section\n",
+        "logging:\n",
+        "  level: info\n",
+    );
+
+    let merged = merge_hermes_yaml(Some(with_existing_hooks), false)
+        .expect("merge into existing hooks")
+        .expect("merged yaml");
+    assert!(merged.contains("# Hermes config header"));
+    assert!(merged.contains("# User custom hooks"));
+    assert!(merged.contains("custom_event:\n    - 'echo custom'"));
+    assert!(merged.contains("echo user-pre-llm"));
+    assert!(merged.contains("# Trailing section\nlogging:\n  level: info\n"));
+    assert_eq!(
+        count_occurrences(&merged, "  pre_llm_call:"),
+        1,
+        "must not emit duplicate pre_llm_call YAML key"
+    );
+    assert_eq!(
+        count_occurrences(&merged, HOOK_COMMAND_MARKER),
+        8,
+        "all 8 hermes hook commands must be present"
+    );
+
+    // Idempotent re-install
+    assert!(
+        merge_hermes_yaml(Some(&merged), false)
+            .expect("idempotent hermes merge")
+            .is_none(),
+        "second merge must be unchanged"
+    );
+
+    // Uninstall restores original byte-for-byte
+    let restored = merge_hermes_yaml(Some(&merged), true)
+        .expect("uninstall hermes")
+        .expect("restored yaml");
+    assert_eq!(
+        restored, with_existing_hooks,
+        "uninstall must preserve user hooks, comments, and formatting verbatim"
+    );
+    assert!(merge_hermes_yaml(Some(&restored), true)
+        .expect("second uninstall")
+        .is_none());
+}
+
+#[test]
+fn standalone_pi_and_opencode_templates_have_marker_and_safe_spawn_sync() {
+    let pi_src = pi_extension_source();
+    assert!(pi_src.starts_with(STANDALONE_FILE_MARKER));
+    assert!(is_atm_managed_standalone(pi_src));
+    assert!(pi_src.contains("spawnSync("));
+    assert!(pi_src.contains("process.env.TMUX_PANE"));
+    for ev in [
+        "agent_start",
+        "agent_settled",
+        "ui_prompt_start",
+        "ui_prompt_end",
+        "session_shutdown",
+    ] {
+        assert!(pi_src.contains(ev), "pi extension missing {ev}");
+    }
+
+    let oc_src = opencode_plugin_source();
+    assert!(oc_src.starts_with(STANDALONE_FILE_MARKER));
+    assert!(is_atm_managed_standalone(oc_src));
+    assert!(oc_src.contains("spawnSync("));
+    assert!(oc_src.contains("process.env.TMUX_PANE"));
+    assert!(oc_src.contains("clearAtmState"));
+    assert!(oc_src.contains(r#"process.once("exit""#));
+    assert!(oc_src.contains(r#"/[\t\r\n]+/g"#));
+    for ev in [
+        "session.status",
+        "session.error",
+        "permission.asked",
+        "session.deleted",
+        "server.instance.disposed",
+    ] {
+        assert!(oc_src.contains(ev), "opencode plugin missing {ev}");
+    }
+}
+
+#[test]
+fn local_install_dry_run_backups_idempotency_and_uninstall_for_all_six_agents() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path();
+
+    // Seed pre-existing user files for claude and hermes to verify backups & preservation.
+    let claude_path = home.join(HookAgent::Claude.relative_target_path());
+    fs::create_dir_all(claude_path.parent().expect("claude dir")).expect("mkdir claude");
+    let initial_claude = "{\n  \"theme\": \"dark\",\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"echo keep-me\"\n          }\n        ]\n      }\n    ]\n  }\n}\n";
+    fs::write(&claude_path, initial_claude).expect("write initial claude");
+
+    let hermes_path = home.join(HookAgent::Hermes.relative_target_path());
+    fs::create_dir_all(hermes_path.parent().expect("hermes dir")).expect("mkdir hermes");
+    let initial_hermes = "# keep comment\nmodel: test\n";
+    fs::write(&hermes_path, initial_hermes).expect("write initial hermes");
+
+    // 1. Auto-detect without --all only targets detected agents (claude & hermes).
+    let auto_dry_opts = InstallOptions {
+        agents: Vec::new(),
+        host: None,
+        dry_run: true,
+        uninstall: false,
+        all: false,
+    };
+    let auto_dry = apply_local_hooks_in_home(home, &auto_dry_opts).expect("auto dry run");
+    assert_eq!(auto_dry.len(), 6);
+    for summary in &auto_dry {
+        match summary.agent {
+            HookAgent::Claude | HookAgent::Hermes => {
+                assert_eq!(summary.action, HookActionKind::Update);
+                assert!(summary.preview.is_some());
+            }
+            _ => {
+                assert_eq!(summary.action, HookActionKind::SkipNotInstalled);
+            }
+        }
+    }
+
+    // 2. Dry-run with --all makes ZERO filesystem writes (no new dirs, no backups, no edits).
+    let all_dry_opts = InstallOptions {
+        agents: Vec::new(),
+        host: None,
+        dry_run: true,
+        uninstall: false,
+        all: true,
+    };
+    let dry_summaries = apply_local_hooks_in_home(home, &all_dry_opts).expect("all dry run");
+    assert_eq!(dry_summaries.len(), 6);
+    assert_eq!(
+        fs::read_to_string(&claude_path).expect("read claude"),
+        initial_claude
+    );
+    assert_eq!(
+        fs::read_to_string(&hermes_path).expect("read hermes"),
+        initial_hermes
+    );
+    assert!(find_backups_in_dir(claude_path.parent().unwrap(), "settings.json").is_empty());
+    assert!(!home.join(HookAgent::Codex.relative_target_path()).exists());
+    assert!(!home.join(HookAgent::Pi.relative_target_path()).exists());
+    assert!(!home
+        .join(HookAgent::OpenCode.relative_target_path())
+        .exists());
+    assert!(!home.join(HookAgent::Agy.relative_target_path()).exists());
+
+    // 3. Real install with --all writes all 6 agents and creates backups for pre-existing files.
+    let all_install_opts = InstallOptions {
+        agents: Vec::new(),
+        host: None,
+        dry_run: false,
+        uninstall: false,
+        all: true,
+    };
+    let install_summaries =
+        apply_local_hooks_in_home(home, &all_install_opts).expect("install all");
+    assert_eq!(install_summaries.len(), 6);
+    for summary in &install_summaries {
+        match summary.agent {
+            HookAgent::Claude | HookAgent::Hermes => {
+                assert_eq!(summary.action, HookActionKind::Update);
+                let bak = summary
+                    .backup_path
+                    .as_deref()
+                    .expect("backup created for pre-existing file");
+                assert!(Path::new(bak).exists(), "backup file must exist on disk");
+            }
+            _ => {
+                assert_eq!(summary.action, HookActionKind::Create);
+                assert!(summary.backup_path.is_none());
+            }
+        }
+        assert!(
+            home.join(summary.agent.relative_target_path()).exists(),
+            "target file must exist for {}",
+            summary.agent
+        );
+    }
+
+    // Verify original contents were backed up faithfully.
+    let claude_backups = find_backups_in_dir(claude_path.parent().unwrap(), "settings.json");
+    assert_eq!(claude_backups.len(), 1);
+    assert_eq!(
+        fs::read_to_string(claude_path.parent().unwrap().join(&claude_backups[0]))
+            .expect("read claude backup"),
+        initial_claude
+    );
+
+    // 4. Second install is 100% idempotent (all Unchanged, zero new backups).
+    let second_summaries =
+        apply_local_hooks_in_home(home, &all_install_opts).expect("second install");
+    for summary in &second_summaries {
+        assert_eq!(
+            summary.action,
+            HookActionKind::Unchanged,
+            "second install must be Unchanged for {}",
+            summary.agent
+        );
+        assert!(summary.backup_path.is_none());
+    }
+    assert_eq!(
+        find_backups_in_dir(claude_path.parent().unwrap(), "settings.json").len(),
+        1,
+        "idempotent re-install must not create extra backups"
+    );
+
+    // 5. Uninstall removes atm entries and standalone files, preserving user hooks.
+    let uninstall_opts = InstallOptions {
+        agents: Vec::new(),
+        host: None,
+        dry_run: false,
+        uninstall: true,
+        all: true,
+    };
+    let uninstall_summaries =
+        apply_local_hooks_in_home(home, &uninstall_opts).expect("uninstall all");
+    for summary in &uninstall_summaries {
+        assert_eq!(
+            summary.action,
+            HookActionKind::Remove,
+            "uninstall should remove hooks for {}",
+            summary.agent
+        );
+    }
+
+    assert!(!home.join(HookAgent::Pi.relative_target_path()).exists());
+    assert!(!home
+        .join(HookAgent::OpenCode.relative_target_path())
+        .exists());
+    assert_eq!(
+        fs::read_to_string(&hermes_path).expect("read restored hermes"),
+        initial_hermes
+    );
+    let restored_claude: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_path).expect("read restored claude"))
+            .expect("parse restored claude");
+    let expected_claude: Value = serde_json::from_str(initial_claude).expect("parse initial");
+    assert_eq!(restored_claude, expected_claude);
+
+    // 6. Second uninstall is 100% idempotent.
+    let second_uninstall =
+        apply_local_hooks_in_home(home, &uninstall_opts).expect("second uninstall");
+    for summary in &second_uninstall {
+        assert_eq!(
+            summary.action,
+            HookActionKind::Unchanged,
+            "second uninstall must be Unchanged for {}",
+            summary.agent
+        );
+    }
+}
+
+#[test]
+fn uninstall_refuses_to_delete_unmanaged_pi_and_opencode_files() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path();
+
+    let pi_path = home.join(HookAgent::Pi.relative_target_path());
+    fs::create_dir_all(pi_path.parent().unwrap()).expect("mkdir pi");
+    let user_pi = "// custom user extension\nexport default function() {}\n";
+    fs::write(&pi_path, user_pi).expect("write user pi");
+
+    let oc_path = home.join(HookAgent::OpenCode.relative_target_path());
+    fs::create_dir_all(oc_path.parent().unwrap()).expect("mkdir opencode");
+    let user_oc = "// custom opencode plugin\nexport default async function() { return {}; }\n";
+    fs::write(&oc_path, user_oc).expect("write user opencode");
+
+    let opts = InstallOptions {
+        agents: vec![HookAgent::Pi, HookAgent::OpenCode],
+        host: None,
+        dry_run: false,
+        uninstall: true,
+        all: false,
+    };
+
+    let summaries = apply_local_hooks_in_home(home, &opts).expect("uninstall unmanaged");
+    assert_eq!(summaries.len(), 2);
+    for summary in &summaries {
+        assert_eq!(summary.action, HookActionKind::Unchanged);
+        assert!(
+            summary
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains(STANDALONE_FILE_MARKER)),
+            "expected note explaining missing marker, got {:?}",
+            summary.note
+        );
+    }
+
+    assert_eq!(fs::read_to_string(&pi_path).expect("pi preserved"), user_pi);
+    assert_eq!(
+        fs::read_to_string(&oc_path).expect("opencode preserved"),
+        user_oc
+    );
+}
+
+#[test]
+fn remote_read_and_write_scripts_execute_cleanly_in_posix_sh() {
+    let temp = TempDir::new().expect("tempdir");
+    let remote_home = temp.path();
+
+    // Seed an existing remote claude settings file to test backup + merge over remote shell.
+    let claude_path = remote_home.join(HookAgent::Claude.relative_target_path());
+    fs::create_dir_all(claude_path.parent().unwrap()).expect("mkdir remote claude");
+    let initial_claude = "{\n  \"model\": \"opus\",\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"echo remote-user-hook\"\n          }\n        ]\n      }\n    ]\n  }\n}\n";
+    fs::write(&claude_path, initial_claude).expect("write initial remote claude");
+
+    let agents = HookAgent::all();
+    let sentinel = "__ATM_TEST_REMOTE_HOOKS__";
+
+    // Round-trip 1: read remote files via POSIX sh
+    let read_script = build_remote_read_script(sentinel, agents);
+    let read_out = run_posix_script_with_home(remote_home, &read_script);
+    let snapshot = parse_remote_read_output(sentinel, &read_out).expect("parse remote snapshot");
+
+    assert_eq!(snapshot.remote_home, remote_home.display().to_string());
+    assert!(snapshot.agents[&HookAgent::Claude].detected);
+    assert_eq!(
+        snapshot.agents[&HookAgent::Claude].existing.as_deref(),
+        Some(initial_claude)
+    );
+    assert!(!snapshot.agents[&HookAgent::Pi].detected);
+    assert!(snapshot.agents[&HookAgent::Pi].existing.is_none());
+
+    // Compute plans locally in Rust (with all=true)
+    let ts = 1_700_000_123;
+    let (summaries, mutations) =
+        plan_remote_actions(&snapshot, agents, true, false, false, ts).expect("plan remote");
+    assert_eq!(summaries.len(), 6);
+    assert_eq!(mutations.len(), 6);
+
+    // Round-trip 2: execute generated base64 write script via POSIX sh
+    let write_script = build_remote_write_script(&mutations, ts);
+    let _ = run_posix_script_with_home(remote_home, &write_script);
+
+    // Verify backup and merged content on "remote" filesystem
+    let bak = remote_home.join(".claude/settings.json.bak.1700000123");
+    assert!(bak.exists(), "remote backup must exist");
+    assert_eq!(fs::read_to_string(&bak).expect("read bak"), initial_claude);
+
+    let merged_claude = fs::read_to_string(&claude_path).expect("read merged remote claude");
+    assert!(merged_claude.contains("echo remote-user-hook"));
+    assert!(merged_claude.contains(HOOK_COMMAND_MARKER));
+    assert!(remote_home
+        .join(HookAgent::Pi.relative_target_path())
+        .exists());
+    assert!(remote_home
+        .join(HookAgent::Hermes.relative_target_path())
+        .exists());
+
+    // Round-trip 3: re-read & verify 100% idempotent (zero mutations)
+    let read_out_2 = run_posix_script_with_home(remote_home, &read_script);
+    let snapshot_2 = parse_remote_read_output(sentinel, &read_out_2).expect("parse snapshot 2");
+    let (summaries_2, mutations_2) =
+        plan_remote_actions(&snapshot_2, agents, true, false, false, ts + 10)
+            .expect("plan remote 2");
+    assert!(mutations_2.is_empty(), "second remote run must be no-op");
+    assert!(summaries_2
+        .iter()
+        .all(|s| s.action == HookActionKind::Unchanged));
+
+    // Round-trip 4: remote uninstall restores claude and removes pi/opencode
+    let (uninstall_summaries, uninstall_mutations) =
+        plan_remote_actions(&snapshot_2, agents, true, true, false, ts + 20)
+            .expect("plan remote uninstall");
+    assert!(uninstall_summaries
+        .iter()
+        .all(|s| s.action == HookActionKind::Remove));
+    let uninstall_script = build_remote_write_script(&uninstall_mutations, ts + 20);
+    let _ = run_posix_script_with_home(remote_home, &uninstall_script);
+
+    assert!(!remote_home
+        .join(HookAgent::Pi.relative_target_path())
+        .exists());
+    assert!(!remote_home
+        .join(HookAgent::OpenCode.relative_target_path())
+        .exists());
+    let restored_claude: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_path).expect("read restored"))
+            .expect("parse restored");
+    let expected_claude: Value = serde_json::from_str(initial_claude).expect("parse initial");
+    assert_eq!(restored_claude, expected_claude);
+}
+
+#[test]
+fn hook_command_payloads_and_detector_state_parsing_align() {
+    let set_cmd = hook_command(
+        HookAgent::Claude,
+        "waiting:permission",
+        "permission requested",
+    );
+    assert!(set_cmd.contains(r#"[ -n "${TMUX_PANE:-}" ]"#));
+    assert!(set_cmd.contains("@atm_agent \"claude\""));
+    assert!(set_cmd.contains("@atm_state \"waiting:permission\""));
+    assert!(set_cmd.contains("@atm_ts \"$(date +%s)\""));
+    assert!(set_cmd.contains("@atm_detail \"permission requested\""));
+    assert!(set_cmd.ends_with(HOOK_COMMAND_MARKER));
+
+    let clear_cmd = clear_hook_command();
+    assert!(clear_cmd.contains("set-option -pu -t \"$TMUX_PANE\" @atm_agent"));
+    assert!(clear_cmd.contains("@atm_state"));
+    assert!(clear_cmd.contains("@atm_ts"));
+    assert!(clear_cmd.contains("@atm_detail"));
+    assert!(clear_cmd.ends_with(HOOK_COMMAND_MARKER));
+
+    let now = Utc::now();
+    let cfg = Config::default();
+
+    let perm_pane = RawPane {
+        pane_id: "%1".to_string(),
+        hook_agent: Some("claude".to_string()),
+        hook_state: Some("waiting:permission".to_string()),
+        hook_ts: Some(now.timestamp()),
+        hook_detail: Some("permission requested".to_string()),
+        ..Default::default()
+    };
+    let det_perm = detect_pane(&perm_pane, &cfg, now).expect("detected permission state");
+    assert_eq!(det_perm.agent, AgentKind::Claude);
+    assert_eq!(det_perm.source, DetectionSource::HookOption);
+    assert_eq!(
+        det_perm.state,
+        AgentState::Waiting {
+            kind: WaitKind::Permission,
+            detail: Some("permission requested".to_string()),
+        }
+    );
+
+    let question_pane = RawPane {
+        pane_id: "%2".to_string(),
+        hook_agent: Some("pi".to_string()),
+        hook_state: Some("waiting:question".to_string()),
+        hook_ts: Some(now.timestamp()),
+        hook_detail: Some("waiting for user input".to_string()),
+        ..Default::default()
+    };
+    let det_q = detect_pane(&question_pane, &cfg, now).expect("detected question state");
+    assert_eq!(det_q.agent, AgentKind::Pi);
+    assert_eq!(
+        det_q.state,
+        AgentState::Waiting {
+            kind: WaitKind::Question,
+            detail: Some("waiting for user input".to_string()),
+        }
+    );
+}
+
+#[test]
+fn resolve_remote_transport_matches_config_name_ssh_target_or_adhoc() {
+    let config = Config {
+        hosts: vec![HostConfig {
+            name: "devbox".to_string(),
+            ssh_target: "alice@devbox.internal".to_string(),
+            tmux_bin: Some("/opt/bin/tmux".to_string()),
+            tmux_socket: Some("dev".to_string()),
+            poll_interval_ms: None,
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+
+    let by_name = resolve_remote_transport(&config, "devbox").expect("by name");
+    assert_eq!(by_name.ssh_target(), "alice@devbox.internal");
+
+    let by_target =
+        resolve_remote_transport(&config, "alice@devbox.internal").expect("by ssh_target");
+    assert_eq!(by_target.ssh_target(), "alice@devbox.internal");
+
+    let adhoc = resolve_remote_transport(&config, "bob@gpu-01").expect("adhoc");
+    assert_eq!(adhoc.ssh_target(), "bob@gpu-01");
+
+    assert!(resolve_remote_transport(&config, "   ").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_write_script_handles_read_only_target_file_and_cleans_temp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().expect("tempdir");
+    let remote_home = temp.path();
+
+    let claude_path = remote_home.join(HookAgent::Claude.relative_target_path());
+    fs::create_dir_all(claude_path.parent().unwrap()).expect("mkdir claude");
+    fs::write(&claude_path, "{}\n").expect("write initial");
+    fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+
+    let mutations = vec![atm::hooks::RemoteMutation::Write {
+        relative_path: HookAgent::Claude.relative_target_path(),
+        content: "{\"updated\": true}\n".to_string(),
+    }];
+    let script = build_remote_write_script(&mutations, 1_700_000_555);
+    let _ = run_posix_script_with_home(remote_home, &script);
+
+    assert_eq!(
+        fs::read_to_string(&claude_path).expect("read updated"),
+        "{\"updated\": true}\n"
+    );
+    let mode = fs::metadata(&claude_path)
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o444,
+        "original read-only permissions should be preserved"
+    );
+
+    // Restore writable permissions so TempDir cleanup always succeeds cleanly.
+    fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    let bak = remote_home.join(".claude/settings.json.bak.1700000555");
+    assert!(bak.exists());
+    fs::set_permissions(&bak, fs::Permissions::from_mode(0o644)).expect("chmod bak 0644");
+
+    // Ensure no temp files remain.
+    for entry in fs::read_dir(claude_path.parent().unwrap()).expect("readdir") {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".atm-tmp."),
+            "temp file should be cleaned up: {name}"
+        );
+    }
+}

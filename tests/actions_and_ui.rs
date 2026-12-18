@@ -1,0 +1,809 @@
+use std::sync::Mutex;
+use std::time::Instant;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use chrono::Utc;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+use atm::actions::{
+    format_pane_locator, sanitize_prompt_for_paste, send_prompt, send_quick_key,
+    verify_pane_is_agent, ActionError, QuickKey,
+};
+use atm::config::Config;
+use atm::model::{
+    AgentKind, AgentState, DetectionSource, HostHealth, HostProbeResult, PaneKey, RawPane,
+    TrackedPane, WaitKind,
+};
+use atm::state::sanitize_osc_text;
+use atm::supervisor::{DashboardSnapshot, HostInfo};
+use atm::transport::HostTransport;
+use atm::ui::app::{AppState, FilterMode, InputMode, SortMode};
+use atm::ui::keymap::{map_key_event, UiCommand};
+use atm::ui::render;
+
+#[derive(Debug, Clone)]
+struct RecordedCall {
+    args: Vec<String>,
+    stdin: Option<Vec<u8>>,
+}
+
+struct MockTransport {
+    host: String,
+    panes: Mutex<Vec<RawPane>>,
+    calls: Mutex<Vec<RecordedCall>>,
+    probed_panes: Mutex<Vec<Vec<String>>>,
+}
+
+impl MockTransport {
+    fn new(host: &str, panes: Vec<RawPane>) -> Self {
+        Self {
+            host: host.to_string(),
+            panes: Mutex::new(panes),
+            calls: Mutex::new(Vec::new()),
+            probed_panes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded_calls(&self) -> Vec<RecordedCall> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+
+    fn recorded_probes(&self) -> Vec<Vec<String>> {
+        self.probed_panes.lock().expect("probes lock").clone()
+    }
+}
+
+#[async_trait]
+impl HostTransport for MockTransport {
+    fn host_name(&self) -> &str {
+        &self.host
+    }
+
+    fn is_local(&self) -> bool {
+        self.host == "local"
+    }
+
+    async fn probe(&self, capture_panes: &[String]) -> Result<HostProbeResult> {
+        self.probed_panes
+            .lock()
+            .expect("probes lock")
+            .push(capture_panes.to_vec());
+
+        Ok(HostProbeResult {
+            host: self.host.clone(),
+            tmux_version: None,
+            panes: self.panes.lock().expect("panes lock").clone(),
+            probed_at: Utc::now(),
+        })
+    }
+
+    async fn exec_tmux(&self, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String> {
+        self.calls.lock().expect("calls lock").push(RecordedCall {
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+            stdin: stdin_data.map(|b| b.to_vec()),
+        });
+        Ok(String::new())
+    }
+}
+
+fn make_raw_pane(pane_id: &str, command: &str, session: &str, win: u32, idx: u32) -> RawPane {
+    RawPane {
+        session_name: session.to_string(),
+        window_index: win,
+        window_name: "code".to_string(),
+        pane_id: pane_id.to_string(),
+        pane_index: idx,
+        pane_pid: 4242,
+        pane_current_command: command.to_string(),
+        pane_current_path: "/Users/dev/project-alpha".to_string(),
+        captured_ansi: Some(
+            "\x1b[32mReady>\x1b[0m \x1b[1mAllow bash tool?\x1b[0m\n[y/n]".to_string(),
+        ),
+        ..RawPane::default()
+    }
+}
+
+fn make_tracked_pane(
+    host: &str,
+    pane_id: &str,
+    session: &str,
+    agent: AgentKind,
+    state: AgentState,
+    unacked_done: bool,
+) -> TrackedPane {
+    let now = Utc::now();
+    TrackedPane {
+        key: PaneKey::new(host, pane_id),
+        raw: make_raw_pane(pane_id, agent.as_str(), session, 1, 0),
+        agent,
+        state,
+        source: DetectionSource::HookOption,
+        reason: "test fixture".to_string(),
+        state_since: now,
+        unacked_done,
+        last_seen: now,
+    }
+}
+
+fn make_sample_snapshot() -> DashboardSnapshot {
+    DashboardSnapshot {
+        hosts: vec![
+            HostInfo {
+                name: "local".to_string(),
+                ssh_target: None,
+                is_local: true,
+                auto_detected: false,
+                health: HostHealth::Connected,
+                tmux_version: None,
+                agent_count: 2,
+                last_ok: Some(Utc::now()),
+            },
+            HostInfo {
+                name: "devbox".to_string(),
+                ssh_target: Some("dev@devbox".to_string()),
+                is_local: false,
+                auto_detected: true,
+                health: HostHealth::Connected,
+                tmux_version: None,
+                agent_count: 1,
+                last_ok: Some(Utc::now()),
+            },
+            HostInfo {
+                name: "gpu-01".to_string(),
+                ssh_target: Some("gpu-01".to_string()),
+                is_local: false,
+                auto_detected: false,
+                health: HostHealth::Offline("ssh timeout".to_string()),
+                tmux_version: None,
+                agent_count: 0,
+                last_ok: None,
+            },
+        ],
+        panes: vec![
+            make_tracked_pane(
+                "local",
+                "%1",
+                "main",
+                AgentKind::Claude,
+                AgentState::Working {
+                    detail: Some("editing files".to_string()),
+                },
+                false,
+            ),
+            make_tracked_pane(
+                "devbox",
+                "%12",
+                "api-server",
+                AgentKind::Codex,
+                AgentState::Waiting {
+                    kind: WaitKind::Permission,
+                    detail: Some("run cargo test".to_string()),
+                },
+                false,
+            ),
+            make_tracked_pane(
+                "local",
+                "%2",
+                "web",
+                AgentKind::OpenCode,
+                AgentState::Done {
+                    detail: Some("finished refactor".to_string()),
+                },
+                true,
+            ),
+        ],
+        updated_at: Utc::now(),
+    }
+}
+
+fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+#[test]
+fn sanitize_prompt_strips_escape_nul_c1_and_normalizes_cr() {
+    let raw =
+        "line1\r\n\x1b[201~injected\u{009b}201~c1\x1b[31m\0line2\rbare_cr\tkept\nutf8: café 日本語";
+    let cleaned = sanitize_prompt_for_paste(raw);
+    assert!(!cleaned.contains('\x1b'));
+    assert!(!cleaned.contains('\u{009b}'));
+    assert!(!cleaned.contains('\0'));
+    assert!(!cleaned.contains('\r'));
+    assert_eq!(
+        cleaned,
+        "line1\n[201~injected201~c1[31mline2\nbare_cr\tkept\nutf8: café 日本語"
+    );
+
+    let osc = sanitize_osc_text("ok\u{009c}injected\x07\x1b\tline\r\nend");
+    assert!(!osc.contains('\u{009c}'));
+    assert!(!osc.contains('\x07'));
+    assert!(!osc.contains('\x1b'));
+    assert_eq!(osc, "okinjected line  end");
+}
+
+#[tokio::test]
+async fn send_prompt_verifies_agent_and_uses_bracketed_paste_sequence() {
+    let transport = MockTransport::new("devbox", vec![make_raw_pane("%12", "claude", "api", 1, 0)]);
+    let config = Config::default();
+
+    let agent = send_prompt(
+        &transport,
+        "%12",
+        "fix tests\r\n\x1b[201~and run clippy\0",
+        &config,
+    )
+    .await
+    .expect("send_prompt succeeds for agent pane");
+
+    assert_eq!(agent, AgentKind::Claude);
+    assert_eq!(transport.recorded_probes(), vec![vec!["%12".to_string()]]);
+
+    let calls = transport.recorded_calls();
+    assert_eq!(
+        calls.len(),
+        3,
+        "expected load-buffer, paste-buffer, send-keys"
+    );
+
+    // 1. load-buffer -b atm_<pid>_<nanos> -
+    assert_eq!(calls[0].args[0], "load-buffer");
+    assert_eq!(calls[0].args[1], "-b");
+    let buf_name = calls[0].args[2].clone();
+    assert!(
+        buf_name.starts_with("atm_"),
+        "unexpected buffer name: {buf_name}"
+    );
+    assert_eq!(calls[0].args[3], "-");
+    assert_eq!(
+        calls[0].stdin.as_deref(),
+        Some(b"fix tests\n[201~and run clippy".as_slice())
+    );
+
+    // 2. paste-buffer -p -d -b <buf_name> -t %12
+    assert_eq!(
+        calls[1].args,
+        vec!["paste-buffer", "-p", "-d", "-b", &buf_name, "-t", "%12"]
+    );
+    assert!(calls[1].stdin.is_none());
+
+    // 3. send-keys -t %12 Enter
+    assert_eq!(calls[2].args, vec!["send-keys", "-t", "%12", "Enter"]);
+    assert!(calls[2].stdin.is_none());
+}
+
+#[tokio::test]
+async fn send_prompt_deletes_buffer_when_paste_buffer_fails() {
+    struct FailPasteTransport {
+        pane: RawPane,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl HostTransport for FailPasteTransport {
+        fn host_name(&self) -> &str {
+            "local"
+        }
+
+        fn is_local(&self) -> bool {
+            true
+        }
+
+        async fn probe(&self, _capture_panes: &[String]) -> Result<HostProbeResult> {
+            Ok(HostProbeResult {
+                host: "local".to_string(),
+                tmux_version: None,
+                panes: vec![self.pane.clone()],
+                probed_at: Utc::now(),
+            })
+        }
+
+        async fn exec_tmux(&self, args: &[&str], _stdin_data: Option<&[u8]>) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(args.iter().map(|s| (*s).to_string()).collect());
+            if args.first().copied() == Some("paste-buffer") {
+                anyhow::bail!("simulated paste-buffer failure");
+            }
+            Ok(String::new())
+        }
+    }
+
+    let transport = FailPasteTransport {
+        pane: make_raw_pane("%1", "claude", "work", 0, 0),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let err = send_prompt(&transport, "%1", "hello", &Config::default())
+        .await
+        .expect_err("paste-buffer failure must return Err");
+    assert!(matches!(err, ActionError::Transport(_)));
+
+    let calls = transport.calls.lock().expect("calls").clone();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0][0], "load-buffer");
+    let buf_name = calls[0][2].clone();
+    assert_eq!(calls[1][0], "paste-buffer");
+    assert_eq!(calls[2], vec!["delete-buffer", "-b", &buf_name]);
+}
+
+#[tokio::test]
+async fn send_prompt_and_quick_key_block_bare_shell_panes() {
+    let transport = MockTransport::new("local", vec![make_raw_pane("%5", "zsh", "shell", 0, 0)]);
+    let config = Config::default();
+
+    let prompt_err = send_prompt(&transport, "%5", "rm -rf /", &config)
+        .await
+        .expect_err("must block sending prompt to zsh");
+    assert!(
+        matches!(prompt_err, ActionError::AgentExitedToShell { ref command, .. } if command == "zsh")
+    );
+
+    let key_err = send_quick_key(&transport, "%5", QuickKey::Yes, &config)
+        .await
+        .expect_err("must block sending quick key to zsh");
+    assert!(
+        matches!(key_err, ActionError::AgentExitedToShell { ref command, .. } if command == "zsh")
+    );
+
+    assert!(
+        transport.recorded_calls().is_empty(),
+        "no tmux send commands may run when pane is a bare shell"
+    );
+}
+
+#[tokio::test]
+async fn send_quick_key_succeeds_for_agent_and_rejects_missing_pane() {
+    let transport = MockTransport::new("local", vec![make_raw_pane("%9", "codex", "work", 0, 0)]);
+    let config = Config::default();
+
+    send_quick_key(&transport, "%9", QuickKey::Yes, &config)
+        .await
+        .expect("send Yes");
+    send_quick_key(&transport, "%9", QuickKey::Choice(2), &config)
+        .await
+        .expect("send Choice(2)");
+    send_quick_key(&transport, "%9", QuickKey::Interrupt, &config)
+        .await
+        .expect("send Interrupt");
+
+    let calls = transport.recorded_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].args, vec!["send-keys", "-t", "%9", "y"]);
+    assert_eq!(calls[1].args, vec!["send-keys", "-t", "%9", "2"]);
+    assert_eq!(calls[2].args, vec!["send-keys", "-t", "%9", "C-c"]);
+
+    let missing_err = send_quick_key(&transport, "%99", QuickKey::Enter, &config)
+        .await
+        .expect_err("missing pane should fail");
+    assert!(matches!(missing_err, ActionError::PaneNotFound { .. }));
+}
+
+#[tokio::test]
+async fn send_prompt_rejects_empty_or_whitespace_input() {
+    let transport = MockTransport::new("local", vec![make_raw_pane("%1", "claude", "work", 0, 0)]);
+    let config = Config::default();
+
+    let err = send_prompt(&transport, "%1", "   \n\t  ", &config)
+        .await
+        .expect_err("empty prompt must fail");
+    assert!(matches!(err, ActionError::EmptyPrompt));
+    assert!(transport.recorded_probes().is_empty());
+    assert!(transport.recorded_calls().is_empty());
+}
+
+#[tokio::test]
+async fn verify_and_send_prompt_block_bare_shell_with_stale_hook_agent() {
+    let mut stale_shell = make_raw_pane("%5", "zsh", "shell", 0, 0);
+    stale_shell.hook_agent = Some("claude".to_string());
+    stale_shell.hook_state = Some("done".to_string());
+    stale_shell.hook_ts = Some(Utc::now().timestamp());
+    stale_shell.pane_program_name = Some("claude".to_string());
+
+    // Also test a non-shell non-agent process with stale hook_agent (must still fail live-process check).
+    let mut non_agent = make_raw_pane("%6", "vim", "edit", 0, 0);
+    non_agent.hook_agent = Some("claude".to_string());
+    non_agent.hook_state = Some("working".to_string());
+    non_agent.hook_ts = Some(Utc::now().timestamp());
+
+    let transport = MockTransport::new("local", vec![stale_shell, non_agent]);
+    let config = Config::default();
+
+    let verify_shell_err = verify_pane_is_agent(&transport, "%5", &config)
+        .await
+        .expect_err("bare shell with stale @atm_agent must be blocked");
+    assert!(matches!(
+        verify_shell_err,
+        ActionError::AgentExitedToShell { ref command, .. } if command == "zsh"
+    ));
+
+    let prompt_err = send_prompt(&transport, "%5", "echo pwned", &config)
+        .await
+        .expect_err("send_prompt must block bare shell with stale @atm_agent");
+    assert!(matches!(
+        prompt_err,
+        ActionError::AgentExitedToShell { ref command, .. } if command == "zsh"
+    ));
+
+    let verify_vim_err = verify_pane_is_agent(&transport, "%6", &config)
+        .await
+        .expect_err("verify_pane_is_agent must require live agent process, never hook_agent alone");
+    assert!(matches!(
+        verify_vim_err,
+        ActionError::AgentExitedToShell { ref command, .. } if command == "vim"
+    ));
+
+    assert!(
+        transport.recorded_calls().is_empty(),
+        "no tmux commands may execute when verification fails"
+    );
+}
+
+#[test]
+fn format_pane_locator_handles_local_and_remote() {
+    let snap = make_sample_snapshot();
+    let local_pane = &snap.panes[0];
+    let remote_pane = &snap.panes[1];
+
+    let local_loc = format_pane_locator(local_pane, None);
+    assert_eq!(
+        local_loc,
+        "tmux switch-client -t 'main' \\; select-window -t 'main:1' \\; select-pane -t '%1'"
+    );
+
+    let remote_loc = format_pane_locator(remote_pane, Some("dev@devbox"));
+    assert!(remote_loc.starts_with("ssh -t -- 'dev@devbox' '"));
+    assert!(remote_loc.contains("api-server:1"));
+    assert!(remote_loc.contains("%12"));
+}
+
+#[test]
+fn format_pane_locator_safely_quotes_shell_metacharacters() {
+    let dangerous_session = "a'b; $(id) work";
+    let mut pane = make_tracked_pane(
+        "devbox",
+        "%12",
+        dangerous_session,
+        AgentKind::Claude,
+        AgentState::Idle,
+        false,
+    );
+    pane.raw.window_index = 2;
+
+    let local_loc = format_pane_locator(&pane, None);
+    assert_eq!(
+        local_loc,
+        "tmux switch-client -t 'a'\\''b; $(id) work' \\; select-window -t 'a'\\''b; $(id) work:2' \\; select-pane -t '%12'"
+    );
+
+    let remote_loc = format_pane_locator(&pane, Some("-oProxyCommand=id dev@host"));
+    assert!(
+        remote_loc.starts_with("ssh -t -- '-oProxyCommand=id dev@host' '"),
+        "target must follow -- and be single-quoted: {remote_loc}"
+    );
+    assert!(
+        !remote_loc.contains("select-window -t a'b"),
+        "session name must never appear unquoted: {remote_loc}"
+    );
+}
+
+#[test]
+fn app_sticky_selection_survives_resorting_and_snapshot_refresh() {
+    let mut app = AppState::new();
+    let snap = make_sample_snapshot();
+    app.update_snapshot(snap.clone());
+
+    // Urgency order: devbox:%12 (Waiting), local:%2 (Done), local:%1 (Working).
+    let visible: Vec<PaneKey> = app.visible_panes().iter().map(|p| p.key.clone()).collect();
+    assert_eq!(
+        visible,
+        vec![
+            PaneKey::new("devbox", "%12"),
+            PaneKey::new("local", "%2"),
+            PaneKey::new("local", "%1"),
+        ]
+    );
+    assert_eq!(app.selected_key, Some(PaneKey::new("devbox", "%12")));
+
+    // Move selection to local:%1, then toggle sort to HostAndSession.
+    app.select_next();
+    app.select_next();
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%1")));
+
+    app.toggle_sort();
+    assert_eq!(app.sort, SortMode::HostAndSession);
+    // Selection stays pinned to local:%1 even though order changed.
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%1")));
+    let visible_after_sort: Vec<PaneKey> =
+        app.visible_panes().iter().map(|p| p.key.clone()).collect();
+    assert_eq!(
+        visible_after_sort,
+        vec![
+            PaneKey::new("local", "%1"),
+            PaneKey::new("local", "%2"),
+            PaneKey::new("devbox", "%12"),
+        ]
+    );
+
+    // Refresh with reordered vector: sticky selection still tracks local:%1.
+    let mut reversed_snap = snap;
+    reversed_snap.panes.reverse();
+    app.update_snapshot(reversed_snap);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%1")));
+}
+
+#[test]
+fn app_tab_jumps_between_attention_panes_and_filter_cycles() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+
+    // Initially on devbox:%12 (Waiting). Next attention pane is local:%2 (unacked Done).
+    assert_eq!(app.selected_key, Some(PaneKey::new("devbox", "%12")));
+    let next = app.select_next_attention();
+    assert_eq!(next, Some(PaneKey::new("local", "%2")));
+
+    // Wrapping around skips local:%1 (Working) and lands back on devbox:%12.
+    let wrap = app.select_next_attention();
+    assert_eq!(wrap, Some(PaneKey::new("devbox", "%12")));
+
+    // Filter cycle: All -> NeedsAttention -> Host(local) -> Host(devbox) -> Host(gpu-01) -> All.
+    assert_eq!(app.filter, FilterMode::All);
+    app.cycle_filter();
+    assert_eq!(app.filter, FilterMode::NeedsAttention);
+    assert_eq!(app.visible_panes().len(), 2);
+
+    app.cycle_filter();
+    assert_eq!(app.filter, FilterMode::Host("local".to_string()));
+    assert_eq!(app.visible_panes().len(), 2);
+
+    app.cycle_filter();
+    assert_eq!(app.filter, FilterMode::Host("devbox".to_string()));
+    assert_eq!(app.visible_panes().len(), 1);
+
+    app.cycle_filter();
+    assert_eq!(app.filter, FilterMode::Host("gpu-01".to_string()));
+    assert!(app.visible_panes().is_empty());
+
+    app.cycle_filter();
+    assert_eq!(app.filter, FilterMode::All);
+}
+
+#[test]
+fn keymap_never_binds_ctrl_hjkl_in_any_mode() {
+    let modes = [
+        InputMode::Browse,
+        InputMode::QuickAction,
+        InputMode::Compose,
+        InputMode::Help,
+    ];
+    for mode in modes {
+        for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+            let cmd = map_key_event(mode, key(KeyCode::Char(ch), KeyModifiers::CONTROL));
+            assert_eq!(
+                cmd,
+                UiCommand::None,
+                "Ctrl+{ch} must remain unbound in {mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keymap_gates_quick_actions_behind_modal_and_handles_compose() {
+    // Stray action keys in Browse mode must NEVER emit SendQuickKey.
+    for code in [
+        KeyCode::Char('y'),
+        KeyCode::Char('n'),
+        KeyCode::Char('1'),
+        KeyCode::Char('9'),
+        KeyCode::Char('e'),
+        KeyCode::Enter,
+    ] {
+        let cmd = map_key_event(InputMode::Browse, key(code, KeyModifiers::NONE));
+        assert!(
+            !matches!(cmd, UiCommand::SendQuickKey(_)),
+            "Browse mode key {code:?} must not emit SendQuickKey (got {cmd:?})"
+        );
+    }
+
+    // Inside QuickAction modal, keys map cleanly.
+    assert_eq!(
+        map_key_event(
+            InputMode::QuickAction,
+            key(KeyCode::Char('y'), KeyModifiers::NONE)
+        ),
+        UiCommand::SendQuickKey(QuickKey::Yes)
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::QuickAction,
+            key(KeyCode::Char('n'), KeyModifiers::NONE)
+        ),
+        UiCommand::SendQuickKey(QuickKey::No)
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::QuickAction,
+            key(KeyCode::Char('3'), KeyModifiers::NONE)
+        ),
+        UiCommand::SendQuickKey(QuickKey::Choice(3))
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::QuickAction,
+            key(KeyCode::Char('c'), KeyModifiers::NONE)
+        ),
+        UiCommand::SendQuickKey(QuickKey::Interrupt)
+    );
+
+    // Compose mode multiline + submit bindings.
+    assert_eq!(
+        map_key_event(InputMode::Compose, key(KeyCode::Enter, KeyModifiers::ALT)),
+        UiCommand::ComposeNewline
+    );
+    assert_eq!(
+        map_key_event(InputMode::Compose, key(KeyCode::Enter, KeyModifiers::SHIFT)),
+        UiCommand::ComposeNewline
+    );
+    assert_eq!(
+        map_key_event(InputMode::Compose, key(KeyCode::Enter, KeyModifiers::NONE)),
+        UiCommand::ComposeSubmit
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Compose,
+            key(KeyCode::Char('s'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ComposeSubmit
+    );
+}
+
+#[test]
+fn compose_multiline_buffer_editing_works_with_unicode() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    assert!(app.enter_compose());
+
+    for ch in "hello café".chars() {
+        app.composer_insert_char(ch);
+    }
+    app.composer_insert_newline();
+    for ch in "second line".chars() {
+        app.composer_insert_char(ch);
+    }
+    assert_eq!(app.composer_text(), "hello café\nsecond line");
+
+    app.composer_move_home();
+    app.composer_backspace();
+    assert_eq!(app.composer_text(), "hello cafésecond line");
+
+    app.cancel_modal();
+    assert_eq!(app.mode, InputMode::Browse);
+    assert_eq!(app.composer_text(), "");
+    assert_eq!(app.modal_target, None);
+}
+
+#[test]
+fn modal_cancels_with_error_toast_and_never_retargets_when_pinned_pane_disappears() {
+    // 1. Compose mode
+    let mut app = AppState::new();
+    let snap = make_sample_snapshot();
+    app.update_snapshot(snap.clone());
+    let pinned = PaneKey::new("devbox", "%12");
+    assert_eq!(app.selected_key, Some(pinned.clone()));
+
+    assert!(app.enter_compose());
+    assert_eq!(app.mode, InputMode::Compose);
+    assert_eq!(app.modal_target, Some(pinned.clone()));
+    assert_eq!(app.modal_target_pane().map(|p| &p.key), Some(&pinned));
+    app.composer_insert_char('x');
+
+    // Snapshot arrives without devbox:%12 (remaining panes: local:%1, local:%2).
+    let mut without_pinned = snap.clone();
+    without_pinned.panes.retain(|p| p.key != pinned);
+    app.update_snapshot(without_pinned.clone());
+
+    assert_eq!(app.mode, InputMode::Browse);
+    assert_eq!(app.modal_target, None);
+    assert!(app.modal_target_pane().is_none());
+    assert_eq!(app.composer_text(), "");
+    // Selection moved to another pane, but modal was cancelled so action cannot retarget it.
+    assert_ne!(app.selected_key, Some(pinned.clone()));
+    let (toast_msg, is_error) = app
+        .active_toast(Instant::now())
+        .expect("error toast must be set");
+    assert!(is_error);
+    assert!(toast_msg.contains("Target pane closed"));
+
+    // 2. QuickAction mode
+    let mut qa_app = AppState::new();
+    qa_app.update_snapshot(snap);
+    assert!(qa_app.enter_quick_action());
+    assert_eq!(qa_app.mode, InputMode::QuickAction);
+    assert_eq!(qa_app.modal_target, Some(pinned));
+
+    qa_app.update_snapshot(without_pinned);
+    assert_eq!(qa_app.mode, InputMode::Browse);
+    assert_eq!(qa_app.modal_target, None);
+    assert!(qa_app.modal_target_pane().is_none());
+    let (qa_toast, qa_is_err) = qa_app
+        .active_toast(Instant::now())
+        .expect("error toast must be set for quick action");
+    assert!(qa_is_err);
+    assert!(qa_toast.contains("Target pane closed"));
+}
+
+#[test]
+fn ratatui_test_backend_renders_all_modes_without_panicking() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    let now = Instant::now();
+    app.set_toast("Sent prompt to devbox:%12", false, now);
+
+    let backend = TestBackend::new(120, 34);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+
+    // 1. Browse mode (including scrolled preview indicator).
+    app.preview_scroll = Some(0);
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render browse");
+    let buf_text = buffer_to_string(terminal.backend().buffer());
+    assert!(buf_text.contains("atm"));
+    assert!(buf_text.contains("devbox"));
+    assert!(buf_text.contains("[WAIT]"));
+    assert!(buf_text.contains("Sent prompt to devbox:%12"));
+
+    // 2. QuickAction modal.
+    assert!(app.enter_quick_action());
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render quick action");
+    let quick_text = buffer_to_string(terminal.backend().buffer());
+    assert!(quick_text.contains("Quick Action"));
+    assert!(quick_text.contains("devbox / api-server:1.0"));
+    assert!(quick_text.contains("[y]"));
+
+    // 3. Compose mode (including horizontal scrolling on a line wider than the terminal).
+    assert!(app.enter_compose());
+    for ch in "x".repeat(140).chars().chain("TAIL_MARKER".chars()) {
+        app.composer_insert_char(ch);
+    }
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render compose");
+    let compose_text = buffer_to_string(terminal.backend().buffer());
+    assert!(compose_text.contains("Send prompt to devbox:%12"));
+    assert!(compose_text.contains("TAIL_MARKER"));
+
+    // 4. Help modal.
+    app.mode = InputMode::Help;
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render help");
+    let help_text = buffer_to_string(terminal.backend().buffer());
+    assert!(help_text.contains("Keybindings"));
+    assert!(help_text.contains("Ctrl+h"));
+
+    // 5. Empty state render.
+    let mut empty_app = AppState::new();
+    terminal
+        .draw(|frame| render::draw(frame, &mut empty_app, now))
+        .expect("render empty");
+    let empty_text = buffer_to_string(terminal.backend().buffer());
+    assert!(empty_text.contains("No coding agents detected"));
+}
+
+fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}

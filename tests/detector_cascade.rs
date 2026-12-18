@@ -1,0 +1,522 @@
+use chrono::{Duration, TimeZone, Utc};
+
+use atm::config::Config;
+use atm::detector::{detect_pane, identify_agent};
+use atm::model::{
+    AgentKind, AgentState, DetectionSource, HostProbeResult, PaneKey, RawPane, WaitKind,
+};
+use atm::state::{StateEvent, StateTracker};
+
+fn base_pane(cmd: &str) -> RawPane {
+    RawPane {
+        session_name: "work".to_string(),
+        session_attached: true,
+        window_index: 0,
+        window_name: "agent".to_string(),
+        window_bell_flag: false,
+        pane_id: "%1".to_string(),
+        pane_index: 0,
+        pane_pid: 1000,
+        pane_current_command: cmd.to_string(),
+        pane_title: String::new(),
+        pane_current_path: "/tmp/project".to_string(),
+        ..RawPane::default()
+    }
+}
+
+#[test]
+fn detects_all_six_agents_across_states() {
+    let cfg = Config::default();
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    // 1. Claude
+    let mut claude = base_pane("claude");
+    claude.captured_ansi = Some("\x1b[33m⠋ Thinking...\x1b[0m\nEsc to interrupt".into());
+    let d = detect_pane(&claude, &cfg, now).expect("claude working");
+    assert_eq!(d.agent, AgentKind::Claude);
+    assert!(d.state.is_working());
+
+    claude.captured_ansi =
+        Some("Run Bash(cargo test)?\nDo you want to proceed?\n1. Allow once".into());
+    let d = detect_pane(&claude, &cfg, now).expect("claude waiting");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Permission,
+            ..
+        }
+    ));
+
+    claude.captured_ansi = Some("API Error: 529 overloaded_error".into());
+    let d = detect_pane(&claude, &cfg, now).expect("claude error");
+    assert!(d.state.is_error());
+
+    claude.captured_ansi = Some("All tests passed.\n❯ ".into());
+    let d = detect_pane(&claude, &cfg, now).expect("claude idle");
+    assert!(d.state.is_idle());
+
+    // 2. Codex
+    let mut codex = base_pane("node");
+    codex.child_commands = vec!["node /usr/local/lib/node_modules/@openai/codex/bin/codex".into()];
+    codex.captured_ansi = Some("⠙ Working on refactor\nEsc to interrupt".into());
+    let d = detect_pane(&codex, &cfg, now).expect("codex working");
+    assert_eq!(d.agent, AgentKind::Codex);
+    assert!(d.state.is_working());
+
+    codex.captured_ansi = Some("Run this command? [y/n]".into());
+    let d = detect_pane(&codex, &cfg, now).expect("codex waiting");
+    assert!(d.state.is_waiting());
+
+    codex.captured_ansi = Some("OpenAI API error: rate_limit_exceeded".into());
+    let d = detect_pane(&codex, &cfg, now).expect("codex error");
+    assert!(d.state.is_error());
+
+    codex.captured_ansi = Some("Ask Codex anything\n› ".into());
+    let d = detect_pane(&codex, &cfg, now).expect("codex idle");
+    assert!(d.state.is_idle());
+
+    // 3. OpenCode
+    let mut opencode = base_pane("opencode");
+    opencode.captured_ansi = Some("⠹ Generating response... esc interrupt".into());
+    let d = detect_pane(&opencode, &cfg, now).expect("opencode working");
+    assert_eq!(d.agent, AgentKind::OpenCode);
+    assert!(d.state.is_working());
+
+    opencode.captured_ansi =
+        Some("Permission required: edit src/main.rs\nAllow once / Allow always".into());
+    let d = detect_pane(&opencode, &cfg, now).expect("opencode waiting");
+    assert!(d.state.is_waiting());
+
+    opencode.captured_ansi = Some("Provider error: 500 internal server error".into());
+    let d = detect_pane(&opencode, &cfg, now).expect("opencode error");
+    assert!(d.state.is_error());
+
+    opencode.captured_ansi = Some("Ask anything\n❯ ".into());
+    let d = detect_pane(&opencode, &cfg, now).expect("opencode idle");
+    assert!(d.state.is_idle());
+
+    // 4. Pi
+    let mut pi = base_pane("pi");
+    pi.captured_ansi = Some("⠸ Running tool read_file\nEsc to abort".into());
+    let d = detect_pane(&pi, &cfg, now).expect("pi working");
+    assert_eq!(d.agent, AgentKind::Pi);
+    assert!(d.state.is_working());
+
+    pi.captured_ansi = Some("Allow tool bash? [y/N]".into());
+    let d = detect_pane(&pi, &cfg, now).expect("pi waiting");
+    assert!(d.state.is_waiting());
+
+    pi.captured_ansi = Some("API error: unauthorized".into());
+    let d = detect_pane(&pi, &cfg, now).expect("pi error");
+    assert!(d.state.is_error());
+
+    pi.captured_ansi = Some("Done.\npi> ".into());
+    let d = detect_pane(&pi, &cfg, now).expect("pi idle");
+    assert!(d.state.is_idle());
+
+    // 5. Hermes
+    let mut hermes = base_pane("python3");
+    hermes.child_commands = vec!["python3 -m hermes_cli".into()];
+    hermes.captured_ansi = Some("⠼ Calling tool delegate_task...".into());
+    let d = detect_pane(&hermes, &cfg, now).expect("hermes working");
+    assert_eq!(d.agent, AgentKind::Hermes);
+    assert!(d.state.is_working());
+
+    hermes.captured_ansi = Some("Confirm execution of shell command [y/N]".into());
+    let d = detect_pane(&hermes, &cfg, now).expect("hermes waiting");
+    assert!(d.state.is_waiting());
+
+    hermes.captured_ansi = Some("Traceback (most recent call last):\nAPIError: timeout".into());
+    let d = detect_pane(&hermes, &cfg, now).expect("hermes error");
+    assert!(d.state.is_error());
+
+    hermes.captured_ansi = Some("Completed.\nhermes> ".into());
+    let d = detect_pane(&hermes, &cfg, now).expect("hermes idle");
+    assert!(d.state.is_idle());
+
+    // 6. Agy
+    let mut agy = base_pane("agy");
+    agy.captured_ansi = Some("⠴ Generating plan...\nEsc to interrupt".into());
+    let d = detect_pane(&agy, &cfg, now).expect("agy working");
+    assert_eq!(d.agent, AgentKind::Agy);
+    assert!(d.state.is_working());
+
+    agy.captured_ansi = Some("Confirm action: write file? [y/N]".into());
+    let d = detect_pane(&agy, &cfg, now).expect("agy waiting");
+    assert!(d.state.is_waiting());
+
+    agy.captured_ansi = Some("Quota exceeded for model".into());
+    let d = detect_pane(&agy, &cfg, now).expect("agy error");
+    assert!(d.state.is_error());
+
+    agy.captured_ansi = Some("Ready.\nagy> ".into());
+    let d = detect_pane(&agy, &cfg, now).expect("agy idle");
+    assert!(d.state.is_idle());
+}
+
+#[test]
+fn enforces_four_tier_precedence_cascade() {
+    let cfg = Config::default();
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    // All 4 tiers present -> Tier 1 (OSC 7501) wins.
+    let mut pane = base_pane("claude");
+    pane.pane_program_state = Some("done".into());
+    pane.pane_program_name = Some("claude".into());
+    pane.pane_program_message = Some("build succeeded".into());
+    pane.hook_state = Some("working".into());
+    pane.hook_ts = Some(now.timestamp());
+    pane.pane_pb_state = Some("2".into());
+    pane.captured_ansi = Some("Do you want to proceed?".into());
+
+    let d1 = detect_pane(&pane, &cfg, now).expect("osc7501 wins");
+    assert_eq!(d1.source, DetectionSource::Osc7501);
+    assert!(d1.state.is_done());
+    assert_eq!(d1.state.detail(), Some("build succeeded"));
+
+    // Remove OSC 7501 -> Tier 2 (Hook) wins over OSC 9;4 and Heuristic.
+    pane.pane_program_state = None;
+    let d2 = detect_pane(&pane, &cfg, now).expect("hook wins");
+    assert_eq!(d2.source, DetectionSource::HookOption);
+    assert!(d2.state.is_working());
+
+    // Remove Hook -> Tier 3 (OSC 9;4) wins over Heuristic.
+    pane.hook_state = None;
+    let d3 = detect_pane(&pane, &cfg, now).expect("osc94 wins");
+    assert_eq!(d3.source, DetectionSource::Osc94);
+    assert!(d3.state.is_error());
+
+    // Clear OSC 9;4 ("0") -> Tier 4 (Heuristic) wins.
+    pane.pane_pb_state = Some("0".into());
+    let d4 = detect_pane(&pane, &cfg, now).expect("heuristic wins");
+    assert_eq!(d4.source, DetectionSource::Heuristic);
+    assert!(d4.state.is_waiting());
+}
+
+#[test]
+fn retires_stale_hooks_by_age_and_by_contradicting_pane_content() {
+    let cfg = Config::default(); // hook_stale_secs = 900
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    // 1. Stale by timestamp (> 900s old) -> falls through to heuristic.
+    let mut pane = base_pane("claude");
+    pane.hook_state = Some("working".into());
+    pane.hook_ts = Some(now.timestamp() - 1200);
+    pane.captured_ansi = Some("❯ ".into());
+
+    let d = detect_pane(&pane, &cfg, now).expect("stale hook ignored");
+    assert_eq!(d.source, DetectionSource::Heuristic);
+    assert!(d.state.is_idle());
+
+    // 2. Fresh hook saying waiting, but pane clearly shows active spinner -> retired to Working.
+    pane.hook_state = Some("waiting".into());
+    pane.hook_ts = Some(now.timestamp() - 5);
+    pane.captured_ansi = Some("⠋ Thinking...\nEsc to interrupt".into());
+
+    let d = detect_pane(&pane, &cfg, now).expect("stale waiting hook retired by spinner");
+    assert_eq!(d.source, DetectionSource::Heuristic);
+    assert!(d.state.is_working());
+
+    // 3. Fresh hook saying waiting, and pane clearly shows idle prompt -> retired to Idle.
+    pane.captured_ansi = Some("Finished!\n❯ ".into());
+    let d = detect_pane(&pane, &cfg, now).expect("stale waiting hook retired by idle prompt");
+    assert_eq!(d.source, DetectionSource::Heuristic);
+    assert!(d.state.is_idle());
+
+    // 4. Fresh hook saying waiting with no captured output -> hook is trusted.
+    pane.captured_ansi = None;
+    let d = detect_pane(&pane, &cfg, now).expect("fresh hook trusted without capture");
+    assert_eq!(d.source, DetectionSource::HookOption);
+    assert!(d.state.is_waiting());
+}
+
+#[test]
+fn hysteresis_prevents_flicker_and_settles_working_to_done() {
+    let cfg = Config::default(); // working_hysteresis_ms = 2500
+    let mut tracker = StateTracker::new(cfg.working_hysteresis_ms);
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+    let key = PaneKey::new("local", "%1");
+
+    // Tick 0: Working via heuristic.
+    let mut working_pane = base_pane("claude");
+    working_pane.captured_ansi = Some("⠋ Thinking...\nEsc to interrupt".into());
+    let det0 = detect_pane(&working_pane, &cfg, t0).unwrap();
+    let probe0 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![working_pane.clone()],
+        probed_at: t0,
+    };
+    let ev0 = tracker.update_host(&probe0, vec![(working_pane.clone(), det0)]);
+    assert!(ev0.is_empty());
+    assert!(tracker.get(&key).unwrap().state.is_working());
+
+    // Tick 1 (+1000ms): Briefly looks Idle (between tool calls) -> held in Working!
+    let t1 = t0 + Duration::milliseconds(1000);
+    let mut idle_pane = base_pane("claude");
+    idle_pane.captured_ansi = Some("Step 1 done.\n❯ ".into());
+    let det1 = detect_pane(&idle_pane, &cfg, t1).unwrap();
+    let probe1 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![idle_pane.clone()],
+        probed_at: t1,
+    };
+    let ev1 = tracker.update_host(&probe1, vec![(idle_pane.clone(), det1)]);
+    assert!(ev1.is_empty());
+    assert!(tracker.get(&key).unwrap().state.is_working());
+
+    // Tick 2 (+2000ms): Flickers back to Working -> quiet timer resets, never became Done!
+    let t2 = t0 + Duration::milliseconds(2000);
+    let det2 = detect_pane(&working_pane, &cfg, t2).unwrap();
+    let probe2 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![working_pane.clone()],
+        probed_at: t2,
+    };
+    let ev2 = tracker.update_host(&probe2, vec![(working_pane.clone(), det2)]);
+    assert!(ev2.is_empty());
+    assert!(tracker.get(&key).unwrap().state.is_working());
+
+    // Tick 3 (+3000ms): Idle begins.
+    let t3 = t0 + Duration::milliseconds(3000);
+    let det3 = detect_pane(&idle_pane, &cfg, t3).unwrap();
+    let probe3 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![idle_pane.clone()],
+        probed_at: t3,
+    };
+    let ev3 = tracker.update_host(&probe3, vec![(idle_pane.clone(), det3)]);
+    assert!(ev3.is_empty());
+    assert!(tracker.get(&key).unwrap().state.is_working());
+
+    // Tick 4 (+5000ms, 2000ms quiet < 2500ms): still Working.
+    let t4 = t0 + Duration::milliseconds(5000);
+    let det4 = detect_pane(&idle_pane, &cfg, t4).unwrap();
+    let probe4 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![idle_pane.clone()],
+        probed_at: t4,
+    };
+    let ev4 = tracker.update_host(&probe4, vec![(idle_pane.clone(), det4)]);
+    assert!(ev4.is_empty());
+    assert!(tracker.get(&key).unwrap().state.is_working());
+
+    // Tick 5 (+5600ms, 2600ms quiet >= 2500ms): settles to Done + emits BecameDone!
+    let t5 = t0 + Duration::milliseconds(5600);
+    let det5 = detect_pane(&idle_pane, &cfg, t5).unwrap();
+    let probe5 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![idle_pane.clone()],
+        probed_at: t5,
+    };
+    let ev5 = tracker.update_host(&probe5, vec![(idle_pane, det5)]);
+    assert_eq!(ev5.len(), 1);
+    assert!(matches!(ev5[0], StateEvent::BecameDone { .. }));
+    let tracked = tracker.get(&key).unwrap();
+    assert!(tracked.state.is_done());
+    assert!(tracked.unacked_done);
+
+    // Acknowledge clears unacked_done and moves Done -> Idle.
+    tracker.acknowledge(&key);
+    let tracked_after = tracker.get(&key).unwrap();
+    assert!(tracked_after.state.is_idle());
+    assert!(!tracked_after.unacked_done);
+}
+
+#[test]
+fn push_signal_done_emits_immediately_without_hysteresis() {
+    let cfg = Config::default();
+    let mut tracker = StateTracker::new(cfg.working_hysteresis_ms);
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+    let key = PaneKey::new("local", "%2");
+
+    let mut pane = base_pane("claude");
+    pane.pane_id = "%2".into();
+    pane.hook_state = Some("working".into());
+    pane.hook_ts = Some(t0.timestamp());
+
+    let det0 = detect_pane(&pane, &cfg, t0).unwrap();
+    let probe0 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![pane.clone()],
+        probed_at: t0,
+    };
+    tracker.update_host(&probe0, vec![(pane.clone(), det0)]);
+
+    // Only 100ms later, Hook emits Done -> immediate BecameDone!
+    let t1 = t0 + Duration::milliseconds(100);
+    pane.hook_state = Some("done".into());
+    pane.hook_ts = Some(t1.timestamp());
+    pane.hook_detail = Some("hook complete".into());
+
+    let det1 = detect_pane(&pane, &cfg, t1).unwrap();
+    let probe1 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![pane.clone()],
+        probed_at: t1,
+    };
+    let events = tracker.update_host(&probe1, vec![(pane, det1)]);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], StateEvent::BecameDone { .. }));
+    assert!(tracker.get(&key).unwrap().unacked_done);
+}
+
+#[test]
+fn resists_false_positive_process_names() {
+    let custom = &[];
+
+    for benign in [
+        "python", "python3", "pip", "pip3", "ping", "vim", "nvim", "git", "2.1.11",
+    ] {
+        let pane = base_pane(benign);
+        assert_eq!(
+            identify_agent(&pane, custom),
+            None,
+            "command '{benign}' must not be misidentified as an agent"
+        );
+    }
+
+    // Non-wrapper commands referencing agent names in arguments must not match.
+    let mut vim_claude = base_pane("vim");
+    vim_claude.child_commands = vec!["vim /Users/me/projects/claude".into()];
+    assert_eq!(identify_agent(&vim_claude, custom), None);
+
+    let mut git_pi = base_pane("git");
+    git_pi.child_commands = vec!["git commit -m pi".into()];
+    assert_eq!(identify_agent(&git_pi, custom), None);
+
+    // Semver command WITH Claude title corroboration DOES identify Claude.
+    let mut claude_semver = base_pane("2.1.11");
+    claude_semver.pane_title = "✳ Claude Code".into();
+    assert_eq!(
+        identify_agent(&claude_semver, custom),
+        Some(AgentKind::Claude)
+    );
+
+    // Wrapped node running pi binary path DOES identify Pi.
+    let mut node_pi = base_pane("node");
+    node_pi.child_commands = vec!["node /usr/local/bin/pi".into()];
+    assert_eq!(identify_agent(&node_pi, custom), Some(AgentKind::Pi));
+}
+
+#[test]
+fn bare_shell_with_stale_hook_or_program_name_is_not_identified_as_agent() {
+    let cfg = Config::default();
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    for shell in [
+        "zsh", "-zsh", "/bin/zsh", "bash", "-bash", "sh", "fish", "nu", "pwsh",
+    ] {
+        let mut pane = base_pane(shell);
+        pane.hook_agent = Some("claude".into());
+        pane.hook_state = Some("done".into());
+        pane.hook_ts = Some(now.timestamp());
+        pane.pane_program_name = Some("claude".into());
+        pane.pane_program_state = Some("done".into());
+
+        assert!(
+            atm::detector::is_bare_shell(&pane),
+            "expected '{shell}' with no children to be classified as bare shell"
+        );
+        assert_eq!(
+            identify_agent(&pane, &cfg.custom_agents),
+            None,
+            "bare shell '{shell}' must ignore stale hook_agent / pane_program_name"
+        );
+        assert!(
+            detect_pane(&pane, &cfg, now).is_none(),
+            "detect_pane must return None for bare shell '{shell}'"
+        );
+    }
+
+    // Stale hook_ts (> hook_stale_secs) on a non-shell non-agent process is also ignored.
+    let mut stale_hook_pane = base_pane("sleep");
+    stale_hook_pane.hook_agent = Some("claude".into());
+    stale_hook_pane.hook_state = Some("done".into());
+    stale_hook_pane.hook_ts = Some(now.timestamp() - 1200);
+    assert!(
+        detect_pane(&stale_hook_pane, &cfg, now).is_none(),
+        "stale hook_agent past hook_stale_secs must be ignored"
+    );
+}
+
+#[test]
+fn acknowledging_hook_done_stays_idle_across_identical_polls_and_retriggers_on_new_hook_ts() {
+    let cfg = Config::default();
+    let mut tracker = StateTracker::new(cfg.working_hysteresis_ms);
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+    let key = PaneKey::new("local", "%7");
+
+    let mut pane = base_pane("claude");
+    pane.pane_id = "%7".into();
+    pane.hook_agent = Some("claude".into());
+    pane.hook_state = Some("done".into());
+    pane.hook_ts = Some(t0.timestamp());
+    pane.hook_detail = Some("turn 1 complete".into());
+
+    // Initial poll: Done -> emits BecameDone.
+    let det0 = detect_pane(&pane, &cfg, t0).expect("detected");
+    let probe0 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![pane.clone()],
+        probed_at: t0,
+    };
+    let ev0 = tracker.update_host(&probe0, vec![(pane.clone(), det0)]);
+    assert_eq!(ev0.len(), 1);
+    assert!(matches!(ev0[0], StateEvent::BecameDone { .. }));
+    assert!(tracker.get(&key).unwrap().state.is_done());
+    assert!(tracker.get(&key).unwrap().unacked_done);
+
+    // User acknowledges the Done pane -> transitions to Idle.
+    tracker.acknowledge(&key);
+    assert!(tracker.get(&key).unwrap().state.is_idle());
+    assert!(!tracker.get(&key).unwrap().unacked_done);
+
+    // Subsequent identical polls keep Idle and do NOT re-emit BecameDone.
+    for offset_secs in [1, 2, 5] {
+        let t = t0 + Duration::seconds(offset_secs);
+        let det = detect_pane(&pane, &cfg, t).expect("detected");
+        let probe = HostProbeResult {
+            host: "local".into(),
+            tmux_version: None,
+            panes: vec![pane.clone()],
+            probed_at: t,
+        };
+        let ev = tracker.update_host(&probe, vec![(pane.clone(), det)]);
+        assert!(
+            ev.is_empty(),
+            "identical post-ack poll at +{offset_secs}s must not emit events: {ev:?}"
+        );
+        let tracked = tracker.get(&key).unwrap();
+        assert!(
+            tracked.state.is_idle(),
+            "acknowledged hook Done must stay Idle across identical polls"
+        );
+        assert!(!tracked.unacked_done);
+    }
+
+    // A newer hook_ts for Done arrives -> emits BecameDone again!
+    let t_new = t0 + Duration::seconds(10);
+    pane.hook_ts = Some(t_new.timestamp());
+    let det_new = detect_pane(&pane, &cfg, t_new).expect("detected");
+    let probe_new = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![pane.clone()],
+        probed_at: t_new,
+    };
+    let ev_new = tracker.update_host(&probe_new, vec![(pane, det_new)]);
+    assert_eq!(ev_new.len(), 1);
+    assert!(matches!(ev_new[0], StateEvent::BecameDone { .. }));
+    let tracked_new = tracker.get(&key).unwrap();
+    assert!(tracked_new.state.is_done());
+    assert!(tracked_new.unacked_done);
+}

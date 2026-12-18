@@ -1,0 +1,1279 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, watch, Notify};
+use tokio::task::JoinSet;
+use tracing::debug;
+
+use crate::config::Config;
+use crate::detector::detect_pane;
+use crate::model::{HostHealth, HostProbeResult, PaneKey, TmuxVersion, TrackedPane};
+use crate::state::{StateEvent, StateTracker};
+use crate::transport::local::LocalTransport;
+use crate::transport::ssh::SshTransport;
+use crate::transport::ssh_detect::{detect_active_ssh_hosts, DetectedSshHost};
+use crate::transport::HostTransport;
+
+const SSH_DETECT_INTERVAL: Duration = Duration::from_secs(5);
+const MIN_POLL_INTERVAL_MS: u64 = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub name: String,
+    pub ssh_target: Option<String>,
+    pub is_local: bool,
+    pub auto_detected: bool,
+    pub health: HostHealth,
+    pub tmux_version: Option<TmuxVersion>,
+    pub agent_count: usize,
+    pub last_ok: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardSnapshot {
+    pub hosts: Vec<HostInfo>,
+    pub panes: Vec<TrackedPane>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for DashboardSnapshot {
+    fn default() -> Self {
+        Self {
+            hosts: Vec::new(),
+            panes: Vec::new(),
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SupervisorEvent {
+    State(StateEvent),
+    HostOffline { host: String, error: String },
+    HostRecovered { host: String },
+}
+
+pub struct InitialHost {
+    pub transport: Arc<dyn HostTransport>,
+    pub ssh_target: Option<String>,
+    pub auto_detected: bool,
+    pub poll_interval: Duration,
+}
+
+pub struct SupervisorHandle {
+    pub snapshot_rx: watch::Receiver<DashboardSnapshot>,
+    pub events_rx: mpsc::UnboundedReceiver<SupervisorEvent>,
+    refresh_notify: Arc<Notify>,
+    refresh_epoch: Arc<AtomicU64>,
+    cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
+    shutdown_tx: watch::Sender<bool>,
+    transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
+}
+
+impl SupervisorHandle {
+    pub fn refresh_now(&self) {
+        self.refresh_epoch.fetch_add(1, Ordering::SeqCst);
+        self.refresh_notify.notify_waiters();
+    }
+
+    pub fn acknowledge(&self, key: &PaneKey) {
+        let _ = self.cmd_tx.send(CoordinatorMsg::Acknowledge(key.clone()));
+    }
+
+    pub fn transport_for(&self, host: &str) -> Option<Arc<dyn HostTransport>> {
+        let guard = self.transports.read().ok()?;
+        guard.get(host).cloned()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.cmd_tx.send(CoordinatorMsg::Shutdown);
+        self.refresh_notify.notify_waiters();
+    }
+}
+
+pub struct Supervisor;
+
+impl Supervisor {
+    pub fn spawn(config: Config, extra_hosts: Vec<String>) -> SupervisorHandle {
+        let initial_hosts = build_initial_hosts(&config, &extra_hosts);
+        Self::spawn_with_transports(config, initial_hosts)
+    }
+
+    pub fn spawn_with_transports(
+        config: Config,
+        initial_hosts: Vec<InitialHost>,
+    ) -> SupervisorHandle {
+        let refresh_notify = Arc::new(Notify::new());
+        let refresh_epoch = Arc::new(AtomicU64::new(0));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<CoordinatorMsg>();
+        let (events_tx, events_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
+        let transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+
+        let mut managed_hosts: HashMap<String, ManagedHost> = HashMap::new();
+
+        for host in initial_hosts {
+            let name = host.transport.host_name().to_string();
+            let is_local = host.transport.is_local();
+
+            if let Ok(mut guard) = transports.write() {
+                guard.insert(name.clone(), Arc::clone(&host.transport));
+            }
+
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let (known_panes_tx, known_panes_rx) = watch::channel(Vec::new());
+
+            spawn_host_worker(
+                Arc::clone(&host.transport),
+                host.poll_interval,
+                known_panes_rx,
+                cmd_tx.clone(),
+                Arc::clone(&refresh_notify),
+                Arc::clone(&refresh_epoch),
+                stop_rx,
+            );
+
+            managed_hosts.insert(
+                name.clone(),
+                ManagedHost {
+                    info: HostInfo {
+                        name,
+                        ssh_target: host.ssh_target,
+                        is_local,
+                        auto_detected: host.auto_detected,
+                        health: HostHealth::Connecting,
+                        tmux_version: None,
+                        agent_count: 0,
+                        last_ok: None,
+                    },
+                    stop_tx,
+                    known_panes_tx,
+                    ssh_present: true,
+                },
+            );
+        }
+
+        let initial_snapshot = DashboardSnapshot {
+            hosts: sorted_host_infos(&managed_hosts),
+            panes: Vec::new(),
+            updated_at: Utc::now(),
+        };
+        let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+
+        if config.auto_detect_ssh {
+            let ignore_hosts = config.ssh_ignore_hosts.clone();
+            let control_dir = SshTransport::default_control_dir();
+            let detect_cmd_tx = cmd_tx.clone();
+            let detect_shutdown_rx = shutdown_rx.clone();
+
+            tokio::spawn(async move {
+                run_ssh_detector(ignore_hosts, control_dir, detect_cmd_tx, detect_shutdown_rx)
+                    .await;
+            });
+        }
+
+        let coordinator_transports = Arc::clone(&transports);
+        let coordinator_refresh = Arc::clone(&refresh_notify);
+        let coordinator_epoch = Arc::clone(&refresh_epoch);
+        let coordinator_cmd_tx = cmd_tx.clone();
+
+        tokio::spawn(async move {
+            run_coordinator(
+                config,
+                managed_hosts,
+                cmd_rx,
+                coordinator_cmd_tx,
+                snapshot_tx,
+                events_tx,
+                coordinator_transports,
+                coordinator_refresh,
+                coordinator_epoch,
+                shutdown_rx,
+            )
+            .await;
+        });
+
+        SupervisorHandle {
+            snapshot_rx,
+            events_rx,
+            refresh_notify,
+            refresh_epoch,
+            cmd_tx,
+            shutdown_tx,
+            transports,
+        }
+    }
+}
+
+pub fn backoff_duration(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::from_secs(0),
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(5),
+        3 => Duration::from_secs(15),
+        _ => Duration::from_secs(30),
+    }
+}
+
+pub async fn probe_all_once(
+    config: &Config,
+    host_filter: Option<&str>,
+    extra_hosts: &[String],
+) -> (Vec<HostInfo>, Vec<HostProbeResult>) {
+    let filters: Vec<String> = host_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+    probe_hosts_once(config, &filters, extra_hosts).await
+}
+
+pub async fn probe_hosts_once(
+    config: &Config,
+    host_filters: &[String],
+    extra_hosts: &[String],
+) -> (Vec<HostInfo>, Vec<HostProbeResult>) {
+    let mut candidates = build_initial_hosts(config, extra_hosts);
+
+    if config.auto_detect_ssh {
+        let detected = detect_active_ssh_hosts(
+            &config.ssh_ignore_hosts,
+            &SshTransport::default_control_dir(),
+        )
+        .await;
+        append_detected_candidates(&mut candidates, detected, remote_poll_interval(config));
+    }
+
+    let selected = select_candidates(candidates, host_filters, remote_poll_interval(config));
+
+    let mut join_set = JoinSet::new();
+    for item in selected {
+        let name = item.transport.host_name().to_string();
+        let is_local = item.transport.is_local();
+        let ssh_target = item.ssh_target;
+        let auto_detected = item.auto_detected;
+        let transport = item.transport;
+
+        join_set.spawn(async move {
+            let outcome = transport.probe(&[]).await;
+            (name, ssh_target, is_local, auto_detected, outcome)
+        });
+    }
+
+    let mut host_infos = Vec::new();
+    let mut probe_results = Vec::new();
+
+    while let Some(joined) = join_set.join_next().await {
+        let Ok((name, ssh_target, is_local, auto_detected, outcome)) = joined else {
+            continue;
+        };
+
+        match outcome {
+            Ok(probe) => {
+                let agent_count = probe
+                    .panes
+                    .iter()
+                    .filter(|pane| detect_pane(pane, config, probe.probed_at).is_some())
+                    .count();
+
+                host_infos.push(HostInfo {
+                    name,
+                    ssh_target,
+                    is_local,
+                    auto_detected,
+                    health: HostHealth::Connected,
+                    tmux_version: probe.tmux_version.clone(),
+                    agent_count,
+                    last_ok: Some(probe.probed_at),
+                });
+                probe_results.push(probe);
+            }
+            Err(err) => {
+                host_infos.push(HostInfo {
+                    name,
+                    ssh_target,
+                    is_local,
+                    auto_detected,
+                    health: HostHealth::Offline(err.to_string()),
+                    tmux_version: None,
+                    agent_count: 0,
+                    last_ok: None,
+                });
+            }
+        }
+    }
+
+    sort_host_infos(&mut host_infos);
+    probe_results.sort_by(|a, b| {
+        let a_local = a.host == "local";
+        let b_local = b.host == "local";
+        b_local.cmp(&a_local).then_with(|| a.host.cmp(&b.host))
+    });
+
+    (host_infos, probe_results)
+}
+
+enum CoordinatorMsg {
+    ProbeSucceeded {
+        host: String,
+        result: HostProbeResult,
+    },
+    ProbeFailed {
+        host: String,
+        error: String,
+    },
+    SshDetected(Vec<DetectedSshHost>),
+    Acknowledge(PaneKey),
+    Shutdown,
+}
+
+struct ManagedHost {
+    info: HostInfo,
+    stop_tx: watch::Sender<bool>,
+    known_panes_tx: watch::Sender<Vec<String>>,
+    ssh_present: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_coordinator(
+    config: Config,
+    mut hosts: HashMap<String, ManagedHost>,
+    mut cmd_rx: mpsc::UnboundedReceiver<CoordinatorMsg>,
+    cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
+    snapshot_tx: watch::Sender<DashboardSnapshot>,
+    events_tx: mpsc::UnboundedSender<SupervisorEvent>,
+    transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
+    refresh_notify: Arc<Notify>,
+    refresh_epoch: Arc<AtomicU64>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut tracker = StateTracker::new(config.working_hysteresis_ms);
+
+    loop {
+        let msg = tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            maybe_msg = cmd_rx.recv() => {
+                match maybe_msg {
+                    Some(msg) => msg,
+                    None => break,
+                }
+            }
+        };
+
+        match msg {
+            CoordinatorMsg::Shutdown => break,
+            CoordinatorMsg::Acknowledge(key) => {
+                tracker.acknowledge(&key);
+                publish_snapshot(&snapshot_tx, &hosts, &tracker);
+            }
+            CoordinatorMsg::ProbeSucceeded { host, result } => {
+                if !hosts.contains_key(&host) {
+                    continue;
+                }
+
+                let detections = result
+                    .panes
+                    .iter()
+                    .filter_map(|pane| {
+                        detect_pane(pane, &config, result.probed_at).map(|det| (pane.clone(), det))
+                    })
+                    .collect();
+
+                let state_events = tracker.update_host(&result, detections);
+                for ev in state_events {
+                    let _ = events_tx.send(SupervisorEvent::State(ev));
+                }
+
+                let known_ids = tracker.known_pane_ids_for_host(&host);
+                let agent_count = known_ids.len();
+
+                let should_prune = if let Some(managed) = hosts.get_mut(&host) {
+                    let was_offline = matches!(managed.info.health, HostHealth::Offline(_));
+                    managed.info.health = HostHealth::Connected;
+                    managed.info.tmux_version = result.tmux_version;
+                    managed.info.agent_count = agent_count;
+                    managed.info.last_ok = Some(result.probed_at);
+                    let _ = managed.known_panes_tx.send(known_ids);
+
+                    if was_offline {
+                        let _ =
+                            events_tx.send(SupervisorEvent::HostRecovered { host: host.clone() });
+                    }
+
+                    managed.info.auto_detected && !managed.ssh_present && agent_count == 0
+                } else {
+                    false
+                };
+
+                if should_prune {
+                    prune_host(&host, &mut hosts, &transports, &mut tracker, &events_tx);
+                }
+
+                publish_snapshot(&snapshot_tx, &hosts, &tracker);
+            }
+            CoordinatorMsg::ProbeFailed { host, error } => {
+                if !hosts.contains_key(&host) {
+                    continue;
+                }
+
+                let should_prune = if let Some(managed) = hosts.get_mut(&host) {
+                    let was_offline = matches!(managed.info.health, HostHealth::Offline(_));
+                    managed.info.health = HostHealth::Offline(error.clone());
+                    if !was_offline {
+                        let _ = events_tx.send(SupervisorEvent::HostOffline {
+                            host: host.clone(),
+                            error,
+                        });
+                    }
+
+                    managed.info.auto_detected && !managed.ssh_present
+                } else {
+                    false
+                };
+
+                if should_prune {
+                    prune_host(&host, &mut hosts, &transports, &mut tracker, &events_tx);
+                }
+
+                publish_snapshot(&snapshot_tx, &hosts, &tracker);
+            }
+            CoordinatorMsg::SshDetected(detected_list) => {
+                let mut changed = false;
+                let detected_targets: HashSet<String> = detected_list
+                    .iter()
+                    .map(|d| d.target.to_ascii_lowercase())
+                    .collect();
+
+                for detected in detected_list {
+                    if host_already_managed(&hosts, &detected.target) {
+                        continue;
+                    }
+
+                    let name = unique_host_name(&hosts, &detected.display_name, &detected.target);
+                    let transport: Arc<dyn HostTransport> = Arc::new(SshTransport::new(
+                        name.clone(),
+                        detected.target.clone(),
+                        None,
+                        None,
+                    ));
+
+                    if let Ok(mut guard) = transports.write() {
+                        guard.insert(name.clone(), Arc::clone(&transport));
+                    }
+
+                    let (stop_tx, stop_rx) = watch::channel(false);
+                    let (known_panes_tx, known_panes_rx) = watch::channel(Vec::new());
+
+                    spawn_host_worker(
+                        transport,
+                        remote_poll_interval(&config),
+                        known_panes_rx,
+                        cmd_tx.clone(),
+                        Arc::clone(&refresh_notify),
+                        Arc::clone(&refresh_epoch),
+                        stop_rx,
+                    );
+
+                    hosts.insert(
+                        name.clone(),
+                        ManagedHost {
+                            info: HostInfo {
+                                name,
+                                ssh_target: Some(detected.target),
+                                is_local: false,
+                                auto_detected: true,
+                                health: HostHealth::Connecting,
+                                tmux_version: None,
+                                agent_count: 0,
+                                last_ok: None,
+                            },
+                            stop_tx,
+                            known_panes_tx,
+                            ssh_present: true,
+                        },
+                    );
+                    changed = true;
+                }
+
+                let mut to_prune = Vec::new();
+                for (name, managed) in hosts.iter_mut() {
+                    if !managed.info.auto_detected {
+                        continue;
+                    }
+                    let present = managed
+                        .info
+                        .ssh_target
+                        .as_deref()
+                        .map(|t| detected_targets.contains(&t.to_ascii_lowercase()))
+                        .unwrap_or(false);
+                    managed.ssh_present = present;
+                    if !present
+                        && (managed.info.agent_count == 0
+                            || matches!(managed.info.health, HostHealth::Offline(_)))
+                    {
+                        to_prune.push(name.clone());
+                    }
+                }
+
+                for name in to_prune {
+                    prune_host(&name, &mut hosts, &transports, &mut tracker, &events_tx);
+                    changed = true;
+                }
+
+                if changed {
+                    publish_snapshot(&snapshot_tx, &hosts, &tracker);
+                }
+            }
+        }
+    }
+
+    for managed in hosts.values() {
+        let _ = managed.stop_tx.send(true);
+    }
+}
+
+fn spawn_host_worker(
+    transport: Arc<dyn HostTransport>,
+    poll_interval: Duration,
+    known_panes_rx: watch::Receiver<Vec<String>>,
+    cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
+    refresh_notify: Arc<Notify>,
+    refresh_epoch: Arc<AtomicU64>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let host = transport.host_name().to_string();
+        let mut consecutive_failures: u32 = 0;
+
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+
+            let epoch_before = refresh_epoch.load(Ordering::SeqCst);
+            let known_panes = known_panes_rx.borrow().clone();
+            let probe_result = tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = transport.probe(&known_panes) => res,
+            };
+
+            let wait = match probe_result {
+                Ok(result) => {
+                    consecutive_failures = 0;
+                    if cmd_tx
+                        .send(CoordinatorMsg::ProbeSucceeded {
+                            host: host.clone(),
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    poll_interval
+                }
+                Err(err) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if cmd_tx
+                        .send(CoordinatorMsg::ProbeFailed {
+                            host: host.clone(),
+                            error: err.to_string(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    backoff_duration(consecutive_failures)
+                }
+            };
+
+            let notified = refresh_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if refresh_epoch.load(Ordering::SeqCst) != epoch_before {
+                consecutive_failures = 0;
+                continue;
+            }
+
+            tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = &mut notified => {
+                    consecutive_failures = 0;
+                }
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+
+        debug!(host = %host, "host worker stopped");
+    });
+}
+
+async fn run_ssh_detector(
+    ignore_hosts: Vec<String>,
+    control_dir: std::path::PathBuf,
+    cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let detected = detect_active_ssh_hosts(&ignore_hosts, &control_dir).await;
+        if cmd_tx.send(CoordinatorMsg::SshDetected(detected)).is_err() {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(SSH_DETECT_INTERVAL) => {}
+        }
+    }
+}
+
+fn build_initial_hosts(config: &Config, extra_hosts: &[String]) -> Vec<InitialHost> {
+    let mut items = Vec::new();
+    let local_interval = Duration::from_millis(config.poll_interval_ms.max(MIN_POLL_INTERVAL_MS));
+    let default_remote_interval = remote_poll_interval(config);
+
+    items.push(InitialHost {
+        transport: Arc::new(LocalTransport::new()),
+        ssh_target: None,
+        auto_detected: false,
+        poll_interval: local_interval,
+    });
+
+    for host_cfg in &config.hosts {
+        if !host_cfg.enabled {
+            continue;
+        }
+        let target = host_cfg.ssh_target.trim();
+        let name = host_cfg.name.trim();
+        if target.is_empty() || name.is_empty() || name == "local" {
+            continue;
+        }
+        if candidate_exists(&items, target) {
+            continue;
+        }
+        let unique_name = unique_candidate_name(&items, name, target);
+
+        let interval = Duration::from_millis(
+            host_cfg
+                .poll_interval_ms
+                .unwrap_or(config.remote_poll_interval_ms)
+                .max(MIN_POLL_INTERVAL_MS),
+        );
+
+        items.push(InitialHost {
+            transport: Arc::new(SshTransport::new(
+                unique_name,
+                target.to_string(),
+                host_cfg.tmux_bin.clone(),
+                host_cfg.tmux_socket.clone(),
+            )),
+            ssh_target: Some(target.to_string()),
+            auto_detected: false,
+            poll_interval: interval,
+        });
+    }
+
+    for raw in extra_hosts {
+        let target = raw.trim();
+        if target.is_empty() || target == "local" {
+            continue;
+        }
+        if candidate_exists(&items, target) {
+            continue;
+        }
+        let preferred_name = derive_display_name(target);
+        let name = unique_candidate_name(&items, &preferred_name, target);
+        items.push(InitialHost {
+            transport: Arc::new(SshTransport::new(name, target.to_string(), None, None)),
+            ssh_target: Some(target.to_string()),
+            auto_detected: false,
+            poll_interval: default_remote_interval,
+        });
+    }
+
+    items
+}
+
+fn append_detected_candidates(
+    candidates: &mut Vec<InitialHost>,
+    detected: Vec<DetectedSshHost>,
+    poll_interval: Duration,
+) {
+    for item in detected {
+        if candidate_exists(candidates, &item.target) {
+            continue;
+        }
+        let name = unique_candidate_name(candidates, &item.display_name, &item.target);
+        candidates.push(InitialHost {
+            transport: Arc::new(SshTransport::new(name, item.target.clone(), None, None)),
+            ssh_target: Some(item.target),
+            auto_detected: true,
+            poll_interval,
+        });
+    }
+}
+
+fn select_candidates(
+    candidates: Vec<InitialHost>,
+    host_filters: &[String],
+    default_remote_interval: Duration,
+) -> Vec<InitialHost> {
+    let normalized_filters: Vec<String> = host_filters
+        .iter()
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+
+    if normalized_filters.is_empty() {
+        return candidates;
+    }
+
+    let mut remaining = candidates;
+    let mut selected = Vec::new();
+
+    for filter in normalized_filters {
+        let filter_lower = filter.to_ascii_lowercase();
+        if let Some(pos) = remaining.iter().position(|item| {
+            item.transport.host_name().eq_ignore_ascii_case(&filter)
+                || item
+                    .ssh_target
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(&filter))
+        }) {
+            selected.push(remaining.remove(pos));
+            continue;
+        }
+
+        if filter_lower == "local" {
+            continue;
+        }
+
+        let already_selected = selected.iter().any(|item| {
+            item.transport.host_name().eq_ignore_ascii_case(&filter)
+                || item
+                    .ssh_target
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(&filter))
+        });
+        if already_selected {
+            continue;
+        }
+
+        let preferred_name = derive_display_name(&filter);
+        let name = unique_candidate_name(&selected, &preferred_name, &filter);
+        selected.push(InitialHost {
+            transport: Arc::new(SshTransport::new(name, filter.clone(), None, None)),
+            ssh_target: Some(filter),
+            auto_detected: false,
+            poll_interval: default_remote_interval,
+        });
+    }
+
+    selected
+}
+
+fn remote_poll_interval(config: &Config) -> Duration {
+    Duration::from_millis(config.remote_poll_interval_ms.max(MIN_POLL_INTERVAL_MS))
+}
+
+fn derive_display_name(target: &str) -> String {
+    target
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(target)
+        .to_string()
+}
+
+fn candidate_exists(items: &[InitialHost], target: &str) -> bool {
+    items.iter().any(|item| {
+        item.ssh_target
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(target))
+    })
+}
+
+fn unique_candidate_name(items: &[InitialHost], preferred: &str, fallback: &str) -> String {
+    let is_taken = |candidate: &str| {
+        items
+            .iter()
+            .any(|item| item.transport.host_name().eq_ignore_ascii_case(candidate))
+    };
+    if !is_taken(preferred) {
+        return preferred.to_string();
+    }
+    if !is_taken(fallback) {
+        return fallback.to_string();
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{fallback}-{suffix}");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn host_already_managed(hosts: &HashMap<String, ManagedHost>, target: &str) -> bool {
+    hosts.values().any(|managed| {
+        managed
+            .info
+            .ssh_target
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(target))
+    })
+}
+
+fn unique_host_name(
+    hosts: &HashMap<String, ManagedHost>,
+    preferred: &str,
+    fallback: &str,
+) -> String {
+    let is_taken = |candidate: &str| {
+        hosts
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(candidate))
+    };
+    if !is_taken(preferred) {
+        return preferred.to_string();
+    }
+    if !is_taken(fallback) {
+        return fallback.to_string();
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{fallback}-{suffix}");
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn prune_host(
+    name: &str,
+    hosts: &mut HashMap<String, ManagedHost>,
+    transports: &Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
+    tracker: &mut StateTracker,
+    events_tx: &mpsc::UnboundedSender<SupervisorEvent>,
+) {
+    if let Some(removed) = hosts.remove(name) {
+        let _ = removed.stop_tx.send(true);
+    }
+    if let Ok(mut guard) = transports.write() {
+        guard.remove(name);
+    }
+    for ev in tracker.remove_host(name) {
+        let _ = events_tx.send(SupervisorEvent::State(ev));
+    }
+}
+
+fn publish_snapshot(
+    snapshot_tx: &watch::Sender<DashboardSnapshot>,
+    hosts: &HashMap<String, ManagedHost>,
+    tracker: &StateTracker,
+) {
+    let snapshot = DashboardSnapshot {
+        hosts: sorted_host_infos(hosts),
+        panes: tracker.panes().into_iter().cloned().collect(),
+        updated_at: Utc::now(),
+    };
+    let _ = snapshot_tx.send(snapshot);
+}
+
+fn sorted_host_infos(hosts: &HashMap<String, ManagedHost>) -> Vec<HostInfo> {
+    let mut infos: Vec<HostInfo> = hosts.values().map(|m| m.info.clone()).collect();
+    sort_host_infos(&mut infos);
+    infos
+}
+
+fn sort_host_infos(infos: &mut [HostInfo]) {
+    infos.sort_by(|a, b| {
+        b.is_local
+            .cmp(&a.is_local)
+            .then_with(|| a.auto_detected.cmp(&b.auto_detected))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    use anyhow::{bail, Result};
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::model::{AgentKind, AgentState, RawPane};
+
+    struct MockTransport {
+        name: String,
+        is_local: bool,
+        responses: Mutex<Vec<Result<HostProbeResult, String>>>,
+        calls: AtomicUsize,
+    }
+
+    impl MockTransport {
+        fn new(name: &str, responses: Vec<Result<HostProbeResult, String>>) -> Self {
+            Self {
+                name: name.to_string(),
+                is_local: false,
+                responses: Mutex::new(responses),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HostTransport for MockTransport {
+        fn host_name(&self) -> &str {
+            &self.name
+        }
+
+        fn is_local(&self) -> bool {
+            self.is_local
+        }
+
+        async fn probe(&self, _capture_panes: &[String]) -> Result<HostProbeResult> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self.responses.lock().expect("lock responses");
+            let selected = if idx < guard.len() {
+                &guard[idx]
+            } else {
+                guard.last().expect("at least one mock response")
+            };
+            match selected {
+                Ok(probe) => {
+                    let mut cloned = probe.clone();
+                    cloned.probed_at = Utc::now();
+                    Ok(cloned)
+                }
+                Err(msg) => bail!("{msg}"),
+            }
+        }
+
+        async fn exec_tmux(&self, _args: &[&str], _stdin_data: Option<&[u8]>) -> Result<String> {
+            Ok("ok".to_string())
+        }
+    }
+
+    fn claude_done_probe(host: &str) -> HostProbeResult {
+        HostProbeResult {
+            host: host.to_string(),
+            tmux_version: TmuxVersion::parse("tmux 3.5a"),
+            panes: vec![RawPane {
+                session_name: "work".to_string(),
+                window_index: 0,
+                window_name: "claude".to_string(),
+                pane_id: "%1".to_string(),
+                pane_pid: 4242,
+                pane_current_command: "claude".to_string(),
+                pane_current_path: "/srv/app".to_string(),
+                hook_agent: Some("claude".to_string()),
+                hook_state: Some("done".to_string()),
+                hook_ts: Some(Utc::now().timestamp()),
+                hook_detail: Some("finished tests".to_string()),
+                ..RawPane::default()
+            }],
+            probed_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn backoff_duration_follows_expected_exponential_schedule() {
+        assert_eq!(backoff_duration(0), Duration::from_secs(0));
+        assert_eq!(backoff_duration(1), Duration::from_secs(2));
+        assert_eq!(backoff_duration(2), Duration::from_secs(5));
+        assert_eq!(backoff_duration(3), Duration::from_secs(15));
+        assert_eq!(backoff_duration(4), Duration::from_secs(30));
+        assert_eq!(backoff_duration(9), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn supervisor_updates_snapshot_tracks_offline_recovery_and_acknowledges() {
+        let config = Config {
+            auto_detect_ssh: false,
+            ..Config::default()
+        };
+
+        let mock = Arc::new(MockTransport::new(
+            "devbox",
+            vec![
+                Ok(claude_done_probe("devbox")),
+                Err("SSH connection/auth failed for 'devbox': Connection refused".to_string()),
+                Ok(claude_done_probe("devbox")),
+            ],
+        ));
+
+        let mut handle = Supervisor::spawn_with_transports(
+            config,
+            vec![InitialHost {
+                transport: mock,
+                ssh_target: Some("devbox".to_string()),
+                auto_detected: false,
+                poll_interval: Duration::from_secs(60),
+            }],
+        );
+
+        assert!(handle.transport_for("devbox").is_some());
+        assert!(handle.transport_for("unknown").is_none());
+
+        // Wait for initial successful probe to populate snapshot.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = handle.snapshot_rx.borrow_and_update().clone();
+                if snap.panes.len() == 1
+                    && snap
+                        .hosts
+                        .iter()
+                        .any(|h| h.name == "devbox" && h.health == HostHealth::Connected)
+                {
+                    assert_eq!(snap.panes[0].agent, AgentKind::Claude);
+                    assert!(snap.panes[0].state.is_done());
+                    assert!(snap.panes[0].unacked_done);
+                    break;
+                }
+                handle
+                    .snapshot_rx
+                    .changed()
+                    .await
+                    .expect("snapshot channel");
+            }
+        })
+        .await
+        .expect("timed out waiting for initial connected snapshot");
+
+        // Trigger second probe which fails -> HostOffline event + Offline health.
+        handle.refresh_now();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = handle.events_rx.recv().await.expect("event channel");
+                if let SupervisorEvent::HostOffline { host, error } = ev {
+                    assert_eq!(host, "devbox");
+                    assert!(error.contains("Connection refused"));
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for HostOffline event");
+
+        // Trigger third probe immediately via refresh_now (bypasses 2s backoff) -> HostRecovered.
+        handle.refresh_now();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = handle.events_rx.recv().await.expect("event channel");
+                if let SupervisorEvent::HostRecovered { host } = ev {
+                    assert_eq!(host, "devbox");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for HostRecovered event");
+
+        // Acknowledge the done pane and verify unacked_done clears in snapshot.
+        let key = PaneKey::new("devbox", "%1");
+        handle.acknowledge(&key);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = handle.snapshot_rx.borrow_and_update().clone();
+                if let Some(pane) = snap.panes.iter().find(|p| p.key == key) {
+                    if !pane.unacked_done && pane.state == AgentState::Idle {
+                        break;
+                    }
+                }
+                handle
+                    .snapshot_rx
+                    .changed()
+                    .await
+                    .expect("snapshot channel");
+            }
+        })
+        .await
+        .expect("timed out waiting for acknowledged snapshot");
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn multi_user_ssh_targets_are_tracked_without_collision() {
+        let cfg = Config {
+            auto_detect_ssh: false,
+            ..Config::default()
+        };
+        let extra = vec!["alice@devbox".to_string(), "bob@devbox".to_string()];
+        let initial = build_initial_hosts(&cfg, &extra);
+
+        let remote_targets: Vec<(&str, &str)> = initial
+            .iter()
+            .filter_map(|h| {
+                h.ssh_target
+                    .as_deref()
+                    .map(|t| (h.transport.host_name(), t))
+            })
+            .collect();
+        assert_eq!(
+            remote_targets,
+            vec![("devbox", "alice@devbox"), ("bob@devbox", "bob@devbox")]
+        );
+
+        // Also verify append_detected_candidates and host_already_managed keep both users.
+        let mut candidates = build_initial_hosts(&cfg, &["alice@devbox".to_string()]);
+        append_detected_candidates(
+            &mut candidates,
+            vec![
+                DetectedSshHost {
+                    target: "alice@devbox".to_string(),
+                    display_name: "devbox".to_string(),
+                },
+                DetectedSshHost {
+                    target: "bob@devbox".to_string(),
+                    display_name: "devbox".to_string(),
+                },
+            ],
+            Duration::from_secs(2),
+        );
+        let targets_after: Vec<(&str, &str)> = candidates
+            .iter()
+            .filter_map(|h| {
+                h.ssh_target
+                    .as_deref()
+                    .map(|t| (h.transport.host_name(), t))
+            })
+            .collect();
+        assert_eq!(
+            targets_after,
+            vec![("devbox", "alice@devbox"), ("bob@devbox", "bob@devbox")]
+        );
+
+        let (stop_tx, _) = watch::channel(false);
+        let (known_tx, _) = watch::channel(Vec::new());
+        let mut managed = HashMap::new();
+        managed.insert(
+            "devbox".to_string(),
+            ManagedHost {
+                info: HostInfo {
+                    name: "devbox".to_string(),
+                    ssh_target: Some("alice@devbox".to_string()),
+                    is_local: false,
+                    auto_detected: true,
+                    health: HostHealth::Connected,
+                    tmux_version: None,
+                    agent_count: 0,
+                    last_ok: None,
+                },
+                stop_tx,
+                known_panes_tx: known_tx,
+                ssh_present: true,
+            },
+        );
+        assert!(host_already_managed(&managed, "alice@devbox"));
+        assert!(host_already_managed(&managed, "ALICE@DEVBOX"));
+        assert!(!host_already_managed(&managed, "bob@devbox"));
+        assert_eq!(
+            unique_host_name(&managed, "devbox", "bob@devbox"),
+            "bob@devbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn prunes_offline_auto_detected_host_and_clears_stale_panes() {
+        let config = Config {
+            auto_detect_ssh: false,
+            ..Config::default()
+        };
+
+        let mock = Arc::new(MockTransport::new(
+            "ephemeral",
+            vec![
+                Ok(claude_done_probe("ephemeral")),
+                Err("SSH connection/auth failed for 'ephemeral': Connection reset".to_string()),
+            ],
+        ));
+
+        let mut handle = Supervisor::spawn_with_transports(
+            config,
+            vec![InitialHost {
+                transport: mock,
+                ssh_target: Some("ephemeral".to_string()),
+                auto_detected: true,
+                poll_interval: Duration::from_secs(60),
+            }],
+        );
+
+        // Wait until initial probe populates one pane on the auto-detected host.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = handle.snapshot_rx.borrow_and_update().clone();
+                if snap.panes.len() == 1 && snap.hosts.len() == 1 {
+                    break;
+                }
+                handle
+                    .snapshot_rx
+                    .changed()
+                    .await
+                    .expect("snapshot channel");
+            }
+        })
+        .await
+        .expect("initial snapshot");
+
+        // Simulate local SSH process exiting (auto-detected host no longer present in `ps`).
+        let _ = handle.cmd_tx.send(CoordinatorMsg::SshDetected(Vec::new()));
+
+        // Next probe fails -> host must be pruned AND its stale pane removed from tracker.
+        handle.refresh_now();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = handle.snapshot_rx.borrow_and_update().clone();
+                if snap.hosts.is_empty() && snap.panes.is_empty() {
+                    break;
+                }
+                handle
+                    .snapshot_rx
+                    .changed()
+                    .await
+                    .expect("snapshot channel");
+            }
+        })
+        .await
+        .expect("timed out waiting for offline auto-detected host to be pruned");
+
+        assert!(handle.transport_for("ephemeral").is_none());
+        handle.shutdown();
+    }
+}

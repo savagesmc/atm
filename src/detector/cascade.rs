@@ -1,0 +1,172 @@
+use chrono::{DateTime, Utc};
+
+use crate::config::Config;
+use crate::detector::identify::identify_agent_at;
+use crate::detector::parsers::{parser_for_agent, strip_ansi_lines, HeuristicAssessment};
+use crate::model::{AgentKind, AgentState, DetectionResult, DetectionSource, RawPane, WaitKind};
+
+pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Option<DetectionResult> {
+    let agent = identify_agent_at(pane, config, now)?;
+
+    if let Some((state, reason)) = eval_osc7501(pane) {
+        return Some(DetectionResult {
+            agent,
+            state,
+            source: DetectionSource::Osc7501,
+            reason,
+        });
+    }
+
+    let mut heuristic_cache: Option<HeuristicAssessment> = None;
+
+    if let Some((state, reason)) = eval_hook_option(pane, config, now, &agent, &mut heuristic_cache)
+    {
+        return Some(DetectionResult {
+            agent,
+            state,
+            source: DetectionSource::HookOption,
+            reason,
+        });
+    }
+
+    if let Some((state, reason)) = eval_osc94(pane) {
+        return Some(DetectionResult {
+            agent,
+            state,
+            source: DetectionSource::Osc94,
+            reason,
+        });
+    }
+
+    let heuristic = heuristic_cache.unwrap_or_else(|| compute_heuristic(pane, &agent, config));
+
+    Some(DetectionResult {
+        agent,
+        state: heuristic.state,
+        source: DetectionSource::Heuristic,
+        reason: heuristic.reason,
+    })
+}
+
+fn compute_heuristic(pane: &RawPane, agent: &AgentKind, config: &Config) -> HeuristicAssessment {
+    let plain_lines = pane
+        .captured_ansi
+        .as_deref()
+        .map(strip_ansi_lines)
+        .unwrap_or_default();
+    let parser = parser_for_agent(agent, &config.custom_agents);
+    parser.parse(pane, &plain_lines)
+}
+
+fn eval_osc7501(pane: &RawPane) -> Option<(AgentState, String)> {
+    let raw_state = pane.pane_program_state.as_deref()?.trim();
+    if raw_state.is_empty() {
+        return None;
+    }
+
+    let detail = pane.pane_program_message.clone();
+    let state = parse_named_state(raw_state, detail)?;
+    Some((state, format!("OSC 7501 pane_program_state={raw_state}")))
+}
+
+fn eval_hook_option(
+    pane: &RawPane,
+    config: &Config,
+    now: DateTime<Utc>,
+    agent: &AgentKind,
+    heuristic_cache: &mut Option<HeuristicAssessment>,
+) -> Option<(AgentState, String)> {
+    let raw_state = pane.hook_state.as_deref()?.trim();
+    if raw_state.is_empty() {
+        return None;
+    }
+
+    if let Some(hook_ts) = pane.hook_ts {
+        let age_secs = now.timestamp().saturating_sub(hook_ts);
+        if age_secs > config.hook_stale_secs as i64 {
+            return None;
+        }
+    }
+
+    let state = parse_named_state(raw_state, pane.hook_detail.clone())?;
+
+    // Retire stale waiting hooks when captured pane content clearly shows active work or an idle prompt.
+    if state.is_waiting() && pane.captured_ansi.is_some() {
+        let heuristic =
+            heuristic_cache.get_or_insert_with(|| compute_heuristic(pane, agent, config));
+        if heuristic.confident
+            && matches!(
+                heuristic.state,
+                AgentState::Working { .. } | AgentState::Idle
+            )
+        {
+            return None;
+        }
+    }
+
+    Some((state, format!("tmux hook @atm_state={raw_state}")))
+}
+
+fn eval_osc94(pane: &RawPane) -> Option<(AgentState, String)> {
+    let pb = pane.pane_pb_state.as_deref()?.trim();
+    match pb {
+        "1" => Some((
+            AgentState::Working {
+                detail: Some("progress active".to_string()),
+            },
+            "OSC 9;4 pane_pb_state=1 (normal progress)".to_string(),
+        )),
+        "2" => Some((
+            AgentState::Error {
+                detail: Some("progress error".to_string()),
+            },
+            "OSC 9;4 pane_pb_state=2 (error)".to_string(),
+        )),
+        "3" => Some((
+            AgentState::Working {
+                detail: Some("progress indeterminate".to_string()),
+            },
+            "OSC 9;4 pane_pb_state=3 (indeterminate)".to_string(),
+        )),
+        "4" => Some((
+            AgentState::Waiting {
+                kind: WaitKind::Input,
+                detail: Some("progress paused".to_string()),
+            },
+            "OSC 9;4 pane_pb_state=4 (paused)".to_string(),
+        )),
+        // "0" means cleared/inactive progress bar; fall through to heuristics.
+        _ => None,
+    }
+}
+
+fn parse_named_state(raw_state: &str, detail: Option<String>) -> Option<AgentState> {
+    let lower = raw_state.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "working" | "running" | "busy" | "thinking" | "active" => {
+            Some(AgentState::Working { detail })
+        }
+        "waiting" | "input" | "needs_input" | "waiting:input" => Some(AgentState::Waiting {
+            kind: WaitKind::Input,
+            detail,
+        }),
+        "permission" | "approval" | "waiting_permission" | "waiting:permission" => {
+            Some(AgentState::Waiting {
+                kind: WaitKind::Permission,
+                detail,
+            })
+        }
+        "question" | "waiting_question" | "waiting:question" => Some(AgentState::Waiting {
+            kind: WaitKind::Question,
+            detail,
+        }),
+        "auth" | "login" | "waiting_auth" | "waiting:auth" => Some(AgentState::Waiting {
+            kind: WaitKind::Auth,
+            detail,
+        }),
+        "done" | "complete" | "completed" | "finished" => Some(AgentState::Done { detail }),
+        "error" | "failed" | "failure" => Some(AgentState::Error { detail }),
+        "idle" | "ready" => Some(AgentState::Idle),
+        _ => None,
+    }
+}
