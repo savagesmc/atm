@@ -1063,6 +1063,10 @@ mod tests {
         async fn exec_tmux(&self, _args: &[&str], _stdin_data: Option<&[u8]>) -> Result<String> {
             Ok("ok".to_string())
         }
+
+        async fn upload_file(&self, _remote_path: &str, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
     }
 
     fn claude_done_probe(host: &str) -> HostProbeResult {

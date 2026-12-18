@@ -38,6 +38,8 @@ pub enum UiCommand {
     ComposeDown,
     ComposeHome,
     ComposeEnd,
+    ComposePasteClipboard,
+    ComposeRemoveLastAttachment,
     ComposeSubmit,
 }
 
@@ -135,6 +137,8 @@ fn map_compose_key(key: KeyEvent) -> UiCommand {
         return match key.code {
             KeyCode::Char('s') | KeyCode::Char('S') => UiCommand::ComposeSubmit,
             KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            KeyCode::Char('v') | KeyCode::Char('V') => UiCommand::ComposePasteClipboard,
+            KeyCode::Char('x') | KeyCode::Char('X') => UiCommand::ComposeRemoveLastAttachment,
             _ => UiCommand::None,
         };
     }

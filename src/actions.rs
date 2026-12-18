@@ -1,4 +1,7 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -12,13 +15,54 @@ use crate::model::{AgentKind, TrackedPane};
 use crate::transport::probe_script::shell_quote;
 use crate::transport::HostTransport;
 
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_COMPOSER_ATTACHMENTS: usize = 8;
+
 const PASTE_ENTER_DELAY: Duration = Duration::from_millis(50);
+const IMAGE_PASTE_DELAY: Duration = Duration::from_millis(300);
+const IMAGE_PROMPT_ENTER_DELAY: Duration = Duration::from_millis(200);
+const HERMES_IMAGE_CMD_ENTER_DELAY: Duration = Duration::from_millis(150);
+const HERMES_IMAGE_POST_ENTER_DELAY: Duration = Duration::from_millis(200);
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
+const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+
+static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub filename: String,
+    pub extension: String,
+    pub bytes: Vec<u8>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl ImageAttachment {
+    pub fn format_size(&self) -> String {
+        let len = self.bytes.len();
+        if len < 1024 {
+            format!("{len}B")
+        } else if len < 1024 * 1024 {
+            format!("{}KB", len.div_ceil(1024))
+        } else {
+            format!("{:.1}MB", (len as f64) / (1024.0 * 1024.0))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardContent {
+    Image(ImageAttachment),
+    Text(String),
+    Empty,
+}
 
 #[derive(Debug, Error)]
 pub enum ActionError {
     #[error("prompt is empty")]
     EmptyPrompt,
+    #[error("invalid image attachment: {0}")]
+    InvalidImage(String),
     #[error("invalid choice '{0}': expected 1..=9")]
     InvalidChoice(u8),
     #[error("pane '{pane_id}' was not found on host '{host}'")]
@@ -144,23 +188,131 @@ pub async fn send_prompt(
     text: &str,
     config: &Config,
 ) -> Result<AgentKind, ActionError> {
-    if text.trim().is_empty() {
+    send_prompt_with_attachments(transport, pane_id, text, &[], config).await
+}
+
+/// Safely delivers a prompt with optional image attachments across all 6 coding agents.
+///
+/// Images are uploaded via `HostTransport::upload_file` to `/tmp/atm-uploads/...` so
+/// local and remote SSH targets share the same delivery path.
+pub async fn send_prompt_with_attachments(
+    transport: &dyn HostTransport,
+    pane_id: &str,
+    text: &str,
+    attachments: &[ImageAttachment],
+    config: &Config,
+) -> Result<AgentKind, ActionError> {
+    let sanitized = sanitize_prompt_for_paste(text);
+    if sanitized.trim().is_empty() && attachments.is_empty() {
         return Err(ActionError::EmptyPrompt);
     }
 
-    let sanitized = sanitize_prompt_for_paste(text);
-    if sanitized.trim().is_empty() {
-        return Err(ActionError::EmptyPrompt);
+    let mut validated_exts = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        if att.bytes.is_empty() {
+            return Err(ActionError::InvalidImage(format!(
+                "attachment '{}' is empty",
+                att.filename
+            )));
+        }
+        if att.bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(ActionError::InvalidImage(format!(
+                "attachment '{}' exceeds {} MiB limit",
+                att.filename,
+                MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        let ext = att.extension.trim().to_ascii_lowercase();
+        if !SUPPORTED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(ActionError::InvalidImage(format!(
+                "unsupported image extension '{}'",
+                att.extension
+            )));
+        }
+        validated_exts.push(ext);
     }
 
     let agent = verify_pane_is_agent(transport, pane_id, config).await?;
+
+    if attachments.is_empty() {
+        bracketed_paste_to_pane(transport, pane_id, sanitized.as_bytes()).await?;
+        tokio::time::sleep(PASTE_ENTER_DELAY).await;
+        transport
+            .exec_tmux(&["send-keys", "-t", pane_id, "Enter"], None)
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+        return Ok(agent);
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let pid = std::process::id();
+
+    let mut staged_paths = Vec::with_capacity(attachments.len());
+    for (idx, (att, ext)) in attachments.iter().zip(validated_exts.iter()).enumerate() {
+        let remote_path = format!("/tmp/atm-uploads/img-{ts}-{pid}-{idx}.{ext}");
+        transport
+            .upload_file(&remote_path, &att.bytes)
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+        staged_paths.push(remote_path);
+    }
+
+    let effective_text = if sanitized.trim().is_empty() {
+        if staged_paths.len() > 1 {
+            "See attached images.".to_string()
+        } else {
+            "See attached image.".to_string()
+        }
+    } else {
+        sanitized
+    };
+
+    if agent == AgentKind::Hermes && staged_paths.len() > 1 {
+        for path in &staged_paths {
+            let cmd = format!("/image {path}");
+            bracketed_paste_to_pane(transport, pane_id, cmd.as_bytes()).await?;
+            tokio::time::sleep(HERMES_IMAGE_CMD_ENTER_DELAY).await;
+            transport
+                .exec_tmux(&["send-keys", "-t", pane_id, "Enter"], None)
+                .await
+                .map_err(|err| ActionError::Transport(err.to_string()))?;
+            tokio::time::sleep(HERMES_IMAGE_POST_ENTER_DELAY).await;
+        }
+        bracketed_paste_to_pane(transport, pane_id, effective_text.as_bytes()).await?;
+        tokio::time::sleep(HERMES_IMAGE_CMD_ENTER_DELAY).await;
+        transport
+            .exec_tmux(&["send-keys", "-t", pane_id, "Enter"], None)
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+    } else {
+        for path in &staged_paths {
+            bracketed_paste_to_pane(transport, pane_id, path.as_bytes()).await?;
+            tokio::time::sleep(IMAGE_PASTE_DELAY).await;
+        }
+        let trailing_text = format!(" {effective_text}");
+        bracketed_paste_to_pane(transport, pane_id, trailing_text.as_bytes()).await?;
+        tokio::time::sleep(IMAGE_PROMPT_ENTER_DELAY).await;
+        transport
+            .exec_tmux(&["send-keys", "-t", pane_id, "Enter"], None)
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+    }
+
+    Ok(agent)
+}
+
+async fn bracketed_paste_to_pane(
+    transport: &dyn HostTransport,
+    pane_id: &str,
+    payload: &[u8],
+) -> Result<(), ActionError> {
     let buf_name = unique_buffer_name();
 
     transport
-        .exec_tmux(
-            &["load-buffer", "-b", &buf_name, "-"],
-            Some(sanitized.as_bytes()),
-        )
+        .exec_tmux(&["load-buffer", "-b", &buf_name, "-"], Some(payload))
         .await
         .map_err(|err| ActionError::Transport(err.to_string()))?;
 
@@ -177,14 +329,7 @@ pub async fn send_prompt(
         return Err(ActionError::Transport(err.to_string()));
     }
 
-    tokio::time::sleep(PASTE_ENTER_DELAY).await;
-
-    transport
-        .exec_tmux(&["send-keys", "-t", pane_id, "Enter"], None)
-        .await
-        .map_err(|err| ActionError::Transport(err.to_string()))?;
-
-    Ok(agent)
+    Ok(())
 }
 
 /// Switches the active local tmux client to the target session, window, and pane.
@@ -305,6 +450,286 @@ pub async fn read_from_clipboard() -> Result<String, ActionError> {
     ))
 }
 
+/// Reads an image attachment or text from the system clipboard.
+///
+/// Checks image formats first so screenshots and copied images attach directly,
+/// falling back to plain text clipboard reads when no image is present.
+pub async fn read_clipboard_content() -> Result<ClipboardContent, ActionError> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(content) = read_macos_clipboard_image().await? {
+            return Ok(content);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(content) = read_linux_clipboard_image().await? {
+            return Ok(content);
+        }
+    }
+
+    let text = read_from_clipboard().await?;
+    if text.is_empty() {
+        Ok(ClipboardContent::Empty)
+    } else {
+        Ok(ClipboardContent::Text(text))
+    }
+}
+
+/// Parses PNG IHDR width and height directly from raw PNG bytes.
+pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Attempts to interpret a pasted or dropped string as a local image file path.
+///
+/// Handles bare paths, single/double-quoted paths, `file://` URLs with percent-encoding,
+/// and POSIX backslash-escaped spaces. Returns `Ok(None)` for ordinary text or non-image paths.
+pub fn try_load_image_from_pasted_path(
+    pasted: &str,
+) -> Result<Option<ImageAttachment>, ActionError> {
+    let trimmed = pasted.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Ok(None);
+    }
+
+    let (unquoted, was_quoted) = strip_matching_quotes(trimmed);
+    if unquoted.is_empty() {
+        return Ok(None);
+    }
+
+    let resolved_path = if unquoted.starts_with("file://") {
+        let Some(decoded) = decode_file_url(unquoted) else {
+            return Ok(None);
+        };
+        PathBuf::from(decoded)
+    } else {
+        let expanded = expand_tilde(unquoted);
+        if expanded.is_file() {
+            expanded
+        } else if !was_quoted && unquoted.contains('\\') {
+            let unescaped = unescape_posix_path(unquoted);
+            expand_tilde(&unescaped)
+        } else {
+            expanded
+        }
+    };
+
+    let Some(ext) = resolved_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return Ok(None);
+    };
+    if !SUPPORTED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        return Ok(None);
+    }
+
+    let Ok(meta) = fs::metadata(&resolved_path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+
+    let len = meta.len();
+    if len == 0 {
+        return Err(ActionError::InvalidImage(format!(
+            "image file '{}' is empty",
+            resolved_path.display()
+        )));
+    }
+    if len > MAX_IMAGE_ATTACHMENT_BYTES as u64 {
+        return Err(ActionError::InvalidImage(format!(
+            "image file '{}' exceeds {} MiB limit",
+            resolved_path.display(),
+            MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let bytes = fs::read(&resolved_path).map_err(|err| {
+        ActionError::InvalidImage(format!(
+            "failed to read '{}': {err}",
+            resolved_path.display()
+        ))
+    })?;
+    if bytes.is_empty() {
+        return Err(ActionError::InvalidImage(format!(
+            "image file '{}' is empty",
+            resolved_path.display()
+        )));
+    }
+    if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+        return Err(ActionError::InvalidImage(format!(
+            "image file '{}' exceeds {} MiB limit",
+            resolved_path.display(),
+            MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let (width, height) = if ext == "png" {
+        match parse_png_dimensions(&bytes) {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let filename = resolved_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("image.{ext}"));
+
+    Ok(Some(ImageAttachment {
+        filename,
+        extension: ext,
+        bytes,
+        width,
+        height,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+async fn read_macos_clipboard_image() -> Result<Option<ClipboardContent>, ActionError> {
+    const JXA_SCRIPT: &str = r#"
+ObjC.import('AppKit');
+const pb = $.NSPasteboard.generalPasteboard;
+if (!pb || pb.isNil()) {
+  'NONE';
+} else {
+  const png = pb.dataForType('public.png');
+  if (png && !png.isNil()) {
+    'PNG:' + ObjC.unwrap(png.base64EncodedStringWithOptions(0));
+  } else {
+    const tiff = pb.dataForType('public.tiff');
+    if (tiff && !tiff.isNil()) {
+      const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+      const converted = rep && !rep.isNil()
+        ? rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $())
+        : null;
+      if (converted && !converted.isNil()) {
+        'PNG:' + ObjC.unwrap(converted.base64EncodedStringWithOptions(0));
+      } else {
+        'NONE';
+      }
+    } else {
+      const fileUrl = pb.stringForType('public.file-url');
+      if (fileUrl && !fileUrl.isNil()) {
+        const nsurl = $.NSURL.URLWithString(fileUrl);
+        const resolved = nsurl && !nsurl.isNil() ? nsurl.filePathURL : null;
+        const path = resolved && !resolved.isNil() ? resolved.path : null;
+        if (path && !path.isNil()) {
+          'FILE:' + ObjC.unwrap(path);
+        } else {
+          'FILE:' + ObjC.unwrap(fileUrl);
+        }
+      } else {
+        'NONE';
+      }
+    }
+  }
+}
+"#;
+
+    let Ok(output) = read_from_command("osascript", &["-l", "JavaScript", "-e", JXA_SCRIPT]).await
+    else {
+        return Ok(None);
+    };
+
+    let trimmed = output.trim();
+    if let Some(b64) = trimmed.strip_prefix("PNG:") {
+        let bytes = base64_decode(b64)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(ActionError::InvalidImage(format!(
+                "clipboard image exceeds {} MiB limit",
+                MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        let (width, height) = match parse_png_dimensions(&bytes) {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        };
+        return Ok(Some(ClipboardContent::Image(ImageAttachment {
+            filename: "clipboard.png".to_string(),
+            extension: "png".to_string(),
+            bytes,
+            width,
+            height,
+        })));
+    }
+
+    if let Some(path_str) = trimmed.strip_prefix("FILE:") {
+        if let Some(img) = try_load_image_from_pasted_path(path_str)? {
+            return Ok(Some(ClipboardContent::Image(img)));
+        }
+    }
+
+    Ok(None)
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn read_linux_clipboard_image() -> Result<Option<ClipboardContent>, ActionError> {
+    let candidates: Vec<(&str, &[&str])> = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        vec![
+            ("wl-paste", &["--type", "image/png"]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-o"],
+            ),
+        ]
+    } else {
+        vec![
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-o"],
+            ),
+            ("wl-paste", &["--type", "image/png"]),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        if let Ok(bytes) = read_bytes_from_command(bin, args).await {
+            if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                    return Err(ActionError::InvalidImage(format!(
+                        "clipboard image exceeds {} MiB limit",
+                        MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+                    )));
+                }
+                let (width, height) = match parse_png_dimensions(&bytes) {
+                    Some((w, h)) => (Some(w), Some(h)),
+                    None => (None, None),
+                };
+                return Ok(Some(ClipboardContent::Image(ImageAttachment {
+                    filename: "clipboard.png".to_string(),
+                    extension: "png".to_string(),
+                    bytes,
+                    width,
+                    height,
+                })));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 /// Encodes `text` as an OSC 52 clipboard escape sequence for terminal fallback.
 pub fn osc52_clipboard_sequence(text: &str) -> String {
     let encoded = base64_encode(text.as_bytes());
@@ -317,7 +742,80 @@ fn unique_buffer_name() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("atm_{pid}_{nanos}")
+    let seq = BUFFER_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("atm_{pid}_{nanos}_{seq}")
+}
+
+fn strip_matching_quotes(input: &str) -> (&str, bool) {
+    let bytes = input.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+            || (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'))
+    {
+        (&input[1..input.len() - 1], true)
+    } else {
+        (input, false)
+    }
+}
+
+fn decode_file_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("file://localhost")
+        .or_else(|| url.strip_prefix("file://"))?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn unescape_posix_path(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn expand_tilde(input: &str) -> PathBuf {
+    if let Some(rest) = input.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    Path::new(input).to_path_buf()
 }
 
 async fn run_local_tmux(args: &[&str]) -> Result<(), ActionError> {
@@ -382,6 +880,12 @@ async fn pipe_to_command(bin: &str, args: &[&str], data: &[u8]) -> Result<(), Ac
 }
 
 async fn read_from_command(bin: &str, args: &[&str]) -> Result<String, ActionError> {
+    let bytes = read_bytes_from_command(bin, args).await?;
+    String::from_utf8(bytes)
+        .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin} invalid utf-8: {err}")))
+}
+
+async fn read_bytes_from_command(bin: &str, args: &[&str]) -> Result<Vec<u8>, ActionError> {
     let child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -403,8 +907,7 @@ async fn read_from_command(bin: &str, args: &[&str]) -> Result<String, ActionErr
         )));
     }
 
-    String::from_utf8(output.stdout)
-        .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin} invalid utf-8: {err}")))
+    Ok(output.stdout)
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -434,6 +937,54 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cleaned.len() % 4 != 0 {
+        return Err(ActionError::InvalidImage(
+            "clipboard base64 payload has invalid length".to_string(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let v0 = b64_val(chunk[0])?;
+        let v1 = b64_val(chunk[1])?;
+        out.push((v0 << 2) | (v1 >> 4));
+
+        if chunk[2] != b'=' {
+            let v2 = b64_val(chunk[2])?;
+            out.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+            if chunk[3] != b'=' {
+                let v3 = b64_val(chunk[3])?;
+                out.push(((v2 & 0x03) << 6) | v3);
+            }
+        } else if chunk[3] != b'=' {
+            return Err(ActionError::InvalidImage(
+                "clipboard base64 payload has malformed padding".to_string(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn b64_val(byte: u8) -> Result<u8, ActionError> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(ActionError::InvalidImage(format!(
+            "invalid base64 byte: 0x{byte:02x}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +1002,15 @@ mod tests {
     fn base64_encodes_osc52_payload() {
         assert_eq!(osc52_clipboard_sequence("hi"), "\x1b]52;c;aGk=\x07");
         assert_eq!(osc52_clipboard_sequence("abc"), "\x1b]52;c;YWJj\x07");
+    }
+
+    #[test]
+    fn base64_decodes_valid_and_rejects_invalid_payloads() {
+        assert_eq!(base64_decode("aGk=\n").unwrap(), b"hi");
+        assert_eq!(base64_decode("YWJj").unwrap(), b"abc");
+        assert_eq!(base64_decode("  ").unwrap(), b"");
+        assert!(base64_decode("abc").is_err());
+        assert!(base64_decode("ab=c").is_err());
+        assert!(base64_decode("ab!d").is_err());
     }
 }

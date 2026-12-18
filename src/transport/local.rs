@@ -1,5 +1,9 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -10,10 +14,12 @@ use crate::model::HostProbeResult;
 use crate::transport::probe_script::{
     build_probe_script, generate_sentinel, parse_probe_output, ProbeOptions,
 };
-use crate::transport::HostTransport;
+use crate::transport::{validate_upload_path, HostTransport};
 
 pub const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const LOCAL_EXEC_TIMEOUT: Duration = Duration::from_secs(10);
+
+static LOCAL_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct LocalTransport {
@@ -191,5 +197,181 @@ impl HostTransport for LocalTransport {
         }
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    async fn upload_file(&self, remote_path: &str, bytes: &[u8]) -> Result<()> {
+        let (parent, _) = validate_upload_path(remote_path)?;
+        let dest_path = PathBuf::from(remote_path);
+        let parent_dir = PathBuf::from(parent);
+        let payload = bytes.to_vec();
+
+        tokio::task::spawn_blocking(move || {
+            write_file_atomically(&parent_dir, &dest_path, &payload)
+        })
+        .await
+        .context("local upload task panicked")??;
+        Ok(())
+    }
+}
+
+fn write_file_atomically(parent_dir: &Path, dest_path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure_secure_upload_dir(parent_dir)?;
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = LOCAL_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!(".atm-upload-{pid}-{nanos}-{seq}.tmp"));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write upload bytes to {}", tmp_path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush upload file {}", tmp_path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).with_context(
+                || format!("failed to set 0600 permissions on {}", tmp_path.display()),
+            )?;
+        }
+
+        fs::rename(&tmp_path, dest_path).with_context(|| {
+            format!(
+                "failed to atomically move {} to {}",
+                tmp_path.display(),
+                dest_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn ensure_secure_upload_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to create upload directory {}", dir.display())
+                });
+            }
+        }
+
+        let meta = fs::symlink_metadata(dir)
+            .with_context(|| format!("failed to inspect upload directory {}", dir.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to use symlink as upload directory: {}",
+                dir.display()
+            );
+        }
+        if !meta.is_dir() {
+            bail!("upload parent path is not a directory: {}", dir.display());
+        }
+        let expected_uid = crate::transport::ssh::current_uid();
+        if meta.uid() != expected_uid {
+            bail!(
+                "upload directory {} is owned by uid {}, expected uid {}",
+                dir.display(),
+                meta.uid(),
+                expected_uid
+            );
+        }
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+                format!(
+                    "failed to set 0700 permissions on upload directory {}",
+                    dir.display()
+                )
+            })?;
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create upload directory {}", dir.display()))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_upload_file_writes_atomically_with_secure_permissions_and_rejects_traversal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let upload_dir = temp.path().join("atm-uploads");
+        let dest = upload_dir.join("img-1.png");
+        let transport = LocalTransport::new();
+
+        transport
+            .upload_file(dest.to_str().unwrap(), b"\x89PNG\r\n\x1a\npayload")
+            .await
+            .expect("upload succeeds");
+
+        assert_eq!(
+            fs::read(&dest).expect("read uploaded"),
+            b"\x89PNG\r\n\x1a\npayload"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&upload_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&dest).expect("file meta").permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Rejects path traversal
+        let bad = format!("{}/../escape.png", upload_dir.display());
+        assert!(transport.upload_file(&bad, b"x").await.is_err());
+
+        // Rejects symlink parent directory
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = temp.path().join("link-uploads");
+            symlink(&upload_dir, &link_dir).expect("symlink");
+            let via_link = link_dir.join("img-2.png");
+            assert!(transport
+                .upload_file(via_link.to_str().unwrap(), b"x")
+                .await
+                .is_err());
+        }
     }
 }

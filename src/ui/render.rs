@@ -61,7 +61,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
             state.composer_col,
         );
         let text_rows = wrapped.visual_lines.len().clamp(3, 7) as u16;
-        let desired_outer = text_rows + 2;
+        let attachment_rows = u16::from(!state.composer_attachments.is_empty());
+        let desired_outer = text_rows + attachment_rows + 2;
         let max_composer_outer = area.height.saturating_sub(2 + 5).max(3);
         desired_outer.min(max_composer_outer)
     } else {
@@ -643,9 +644,11 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
         .map(|p| format!("{}:{} ({})", p.key.host, p.key.pane_id, p.agent))
         .unwrap_or_else(|| "none".to_string());
 
-    let title = format!(
-        " Send prompt to {target_label} - Enter/Ctrl+S send, Alt+Enter newline, Esc cancel "
-    );
+    let title = if state.composer_attachments.is_empty() {
+        format!(" Send prompt to {target_label} - Enter send, Alt+Enter nl, Ctrl+V paste/img, Esc ")
+    } else {
+        format!(" Send prompt to {target_label} - Enter send, Ctrl+V img, Ctrl+X drop img, Esc ")
+    };
 
     let block = Block::default()
         .title(Span::styled(
@@ -664,7 +667,51 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
         return;
     }
 
-    let text_area = inner;
+    let text_area = if !state.composer_attachments.is_empty() && inner.height >= 2 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+
+        let mut spans = vec![Span::styled(
+            " Images: ",
+            Style::default()
+                .fg(COLOR_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )];
+        for (idx, att) in state.composer_attachments.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::raw(" "));
+            }
+            let dims = match (att.width, att.height) {
+                (Some(w), Some(h)) => format!(" {w}x{h}"),
+                _ => String::new(),
+            };
+            let chip = format!(
+                "[{}: {}{} {}]",
+                idx + 1,
+                truncate_chars(&att.filename, 18),
+                dims,
+                att.format_size()
+            );
+            spans.push(Span::styled(
+                chip,
+                Style::default()
+                    .bg(COLOR_SELECTED_BG)
+                    .fg(COLOR_TEXT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(
+            "  (Ctrl+X remove)",
+            Style::default().fg(COLOR_MUTED),
+        ));
+
+        frame.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
+        rows[1]
+    } else {
+        inner
+    };
 
     let wrapped = wrap_composer_lines(
         &state.composer_lines,
@@ -813,6 +860,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
             "Select & auto-copy text (y re-copy, Esc clear)",
         ),
         help_row("m", "Toggle mouse capture on/off (native terminal select)"),
+        help_row(
+            "Ctrl+V / Cmd+V",
+            "Paste text or attach clipboard/file image (Ctrl+X drop)",
+        ),
         Line::from(""),
         Line::from(Span::styled(
             "Safe Pane Actions",

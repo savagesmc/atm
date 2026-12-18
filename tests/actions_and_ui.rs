@@ -9,8 +9,9 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use atm::actions::{
-    format_pane_locator, sanitize_prompt_for_paste, send_prompt, send_quick_key,
-    verify_pane_is_agent, ActionError, QuickKey,
+    format_pane_locator, parse_png_dimensions, sanitize_prompt_for_paste, send_prompt,
+    send_prompt_with_attachments, send_quick_key, try_load_image_from_pasted_path,
+    verify_pane_is_agent, ActionError, ImageAttachment, QuickKey, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use atm::config::Config;
 use atm::model::{
@@ -39,6 +40,7 @@ struct MockTransport {
     panes: Mutex<Vec<RawPane>>,
     calls: Mutex<Vec<RecordedCall>>,
     probed_panes: Mutex<Vec<Vec<String>>>,
+    uploads: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 impl MockTransport {
@@ -48,6 +50,7 @@ impl MockTransport {
             panes: Mutex::new(panes),
             calls: Mutex::new(Vec::new()),
             probed_panes: Mutex::new(Vec::new()),
+            uploads: Mutex::new(Vec::new()),
         }
     }
 
@@ -57,6 +60,10 @@ impl MockTransport {
 
     fn recorded_probes(&self) -> Vec<Vec<String>> {
         self.probed_panes.lock().expect("probes lock").clone()
+    }
+
+    fn recorded_uploads(&self) -> Vec<(String, Vec<u8>)> {
+        self.uploads.lock().expect("uploads lock").clone()
     }
 }
 
@@ -94,6 +101,14 @@ impl HostTransport for MockTransport {
             stdin: stdin_data.map(|b| b.to_vec()),
         });
         Ok(String::new())
+    }
+
+    async fn upload_file(&self, remote_path: &str, bytes: &[u8]) -> Result<()> {
+        self.uploads
+            .lock()
+            .expect("uploads lock")
+            .push((remote_path.to_string(), bytes.to_vec()));
+        Ok(())
     }
 }
 
@@ -321,6 +336,10 @@ async fn send_prompt_deletes_buffer_when_paste_buffer_fails() {
                 anyhow::bail!("simulated paste-buffer failure");
             }
             Ok(String::new())
+        }
+
+        async fn upload_file(&self, _remote_path: &str, _bytes: &[u8]) -> Result<()> {
+            Ok(())
         }
     }
 
@@ -1365,6 +1384,17 @@ fn composer_insert_str_normalizes_newlines_unicode_and_strips_control_chars() {
     assert_eq!((app.composer_row, app.composer_col), (2, 7));
 }
 
+fn make_fake_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(32);
+    bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    bytes
+}
+
 #[test]
 fn wrap_styled_text_preserves_styles_marks_soft_wraps_and_rejoins_selection() {
     use ratatui::style::{Color, Modifier, Style};
@@ -1467,4 +1497,268 @@ fn wrap_composer_lines_wraps_unicode_and_tracks_cursor_across_wrapped_rows() {
         (w_cjk_end.cursor_visual_row, w_cjk_end.cursor_visual_col),
         (1, 3)
     );
+}
+
+#[test]
+fn try_load_image_from_pasted_path_handles_formats_dimensions_and_rejections() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let png_bytes = make_fake_png(1280, 720);
+    assert_eq!(parse_png_dimensions(&png_bytes), Some((1280, 720)));
+
+    let spaced_path = dir.path().join("my shot 1.png");
+    std::fs::write(&spaced_path, &png_bytes).expect("write png");
+
+    // 1. Bare path
+    let bare = try_load_image_from_pasted_path(spaced_path.to_str().unwrap())
+        .expect("bare ok")
+        .expect("bare some");
+    assert_eq!(bare.filename, "my shot 1.png");
+    assert_eq!(bare.extension, "png");
+    assert_eq!((bare.width, bare.height), (Some(1280), Some(720)));
+    assert_eq!(bare.bytes, png_bytes);
+
+    // 2. Single-quoted and double-quoted paths
+    let single_quoted = format!("'{}'", spaced_path.display());
+    let sq = try_load_image_from_pasted_path(&single_quoted)
+        .expect("single-quoted ok")
+        .expect("single-quoted some");
+    assert_eq!(sq.filename, "my shot 1.png");
+
+    let double_quoted = format!("\"{}\"", spaced_path.display());
+    let dq = try_load_image_from_pasted_path(&double_quoted)
+        .expect("double-quoted ok")
+        .expect("double-quoted some");
+    assert_eq!(dq.filename, "my shot 1.png");
+
+    // 3. file:// URL with %20 percent-encoding
+    let file_url = format!(
+        "file://{}",
+        spaced_path.to_str().unwrap().replace(' ', "%20")
+    );
+    let url_img = try_load_image_from_pasted_path(&file_url)
+        .expect("file url ok")
+        .expect("file url some");
+    assert_eq!(url_img.filename, "my shot 1.png");
+    assert_eq!((url_img.width, url_img.height), (Some(1280), Some(720)));
+
+    // 4. POSIX backslash-escaped spaces (Terminal/iTerm drag-and-drop)
+    let escaped = spaced_path.to_str().unwrap().replace(' ', "\\ ");
+    let esc_img = try_load_image_from_pasted_path(&escaped)
+        .expect("escaped ok")
+        .expect("escaped some");
+    assert_eq!(esc_img.filename, "my shot 1.png");
+
+    // 5. Rejects plain text and non-image files cleanly with Ok(None)
+    assert!(try_load_image_from_pasted_path("hello world")
+        .unwrap()
+        .is_none());
+    let txt_path = dir.path().join("notes.txt");
+    std::fs::write(&txt_path, b"not an image").expect("write txt");
+    assert!(try_load_image_from_pasted_path(txt_path.to_str().unwrap())
+        .unwrap()
+        .is_none());
+
+    // 6. Rejects empty image file with InvalidImage error
+    let empty_png = dir.path().join("empty.png");
+    std::fs::write(&empty_png, b"").expect("write empty png");
+    let empty_err = try_load_image_from_pasted_path(empty_png.to_str().unwrap())
+        .expect_err("empty png must fail");
+    assert!(matches!(empty_err, ActionError::InvalidImage(_)));
+
+    // 7. Rejects oversized image file with InvalidImage error (sparse file)
+    let big_png = dir.path().join("huge.png");
+    let file = std::fs::File::create(&big_png).expect("create huge png");
+    file.set_len((MAX_IMAGE_ATTACHMENT_BYTES as u64) + 1)
+        .expect("set_len");
+    let big_err = try_load_image_from_pasted_path(big_png.to_str().unwrap())
+        .expect_err("oversized png must fail");
+    assert!(matches!(big_err, ActionError::InvalidImage(_)));
+}
+
+#[tokio::test]
+async fn send_prompt_with_attachments_handles_standard_agents_hermes_multi_and_empty_text() {
+    let config = Config::default();
+    let img1 = ImageAttachment {
+        filename: "shot1.png".to_string(),
+        extension: "png".to_string(),
+        bytes: make_fake_png(800, 600),
+        width: Some(800),
+        height: Some(600),
+    };
+    let img2 = ImageAttachment {
+        filename: "shot2.png".to_string(),
+        extension: "png".to_string(),
+        bytes: make_fake_png(640, 480),
+        width: Some(640),
+        height: Some(480),
+    };
+
+    // 1. Standard agent (Claude) with 1 image + prompt text:
+    //    upload_file -> bare path paste -> leading-space prompt paste -> Enter.
+    let claude_transport =
+        MockTransport::new("devbox", vec![make_raw_pane("%1", "claude", "work", 0, 0)]);
+    let agent = send_prompt_with_attachments(
+        &claude_transport,
+        "%1",
+        "inspect this bug",
+        std::slice::from_ref(&img1),
+        &config,
+    )
+    .await
+    .expect("claude image send succeeds");
+    assert_eq!(agent, AgentKind::Claude);
+
+    let uploads = claude_transport.recorded_uploads();
+    assert_eq!(uploads.len(), 1);
+    assert!(uploads[0].0.starts_with("/tmp/atm-uploads/img-"));
+    assert!(uploads[0].0.ends_with(".png"));
+    assert!(!uploads[0].0.contains(' '));
+    assert_eq!(uploads[0].1, img1.bytes);
+
+    let calls = claude_transport.recorded_calls();
+    // load(path), paste(path), load(" inspect this bug"), paste, send-keys Enter
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[0].args[0], "load-buffer");
+    assert_eq!(calls[0].stdin.as_deref(), Some(uploads[0].0.as_bytes()));
+    assert_eq!(calls[1].args[0], "paste-buffer");
+    assert_eq!(calls[2].args[0], "load-buffer");
+    assert_eq!(
+        calls[2].stdin.as_deref(),
+        Some(b" inspect this bug".as_slice())
+    );
+    assert_eq!(calls[3].args[0], "paste-buffer");
+    assert_eq!(calls[4].args, vec!["send-keys", "-t", "%1", "Enter"]);
+
+    // 2. Empty text fallback ("See attached image.") for image-only send (e.g. agy).
+    let agy_transport = MockTransport::new("local", vec![make_raw_pane("%2", "agy", "work", 0, 0)]);
+    let agy_agent = send_prompt_with_attachments(
+        &agy_transport,
+        "%2",
+        "   ",
+        std::slice::from_ref(&img1),
+        &config,
+    )
+    .await
+    .expect("agy image-only send succeeds");
+    assert_eq!(agy_agent, AgentKind::Agy);
+    let agy_calls = agy_transport.recorded_calls();
+    assert_eq!(agy_calls.len(), 5);
+    assert_eq!(
+        agy_calls[2].stdin.as_deref(),
+        Some(b" See attached image.".as_slice())
+    );
+    assert_eq!(agy_calls[4].args, vec!["send-keys", "-t", "%2", "Enter"]);
+
+    // 3. Multi-image Hermes uses `/image <path>` + Enter per image, then prompt + Enter.
+    let hermes_transport =
+        MockTransport::new("devbox", vec![make_raw_pane("%3", "hermes", "work", 0, 0)]);
+    let hermes_agent = send_prompt_with_attachments(
+        &hermes_transport,
+        "%3",
+        "",
+        &[img1.clone(), img2.clone()],
+        &config,
+    )
+    .await
+    .expect("hermes multi-image send succeeds");
+    assert_eq!(hermes_agent, AgentKind::Hermes);
+
+    let h_uploads = hermes_transport.recorded_uploads();
+    assert_eq!(h_uploads.len(), 2);
+    let h_calls = hermes_transport.recorded_calls();
+    // 2x (load /image <p>, paste, Enter) + (load "See attached images.", paste, Enter) = 9 calls
+    assert_eq!(h_calls.len(), 9);
+    assert_eq!(
+        h_calls[0].stdin.as_deref(),
+        Some(format!("/image {}", h_uploads[0].0).as_bytes())
+    );
+    assert_eq!(h_calls[2].args, vec!["send-keys", "-t", "%3", "Enter"]);
+    assert_eq!(
+        h_calls[3].stdin.as_deref(),
+        Some(format!("/image {}", h_uploads[1].0).as_bytes())
+    );
+    assert_eq!(h_calls[5].args, vec!["send-keys", "-t", "%3", "Enter"]);
+    assert_eq!(
+        h_calls[6].stdin.as_deref(),
+        Some(b"See attached images.".as_slice())
+    );
+    assert_eq!(h_calls[8].args, vec!["send-keys", "-t", "%3", "Enter"]);
+
+    // 4. Single-image Hermes uses the standard bare-path + leading-space path (no /image).
+    let hermes_single =
+        MockTransport::new("local", vec![make_raw_pane("%4", "hermes", "work", 0, 0)]);
+    send_prompt_with_attachments(
+        &hermes_single,
+        "%4",
+        "check this",
+        std::slice::from_ref(&img1),
+        &config,
+    )
+    .await
+    .expect("hermes single image succeeds");
+    let hs_calls = hermes_single.recorded_calls();
+    assert_eq!(hs_calls.len(), 5);
+    assert_eq!(
+        hs_calls[2].stdin.as_deref(),
+        Some(b" check this".as_slice())
+    );
+}
+
+#[test]
+fn render_smoke_test_wrapped_preview_wrapped_composer_and_image_chips() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(
+        "\x1b[36mThis is a very long ANSI styled line that must visually soft-wrap inside the session preview pane cleanly.\x1b[0m\nLine two."
+            .to_string(),
+    );
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    assert!(app.enter_compose());
+
+    // Keymap checks for Ctrl+V and Ctrl+X in Compose mode.
+    assert_eq!(
+        map_key_event(
+            InputMode::Compose,
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ComposePasteClipboard
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Compose,
+            key(KeyCode::Char('x'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ComposeRemoveLastAttachment
+    );
+
+    // Attach an image and type a multi-line wrapping prompt.
+    assert!(app.composer_add_attachment(ImageAttachment {
+        filename: "screenshot.png".to_string(),
+        extension: "png".to_string(),
+        bytes: make_fake_png(1280, 720),
+        width: Some(1280),
+        height: Some(720),
+    }));
+    app.composer_insert_str(
+        "Please examine this wrapped prompt carefully across multiple visual lines in the dynamic composer box.",
+    );
+
+    let backend = TestBackend::new(80, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render wrapped preview + composer + chips");
+
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains("Images:"));
+    assert!(rendered.contains("[1: screenshot.png 1280x720"));
+    assert!(rendered.contains("Ctrl+X drop img"));
+    assert!(rendered.contains("dynamic composer box."));
+    assert!(app.preview_soft_wrapped.iter().any(|&s| s));
+
+    // Removing last attachment clears it cleanly.
+    let removed = app.composer_remove_last_attachment().expect("removed");
+    assert_eq!(removed.filename, "screenshot.png");
+    assert!(app.composer_attachments.is_empty());
 }

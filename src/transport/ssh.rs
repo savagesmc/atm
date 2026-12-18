@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -13,10 +14,13 @@ use crate::model::HostProbeResult;
 use crate::transport::probe_script::{
     build_probe_script, generate_sentinel, parse_probe_output, shell_quote, ProbeOptions,
 };
-use crate::transport::HostTransport;
+use crate::transport::{validate_upload_path, HostTransport};
 
 pub const SSH_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const SSH_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SSH_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+static SSH_UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum SshError {
@@ -281,6 +285,28 @@ impl HostTransport for SshTransport {
         let remote_cmd = self.build_tmux_remote_command(args);
         self.run_ssh_command(&[&remote_cmd], stdin_data, SSH_EXEC_TIMEOUT)
             .await
+    }
+
+    async fn upload_file(&self, remote_path: &str, bytes: &[u8]) -> Result<()> {
+        let (parent, _) = validate_upload_path(remote_path)?;
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = SSH_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = format!("{parent}/.atm-upload-{pid}-{nanos}-{seq}.tmp");
+
+        let remote_cmd = format!(
+            "umask 077 && mkdir -p {parent_q} && tmp={tmp_q} && {{ cat > \"$tmp\" && mv -f \"$tmp\" {dest_q} || {{ rm -f \"$tmp\"; exit 1; }}; }}",
+            parent_q = shell_quote(&parent),
+            tmp_q = shell_quote(&tmp_path),
+            dest_q = shell_quote(remote_path),
+        );
+
+        self.run_ssh_command(&[&remote_cmd], Some(bytes), SSH_UPLOAD_TIMEOUT)
+            .await?;
+        Ok(())
     }
 }
 

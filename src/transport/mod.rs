@@ -3,7 +3,9 @@ pub mod probe_script;
 pub mod ssh;
 pub mod ssh_detect;
 
-use anyhow::Result;
+use std::path::{Component, Path};
+
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 
 use crate::model::HostProbeResult;
@@ -18,4 +20,40 @@ pub trait HostTransport: Send + Sync {
         deep_capture: Option<(&str, u32)>,
     ) -> Result<HostProbeResult>;
     async fn exec_tmux(&self, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String>;
+    async fn upload_file(&self, remote_path: &str, bytes: &[u8]) -> Result<()>;
+}
+
+/// Validates an upload destination path and extracts `(parent_dir, file_name)`.
+///
+/// Rejects relative paths, parent traversal (`..`), control characters, and root-level files.
+pub(crate) fn validate_upload_path(remote_path: &str) -> Result<(String, String)> {
+    if remote_path.is_empty() || remote_path.chars().any(char::is_control) {
+        bail!("upload path must be non-empty and free of control characters");
+    }
+    if !remote_path.starts_with('/') {
+        bail!("upload path must be absolute: '{remote_path}'");
+    }
+
+    let path = Path::new(remote_path);
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            bail!("upload path must not contain '..': '{remote_path}'");
+        }
+    }
+
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        bail!("upload path must include a valid file name: '{remote_path}'");
+    };
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        bail!("upload path has an invalid file name: '{remote_path}'");
+    }
+
+    let Some(parent) = path.parent().and_then(|p| p.to_str()) else {
+        bail!("upload path must have a parent directory: '{remote_path}'");
+    };
+    if parent.is_empty() || parent == "/" {
+        bail!("upload path must be inside a subdirectory, not root: '{remote_path}'");
+    }
+
+    Ok((parent.to_string(), file_name.to_string()))
 }

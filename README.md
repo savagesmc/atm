@@ -18,7 +18,7 @@
 - Rust toolchain `1.84.1` or newer
 - `tmux` installed locally and on monitored remote hosts
 - OpenSSH (`ssh`) configured for non-interactive key or agent authentication (`BatchMode=yes`) when monitoring remote hosts
-- Optional clipboard tools for copy and mouse paste: `pbcopy`/`pbpaste` (macOS) or `wl-copy`/`wl-paste`, `xclip`, or `xsel` (Linux); copy falls back to OSC 52
+- Optional clipboard tools: `pbcopy`/`pbpaste` and `osascript` (macOS), or `wl-copy`/`wl-paste`, `xclip`, or `xsel` (Linux); copy falls back to OSC 52
 - Optional notification tool for `backend = "auto"`: `osascript` (macOS) or `notify-send` (Linux)
 
 ## Installation
@@ -161,7 +161,7 @@ working_patterns = ["Thinking\\.\\.\\.", "Executing"]
 | `remote_poll_interval_ms` | `1500` | Default poll interval in milliseconds for remote SSH hosts (minimum effective value: `100`). |
 | `working_hysteresis_ms` | `2500` | Quiet period in milliseconds before a heuristic `Working -> Idle` transition settles to `Done`. |
 | `hook_stale_secs` | `900` | Age in seconds after which `@atm_state` hook options expire. |
-| `preview_scrollback_lines` | `2000` | Scrollback lines captured for the selected preview pane (`0` captures full `tmux` pane history with `-S -`). Background panes capture 120 lines (`-S -120`). |
+| `preview_scrollback_lines` | `2000` | Scrollback lines captured for the selected preview pane (`0` captures full `tmux` history with `-S -`). Background panes capture 120 lines (`-S -120`). |
 | `auto_detect_ssh` | `true` | Enables active SSH host auto-detection. |
 | `ssh_ignore_hosts` | `["github.com", "gitlab.com"]` | Hostnames or targets excluded from active SSH auto-detection. |
 
@@ -239,7 +239,7 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 | `?` | Toggle the Help modal. |
 | `q` / `Ctrl+c` | Quit `atm`. |
 
-Terminal bracketed paste in Browse mode opens the Prompt Composer for the selected pane and inserts the pasted text.
+Terminal bracketed paste in Browse mode opens the Prompt Composer for the selected pane. It inserts pasted text, attaches a dropped or pasted local image path, or reads the system clipboard on an empty paste.
 
 ### Quick-Action Modal (`a`)
 
@@ -257,16 +257,27 @@ Terminal bracketed paste in Browse mode opens the Prompt Composer for the select
 
 | Key | Action |
 |-----|--------|
-| `Enter` / `Ctrl+s` | Submit the prompt to the selected pane. |
+| `Enter` / `Ctrl+s` | Submit the prompt and any attached images to the selected pane. |
 | `Alt+Enter` / `Shift+Enter` | Insert a newline. |
-| `Left` / `Right` / `Up` / `Down` | Move the cursor. |
-| `Home` / `End` | Move to the start or end of the current line. |
+| `Left` / `Right` / `Up` / `Down` | Move the cursor across logical lines and characters. |
+| `Home` / `End` | Move to the start or end of the current logical line. |
 | `Backspace` / `Delete` | Delete the previous or current character. |
-| Terminal paste (`Cmd+V` / `Ctrl+Shift+V`) | Insert multi-line text via bracketed paste at the cursor. |
-| `Right-click` / `Middle-click` | Paste text from the system clipboard at the cursor. |
-| `Esc` / `Ctrl+c` | Cancel and clear the composer. |
+| `Ctrl+v` | Paste an image or text from the system clipboard. |
+| `Ctrl+x` | Remove the last attached image. |
+| Terminal paste (`Cmd+V` / `Ctrl+Shift+V`) | Insert text via bracketed paste, attach a local image file path, or read the system clipboard on an empty paste. |
+| `Right-click` / `Middle-click` | Paste an image or text from the system clipboard. |
+| `Esc` / `Ctrl+c` | Cancel and clear the composer text and attachments. |
 
 The composer normalizes `CRLF` and `CR` line endings to `LF` and strips control characters except newlines and tabs.
+
+#### Image Paste and Remote Upload
+
+- **Clipboard images**: Press `Ctrl+v`, right-click, or middle-click to attach a clipboard image or paste text. When `Cmd+V` produces an empty bracketed paste, `atm` falls back to reading the system clipboard directly.
+- **Local image file paths**: Dragging or pasting a local `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif` path attaches that file. Path detection supports bare paths, `~` expansion, single or double quotes, percent-encoded `file://` URLs, and POSIX backslash-escaped spaces.
+- **Limits and controls**: Each image must be non-empty and at most `20 MiB`. A prompt accepts up to `8` attached images. Attached images appear as chips above the composer input; press `Ctrl+x` to remove the last image.
+- **Default caption**: Submitting images with no text sends `See attached image.` for one image or `See attached images.` for multiple images.
+- **Staging**: After the pre-flight agent check passes, `atm` writes each image atomically to `/tmp/atm-uploads/` (`0700` directory, `0600` files). Remote SSH targets receive the image bytes over SSH stdin.
+- **Per-agent delivery**: For `hermes` with multiple attached images, `atm` sends `/image <path>` followed by `Enter` for each image, then submits the prompt text. For all other agents and single-image `hermes` prompts, `atm` bracket-pastes each staged path, appends the prompt text, and sends `Enter`.
 
 ### Help Modal (`?`)
 
@@ -287,7 +298,7 @@ The composer normalizes `CRLF` and `CR` line endings to `LF` and strips control 
 | `Scroll wheel` | Preview (Browse, Compose) | Scroll live preview up or down by 3 lines per tick. |
 | `Left-drag` | Preview (Browse) | Select preview text and auto-copy to the clipboard on release (OSC 52 fallback). Soft-wrapped lines rejoin without artificial newlines. Dragging past the top or bottom border auto-scrolls by 2 lines. |
 | `Right-click` | Preview (Browse) | Re-copy the active preview text selection to the clipboard (OSC 52 fallback). |
-| `Right-click` / `Middle-click` | Anywhere (Compose) | Paste text from the system clipboard into the Prompt Composer. |
+| `Right-click` / `Middle-click` | Anywhere (Compose) | Paste an image or text from the system clipboard into the Prompt Composer. |
 | `Left-click` | Anywhere (Help) | Close the Help modal. |
 
 For native terminal selection, press `m` in Browse mode to toggle mouse capture off. The header displays `[mouse:off]` while capture is disabled. You can also hold `Shift` or `Option` while dragging to bypass terminal mouse capture temporarily.
@@ -296,7 +307,7 @@ For native terminal selection, press `m` in Browse mode to toggle mouse capture 
 
 - **Live preview**: Preview lines soft-wrap to the pane inner width while preserving ANSI styles and Unicode display widths. Tabs expand to 8-column stops. Wrapping breaks after a space in the second half of the line when possible, or at the exact cell width otherwise.
 - **Soft-wrap-aware selection copy**: Copying a preview mouse selection rejoins soft-wrapped continuation lines without inserting newlines and preserves spaces across wrap boundaries. Hard line breaks remain newlines and trim trailing padding spaces.
-- **Prompt Composer**: Composer lines soft-wrap to the input width using the same word-boundary rule and expand tabs to 4 spaces. The input area expands from 3 to 7 visual text rows and scrolls vertically with the cursor.
+- **Prompt Composer**: Composer lines soft-wrap to the input width using the same word-boundary rule and expand tabs to 4 spaces. The input area expands from 3 to 7 visual text rows (plus 1 row for attached images) and scrolls vertically with the cursor.
 
 ## Optional Hook Installation
 

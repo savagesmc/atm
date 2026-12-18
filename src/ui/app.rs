@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthChar;
 
+use crate::actions::{ImageAttachment, MAX_COMPOSER_ATTACHMENTS};
 use crate::model::{PaneKey, TrackedPane};
 use crate::supervisor::DashboardSnapshot;
 
@@ -125,6 +126,7 @@ pub struct AppState {
     pub composer_lines: Vec<String>,
     pub composer_row: usize,
     pub composer_col: usize,
+    pub composer_attachments: Vec<ImageAttachment>,
     pub status_toast: Option<(String, Instant, bool)>,
     pub split_percent: u16,
     pub mouse_capture_enabled: bool,
@@ -155,6 +157,7 @@ impl AppState {
             composer_lines: vec![String::new()],
             composer_row: 0,
             composer_col: 0,
+            composer_attachments: Vec::new(),
             status_toast: None,
             split_percent: DEFAULT_SPLIT_PERCENT,
             mouse_capture_enabled: true,
@@ -560,6 +563,19 @@ impl AppState {
         self.composer_lines.push(String::new());
         self.composer_row = 0;
         self.composer_col = 0;
+        self.composer_attachments.clear();
+    }
+
+    pub fn composer_add_attachment(&mut self, img: ImageAttachment) -> bool {
+        if self.composer_attachments.len() >= MAX_COMPOSER_ATTACHMENTS {
+            return false;
+        }
+        self.composer_attachments.push(img);
+        true
+    }
+
+    pub fn composer_remove_last_attachment(&mut self) -> Option<ImageAttachment> {
+        self.composer_attachments.pop()
     }
 
     pub fn composer_text(&self) -> String {

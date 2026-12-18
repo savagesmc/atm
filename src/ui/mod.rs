@@ -26,7 +26,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
     copy_to_clipboard, format_pane_locator, jump_to_local_pane, osc52_clipboard_sequence,
-    read_from_clipboard, send_prompt, send_quick_key, QuickKey,
+    read_clipboard_content, send_prompt_with_attachments, send_quick_key,
+    try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
+    MAX_COMPOSER_ATTACHMENTS,
 };
 use crate::config::{log_path, Config};
 use crate::model::TrackedPane;
@@ -44,6 +46,11 @@ struct ActionFeedback {
     is_error: bool,
     trigger_refresh: bool,
     terminal_alert: Option<TerminalAlert>,
+}
+
+struct ClipboardReadOutcome {
+    open_composer_if_browse: bool,
+    result: Result<ClipboardContent, String>,
 }
 
 struct TerminalGuard;
@@ -180,7 +187,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let stop_input = Arc::new(AtomicBool::new(false));
     let (mut input_rx, input_thread) = spawn_input_reader(Arc::clone(&stop_input));
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionFeedback>();
-    let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<Result<String, String>>();
+    let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<ClipboardReadOutcome>();
     let mut ui_tick = tokio::time::interval(UI_TICK_INTERVAL);
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -226,6 +233,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                             &supervisor,
                             &config,
                             &action_tx,
+                            &paste_tx,
                         ) {
                             break;
                         }
@@ -247,25 +255,28 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 needs_redraw = true;
                             }
                             MouseAction::PasteFromClipboard => {
-                                spawn_clipboard_paste(paste_tx.clone());
+                                spawn_clipboard_paste(paste_tx.clone(), false);
                             }
                         }
                         supervisor.set_selected_pane(app.selected_key.clone());
                     }
                     Event::Paste(text) => match app.mode {
                         InputMode::Compose => {
-                            app.composer_insert_str(&text);
-                            needs_redraw = true;
+                            if text.is_empty() {
+                                spawn_clipboard_paste(paste_tx.clone(), false);
+                            } else {
+                                handle_pasted_text_in_composer(&mut app, &text);
+                                needs_redraw = true;
+                            }
                         }
                         InputMode::Browse => {
-                            if app.enter_compose() {
-                                app.composer_insert_str(&text);
-                                app.set_toast(
-                                    "Pasted into composer (Enter to send, Esc to cancel)",
-                                    false,
-                                    Instant::now(),
-                                );
-                                needs_redraw = true;
+                            if app.selected_pane().is_some() {
+                                if text.is_empty() {
+                                    spawn_clipboard_paste(paste_tx.clone(), true);
+                                } else {
+                                    handle_pasted_text_in_browse(&mut app, &text);
+                                    needs_redraw = true;
+                                }
                             }
                         }
                         InputMode::QuickAction | InputMode::Help => {}
@@ -305,11 +316,32 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                 }
             }
             maybe_paste = paste_rx.recv() => {
-                if let Some(paste_res) = maybe_paste {
-                    match paste_res {
-                        Ok(text) => {
+                if let Some(outcome) = maybe_paste {
+                    match outcome.result {
+                        Ok(ClipboardContent::Image(img)) => {
+                            let can_attach = app.mode == InputMode::Compose
+                                || (outcome.open_composer_if_browse
+                                    && app.mode == InputMode::Browse
+                                    && app.enter_compose());
+                            if can_attach {
+                                attach_image_to_composer(&mut app, img);
+                                needs_redraw = true;
+                            }
+                        }
+                        Ok(ClipboardContent::Text(text)) => {
                             if app.mode == InputMode::Compose {
-                                app.composer_insert_str(&text);
+                                handle_pasted_text_in_composer(&mut app, &text);
+                                needs_redraw = true;
+                            } else if outcome.open_composer_if_browse
+                                && app.mode == InputMode::Browse
+                            {
+                                handle_pasted_text_in_browse(&mut app, &text);
+                                needs_redraw = true;
+                            }
+                        }
+                        Ok(ClipboardContent::Empty) => {
+                            if app.mode == InputMode::Compose {
+                                app.set_toast("Clipboard is empty", false, Instant::now());
                                 needs_redraw = true;
                             }
                         }
@@ -340,6 +372,7 @@ fn handle_command(
     supervisor: &SupervisorHandle,
     config: &Arc<Config>,
     action_tx: &mpsc::UnboundedSender<ActionFeedback>,
+    paste_tx: &mpsc::UnboundedSender<ClipboardReadOutcome>,
 ) -> bool {
     match cmd {
         UiCommand::None => false,
@@ -546,6 +579,22 @@ fn handle_command(
             app.composer_move_end();
             false
         }
+        UiCommand::ComposePasteClipboard => {
+            spawn_clipboard_paste(paste_tx.clone(), false);
+            false
+        }
+        UiCommand::ComposeRemoveLastAttachment => {
+            if let Some(removed) = app.composer_remove_last_attachment() {
+                app.set_toast(
+                    format!("Removed image: {}", removed.filename),
+                    false,
+                    Instant::now(),
+                );
+            } else {
+                app.set_toast("No attached images to remove", false, Instant::now());
+            }
+            false
+        }
         UiCommand::ComposeSubmit => {
             let Some(pane) = app.modal_target_pane().cloned() else {
                 app.cancel_modal();
@@ -553,7 +602,8 @@ fn handle_command(
                 return false;
             };
             let text = app.composer_text();
-            if text.trim().is_empty() {
+            let attachments = app.composer_attachments.clone();
+            if text.trim().is_empty() && attachments.is_empty() {
                 app.set_toast("Prompt is empty", true, Instant::now());
                 return false;
             }
@@ -561,6 +611,7 @@ fn handle_command(
             spawn_send_prompt(
                 pane,
                 text,
+                attachments,
                 supervisor,
                 Arc::clone(config),
                 action_tx.clone(),
@@ -616,6 +667,7 @@ fn spawn_send_quick_key(
 fn spawn_send_prompt(
     pane: TrackedPane,
     text: String,
+    attachments: Vec<ImageAttachment>,
     supervisor: &SupervisorHandle,
     config: Arc<Config>,
     action_tx: mpsc::UnboundedSender<ActionFeedback>,
@@ -632,11 +684,27 @@ fn spawn_send_prompt(
 
     tokio::spawn(async move {
         let target = pane.key.to_string();
-        match send_prompt(transport.as_ref(), &pane.key.pane_id, &text, &config).await {
+        let img_count = attachments.len();
+        match send_prompt_with_attachments(
+            transport.as_ref(),
+            &pane.key.pane_id,
+            &text,
+            &attachments,
+            &config,
+        )
+        .await
+        {
             Ok(_) => {
-                debug!(target = %target, "sent prompt");
+                debug!(target = %target, images = img_count, "sent prompt");
+                let message = if img_count == 0 {
+                    format!("Sent prompt to {target}")
+                } else if img_count == 1 {
+                    format!("Sent prompt + 1 image to {target}")
+                } else {
+                    format!("Sent prompt + {img_count} images to {target}")
+                };
                 let _ = action_tx.send(ActionFeedback {
-                    message: format!("Sent prompt to {target}"),
+                    message,
                     is_error: false,
                     trigger_refresh: true,
                     terminal_alert: None,
@@ -749,15 +817,64 @@ fn spawn_copy_selection(text: String, action_tx: mpsc::UnboundedSender<ActionFee
     });
 }
 
-fn spawn_clipboard_paste(paste_tx: mpsc::UnboundedSender<Result<String, String>>) {
-    tokio::spawn(async move {
-        match read_from_clipboard().await {
-            Ok(text) => {
-                let _ = paste_tx.send(Ok(text));
-            }
-            Err(err) => {
-                let _ = paste_tx.send(Err(format!("Paste failed: {err}")));
+fn attach_image_to_composer(app: &mut AppState, img: ImageAttachment) {
+    let name = img.filename.clone();
+    let size = img.format_size();
+    if app.composer_add_attachment(img) {
+        app.set_toast(
+            format!("Attached image: {name} ({size})"),
+            false,
+            Instant::now(),
+        );
+    } else {
+        app.set_toast(
+            format!("Maximum of {MAX_COMPOSER_ATTACHMENTS} images already attached"),
+            true,
+            Instant::now(),
+        );
+    }
+}
+
+fn handle_pasted_text_in_composer(app: &mut AppState, text: &str) {
+    match try_load_image_from_pasted_path(text) {
+        Ok(Some(img)) => attach_image_to_composer(app, img),
+        Ok(None) => app.composer_insert_str(text),
+        Err(err) => app.set_toast(err.to_string(), true, Instant::now()),
+    }
+}
+
+fn handle_pasted_text_in_browse(app: &mut AppState, text: &str) {
+    match try_load_image_from_pasted_path(text) {
+        Ok(Some(img)) => {
+            if app.enter_compose() {
+                attach_image_to_composer(app, img);
             }
         }
+        Ok(None) => {
+            if app.enter_compose() {
+                app.composer_insert_str(text);
+                app.set_toast(
+                    "Pasted into composer (Enter to send, Esc to cancel)",
+                    false,
+                    Instant::now(),
+                );
+            }
+        }
+        Err(err) => app.set_toast(err.to_string(), true, Instant::now()),
+    }
+}
+
+fn spawn_clipboard_paste(
+    paste_tx: mpsc::UnboundedSender<ClipboardReadOutcome>,
+    open_composer_if_browse: bool,
+) {
+    tokio::spawn(async move {
+        let result = read_clipboard_content()
+            .await
+            .map_err(|err| format!("Paste failed: {err}"));
+        let _ = paste_tx.send(ClipboardReadOutcome {
+            open_composer_if_browse,
+            result,
+        });
     });
 }
