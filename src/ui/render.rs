@@ -14,6 +14,7 @@ use crate::detector::parsers::strip_ansi_lines;
 use crate::model::{AgentState, DetectionSource, HostHealth, TrackedPane};
 use crate::supervisor::HostInfo;
 use crate::ui::app::{AppState, DragState, FilterMode, InputMode, SoftWrapKind, TextPos};
+use crate::ui::table;
 use crate::ui::theme::{adapt_preview_colors, Theme};
 
 #[derive(Debug, Clone)]
@@ -1018,16 +1019,16 @@ fn centered_rect(max_width: u16, max_height: u16, area: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-struct PreparedLine {
-    cells: Vec<(char, Style, usize)>,
-    line_style: Style,
-    plain: String,
-    visual_width: usize,
-    leading_spaces: usize,
-    bullet_hanging_indent: Option<usize>,
-    is_blank: bool,
-    is_horizontal_rule: bool,
-    has_vivid_bg: bool,
+pub(crate) struct PreparedLine {
+    pub(crate) cells: Vec<(char, Style, usize)>,
+    pub(crate) line_style: Style,
+    pub(crate) plain: String,
+    pub(crate) visual_width: usize,
+    pub(crate) leading_spaces: usize,
+    pub(crate) bullet_hanging_indent: Option<usize>,
+    pub(crate) is_blank: bool,
+    pub(crate) is_horizontal_rule: bool,
+    pub(crate) has_vivid_bg: bool,
 }
 
 struct PreviewWrapBuffer<'a> {
@@ -1153,21 +1154,77 @@ pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview
         };
     }
 
-    let reflowed = reflow_prepared_lines(prepared, max_width);
+    let mut table_matches: Vec<(usize, table::ReformattedTable)> = Vec::new();
+    let mut scan_idx = 0usize;
+    while scan_idx < prepared.len() {
+        match table::scan_boxed_table(&prepared[scan_idx..], max_width) {
+            table::TableScan::NotATable => {
+                scan_idx += 1;
+            }
+            table::TableScan::FitsAsIs { consumed } => {
+                scan_idx += consumed;
+            }
+            table::TableScan::Reformatted(reformatted) => {
+                let consumed = reformatted.consumed;
+                table_matches.push((scan_idx, reformatted));
+                scan_idx += consumed;
+            }
+        }
+    }
 
-    let mut out_lines: Vec<Line<'static>> = Vec::with_capacity(reflowed.len());
-    let mut out_plain: Vec<String> = Vec::with_capacity(reflowed.len());
-    let mut out_soft: Vec<bool> = Vec::with_capacity(reflowed.len());
-    let mut out_kinds: Vec<SoftWrapKind> = Vec::with_capacity(reflowed.len());
-    let mut out_indents: Vec<usize> = Vec::with_capacity(reflowed.len());
+    let mut out = WrappedPreview {
+        lines: Vec::with_capacity(prepared.len()),
+        plain_lines: Vec::with_capacity(prepared.len()),
+        soft_wrapped: Vec::with_capacity(prepared.len()),
+        soft_wrap_kinds: Vec::with_capacity(prepared.len()),
+        synthetic_indents: Vec::with_capacity(prepared.len()),
+    };
+
+    if table_matches.is_empty() {
+        wrap_non_table_lines(prepared, max_width, &mut out);
+        return out;
+    }
+
+    let mut iter = prepared.into_iter();
+    let mut cursor = 0usize;
+    for (start_idx, reformatted) in table_matches {
+        if start_idx > cursor {
+            let segment: Vec<PreparedLine> = iter.by_ref().take(start_idx - cursor).collect();
+            wrap_non_table_lines(segment, max_width, &mut out);
+        }
+
+        for _ in 0..reformatted.consumed {
+            let _ = iter.next();
+        }
+        for (vis_line, plain) in reformatted.rows {
+            out.lines.push(vis_line);
+            out.plain_lines.push(plain);
+            out.soft_wrapped.push(false);
+            out.soft_wrap_kinds.push(SoftWrapKind::Hard);
+            out.synthetic_indents.push(0);
+        }
+
+        cursor = start_idx + reformatted.consumed;
+    }
+
+    let tail: Vec<PreparedLine> = iter.collect();
+    if !tail.is_empty() {
+        wrap_non_table_lines(tail, max_width, &mut out);
+    }
+
+    out
+}
+
+fn wrap_non_table_lines(prepared: Vec<PreparedLine>, max_width: usize, out: &mut WrappedPreview) {
+    let reflowed = reflow_prepared_lines(prepared, max_width);
 
     for line in reflowed {
         if line.is_blank {
-            out_lines.push(Line::default().style(line.line_style));
-            out_plain.push(String::new());
-            out_soft.push(false);
-            out_kinds.push(SoftWrapKind::Hard);
-            out_indents.push(0);
+            out.lines.push(Line::default().style(line.line_style));
+            out.plain_lines.push(String::new());
+            out.soft_wrapped.push(false);
+            out.soft_wrap_kinds.push(SoftWrapKind::Hard);
+            out.synthetic_indents.push(0);
             continue;
         }
 
@@ -1177,11 +1234,11 @@ pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview
         if line.is_horizontal_rule {
             let compressed = compress_horizontal_rule_line(line.cells, max_width);
             let (vis_line, plain) = build_styled_line(&compressed);
-            out_lines.push(vis_line);
-            out_plain.push(plain);
-            out_soft.push(false);
-            out_kinds.push(SoftWrapKind::Hard);
-            out_indents.push(0);
+            out.lines.push(vis_line);
+            out.plain_lines.push(plain);
+            out.soft_wrapped.push(false);
+            out.soft_wrap_kinds.push(SoftWrapKind::Hard);
+            out.synthetic_indents.push(0);
             continue;
         }
 
@@ -1214,25 +1271,17 @@ pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview
             cur_width: 0,
             row_kind: SoftWrapKind::Hard,
             row_synthetic_indent: 0,
-            out_lines: &mut out_lines,
-            out_plain: &mut out_plain,
-            out_soft: &mut out_soft,
-            out_kinds: &mut out_kinds,
-            out_indents: &mut out_indents,
+            out_lines: &mut out.lines,
+            out_plain: &mut out.plain_lines,
+            out_soft: &mut out.soft_wrapped,
+            out_kinds: &mut out.soft_wrap_kinds,
+            out_indents: &mut out.synthetic_indents,
         };
 
         for (ch, eff_style, w) in line.cells {
             buf.push_cell(ch, eff_style, w);
         }
         buf.finish();
-    }
-
-    WrappedPreview {
-        lines: out_lines,
-        plain_lines: out_plain,
-        soft_wrapped: out_soft,
-        soft_wrap_kinds: out_kinds,
-        synthetic_indents: out_indents,
     }
 }
 
@@ -1790,7 +1839,7 @@ where
     best_split
 }
 
-fn build_styled_line(cells: &[(char, Style, usize)]) -> (Line<'static>, String) {
+pub(crate) fn build_styled_line(cells: &[(char, Style, usize)]) -> (Line<'static>, String) {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut plain = String::with_capacity(cells.len());
     let mut buf = String::new();

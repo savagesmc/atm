@@ -2,6 +2,7 @@ pub mod app;
 pub mod keymap;
 pub mod mouse;
 pub mod render;
+pub(crate) mod table;
 pub mod theme;
 
 use std::fs::{self, OpenOptions};

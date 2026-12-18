@@ -2323,3 +2323,336 @@ fn toggle_preview_wrap_switches_between_wrapped_and_raw_lines() {
     let rendered_back_on = buffer_to_string(terminal.backend().buffer());
     assert!(!rendered_back_on.contains("[wrap:off]"));
 }
+
+#[test]
+fn wrap_styled_text_reformats_wide_claude_boxed_table_with_aligned_borders() {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span, Text};
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    let border_style = Style::default().fg(Color::DarkGray);
+    let header_style = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    let code_style = Style::default().fg(Color::Cyan);
+    let status_style = Style::default().fg(Color::Green);
+
+    // 130-col 3-column Claude Code boxed table:
+    // col 0 inner width = 14 (12 content + 2 pad), col 1 = 10 (8 + 2), col 2 = 102 (100 + 2).
+    // Total width = 1 + 14 + 1 + 10 + 1 + 102 + 1 = 130.
+    let top = format!(
+        "┌{}┬{}┬{}┐",
+        "─".repeat(14),
+        "─".repeat(10),
+        "─".repeat(102)
+    );
+    let mid = format!(
+        "├{}┼{}┼{}┤",
+        "─".repeat(14),
+        "─".repeat(10),
+        "─".repeat(102)
+    );
+    let bot = format!(
+        "└{}┴{}┴{}┘",
+        "─".repeat(14),
+        "─".repeat(10),
+        "─".repeat(102)
+    );
+
+    let border = |s: &str| Span::styled(s.to_string(), border_style);
+
+    let row1_desc_prefix = "Reformats wide boxed tables using ";
+    let row1_code = "wrap_styled_text";
+    let row1_desc_suffix = " so narrow columns stay intact while cells wrap.";
+    let row1_pad = 100 - (row1_desc_prefix.len() + row1_code.len() + row1_desc_suffix.len());
+
+    // Pre-wrapped 2-line Claude cell between ├──┼──┤ dividers that should merge and reflow cleanly.
+    let row2_part1 = "Detects contiguous boxed tables across multiple lines and reflows cells that Claude already";
+    let row2_part2 =
+        "pre-wrapped at 130 columns without creating saw-tooth short lines inside narrow panes.";
+
+    let text = Text::from(vec![
+        Line::from(Span::styled(top, border_style)),
+        Line::from(vec![
+            border("│"),
+            Span::styled(format!(" {:<12} ", "File"), header_style),
+            border("│"),
+            Span::styled(format!(" {:<8} ", "Status"), header_style),
+            border("│"),
+            Span::styled(format!(" {:<100} ", "Description"), header_style),
+            border("│"),
+        ]),
+        Line::from(Span::styled(mid.clone(), border_style)),
+        Line::from(vec![
+            border("│"),
+            Span::raw(format!(" {:<12} ", "render.rs")),
+            border("│"),
+            Span::styled(format!(" {:<8} ", "Updated"), status_style),
+            border("│"),
+            Span::raw(format!(" {row1_desc_prefix}")),
+            Span::styled(row1_code, code_style),
+            Span::raw(format!("{row1_desc_suffix}{} ", " ".repeat(row1_pad))),
+            border("│"),
+        ]),
+        Line::from(Span::styled(mid, border_style)),
+        Line::from(vec![
+            border("│"),
+            Span::raw(format!(" {:<12} ", "table.rs")),
+            border("│"),
+            Span::styled(format!(" {:<8} ", "Added"), status_style),
+            border("│"),
+            Span::raw(format!(" {:<100} ", row2_part1)),
+            border("│"),
+        ]),
+        Line::from(vec![
+            border("│"),
+            Span::raw(format!(" {:<12} ", "")),
+            border("│"),
+            Span::raw(format!(" {:<8} ", "")),
+            border("│"),
+            Span::raw(format!(" {:<100} ", row2_part2)),
+            border("│"),
+        ]),
+        Line::from(Span::styled(bot, border_style)),
+    ]);
+
+    let wrapped = render::wrap_styled_text(text, 80);
+    assert!(wrapped.plain_lines.len() > 8);
+    assert!(wrapped.soft_wrapped.iter().all(|&s| !s));
+    assert!(wrapped.synthetic_indents.iter().all(|&ind| ind == 0));
+
+    // Every rendered row must fit within 80 columns and share the exact same visual width.
+    let expected_width = wrapped.plain_lines[0].width();
+    assert!(
+        expected_width <= 80,
+        "table width exceeded 80: {expected_width}"
+    );
+    for (idx, row) in wrapped.plain_lines.iter().enumerate() {
+        assert_eq!(
+            row.width(),
+            expected_width,
+            "row {idx} width mismatch: {row:?}"
+        );
+    }
+
+    // All vertical border glyphs must align at the exact same 4 visual columns on every row.
+    let border_cols = |row: &str| -> Vec<usize> {
+        let mut cols = Vec::new();
+        let mut x = 0usize;
+        for ch in row.chars() {
+            if matches!(
+                ch,
+                '┌' | '┬' | '┐' | '├' | '┼' | '┤' | '└' | '┴' | '┘' | '│'
+            ) {
+                cols.push(x);
+            }
+            x += UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+        cols
+    };
+
+    let expected_border_cols = border_cols(&wrapped.plain_lines[0]);
+    assert_eq!(expected_border_cols.len(), 4);
+    for (idx, row) in wrapped.plain_lines.iter().enumerate() {
+        assert_eq!(
+            border_cols(row),
+            expected_border_cols,
+            "border alignment mismatch on row {idx}: {row:?}"
+        );
+    }
+
+    // Narrow columns stay completely unwrapped on a single line.
+    assert!(wrapped.plain_lines.iter().any(|l| l.contains("│ File ")));
+    assert!(wrapped
+        .plain_lines
+        .iter()
+        .any(|l| l.contains("│ render.rs ")));
+    assert!(wrapped.plain_lines.iter().any(|l| l.contains("│ Updated ")));
+    assert!(wrapped
+        .plain_lines
+        .iter()
+        .any(|l| l.contains("│ table.rs ")));
+    assert!(wrapped.plain_lines.iter().any(|l| l.contains("│ Added ")));
+
+    // ANSI inline code style inside the wrapped Description column must be preserved.
+    let has_styled_code = wrapped.lines.iter().any(|line| {
+        line.spans
+            .iter()
+            .any(|span| span.style == code_style && span.content.contains("wrap_styled_text"))
+    });
+    assert!(
+        has_styled_code,
+        "expected ANSI code style to survive table cell wrapping"
+    );
+
+    // Pre-wrapped Claude cell must have merged across the source line break smoothly:
+    // "already pre-wrapped" should join onto the same wrapped cell line or flow cleanly without
+    // leaving a short orphan break right after "already".
+    let table_rs_row_idx = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.contains("│ table.rs "))
+        .expect("table.rs row exists");
+    let bot_idx = wrapped.plain_lines.len() - 1;
+    let desc_rows: Vec<&str> = wrapped.plain_lines[table_rs_row_idx..bot_idx]
+        .iter()
+        .map(|row| {
+            let parts: Vec<&str> = row.split('│').collect();
+            parts[3].trim()
+        })
+        .collect();
+    let joined_desc = desc_rows.join(" ");
+    assert_eq!(joined_desc, format!("{row2_part1} {row2_part2}"));
+    // Non-final wrapped sub-rows inside the description cell must be reasonably full (no saw-tooth).
+    for (idx, cell_line) in desc_rows[..desc_rows.len() - 1].iter().enumerate() {
+        assert!(
+            cell_line.len() >= 30,
+            "saw-tooth short sub-row {idx} in reflowed cell: {desc_rows:?}"
+        );
+    }
+}
+
+#[test]
+fn wrap_styled_text_leaves_fitting_table_and_left_only_bars_untouched() {
+    use ratatui::text::{Line, Text};
+
+    // 1. A boxed table already narrower than max_width stays 100% untouched.
+    let fitting_rows = vec![
+        "┌──────┬────────┐".to_string(),
+        "│ Name │ Status │".to_string(),
+        "├──────┼────────┤".to_string(),
+        "│ atm  │ Ready  │".to_string(),
+        "└──────┴────────┘".to_string(),
+    ];
+    let fitting_text = Text::from(
+        fitting_rows
+            .iter()
+            .cloned()
+            .map(Line::from)
+            .collect::<Vec<_>>(),
+    );
+    let wrapped_fit = render::wrap_styled_text(fitting_text, 80);
+    assert_eq!(wrapped_fit.plain_lines, fitting_rows);
+    assert!(wrapped_fit.soft_wrapped.iter().all(|&s| !s));
+
+    // 2. OpenCode-style left-only `│` prompt lines (no closing `│`) must NEVER be treated as tables.
+    let opencode_lines = [
+        "│ This is a long OpenCode left-bordered prompt line without any closing bar on the right side at all",
+        "│ Second OpenCode left-bordered line that also has no right border glyph anywhere",
+        "│ Third OpenCode line with no horizontal table borders",
+    ];
+    let opencode_text = Text::from(
+        opencode_lines
+            .iter()
+            .copied()
+            .map(Line::from)
+            .collect::<Vec<_>>(),
+    );
+    let wrapped_oc = render::wrap_styled_text(opencode_text, 50);
+    assert!(
+        wrapped_oc.soft_wrapped.iter().any(|&s| s),
+        "left-only bars should fall through to normal soft-wrapping"
+    );
+    assert!(
+        wrapped_oc.plain_lines.iter().all(|l| !l.ends_with('│')),
+        "left-only bars must not gain synthetic right borders: {:?}",
+        wrapped_oc.plain_lines
+    );
+
+    // 3. Extremely narrow width where even 1 char per column cannot fit must bail out safely without panicking.
+    let wide_table = Text::from(vec![
+        Line::from("╔═══════╦═══════╦═══════╦═══════╗"),
+        Line::from("║ Alpha ║ Beta  ║ Gamma ║ Delta ║"),
+        Line::from("╚═══════╩═══════╩═══════╩═══════╝"),
+    ]);
+    let wrapped_tiny = render::wrap_styled_text(wide_table, 6);
+    assert!(!wrapped_tiny.plain_lines.is_empty());
+}
+
+#[test]
+fn wrap_styled_text_reformats_table_and_reflows_surrounding_prose() {
+    use ratatui::text::{Line, Text};
+    use unicode_width::UnicodeWidthStr;
+
+    let pre0 = "  This introductory paragraph was hard-wrapped in a wide 140-column remote tmux pane and should reflow cleanly before the";
+    let pre1 = "  boxed table appears below it without leaving short orphan lines.";
+
+    let top = format!("╭{}┬{}╮", "─".repeat(12), "─".repeat(96));
+    let hdr = format!("│ {:<10} │ {:<94} │", "Metric", "Details");
+    let mid = format!("├{}┼{}┤", "─".repeat(12), "─".repeat(96));
+    let dat = format!(
+        "│ {:<10} │ {:<94} │",
+        "Latency",
+        "Measured across all hosts with zero dropped frames and aligned box borders in narrow panes."
+    );
+    let bot = format!("╰{}┴{}╯", "─".repeat(12), "─".repeat(96));
+
+    let post0 = "  Following the summary table, this concluding paragraph was also hard-wrapped at a wide column limit and must reflow";
+    let post1 = "  smoothly into the narrower preview viewport right after the bottom border.";
+
+    let text = Text::from(vec![
+        Line::from(pre0),
+        Line::from(pre1),
+        Line::from(""),
+        Line::from(top),
+        Line::from(hdr),
+        Line::from(mid),
+        Line::from(dat),
+        Line::from(bot),
+        Line::from(""),
+        Line::from(post0),
+        Line::from(post1),
+    ]);
+
+    let wrapped = render::wrap_styled_text(text, 72);
+
+    for (idx, row) in wrapped.plain_lines.iter().enumerate() {
+        assert!(
+            row.width() <= 72,
+            "row {idx} exceeded max_width 72 (width {}): {row:?}",
+            row.width()
+        );
+    }
+
+    // Locate the reformatted rounded table block.
+    let table_start = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.starts_with('╭'))
+        .expect("table top border present");
+    let table_end = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.starts_with('╰'))
+        .expect("table bottom border present");
+    assert!(table_end > table_start + 3);
+
+    // Every table row has identical width and is marked hard (not soft-wrapped).
+    let table_w = wrapped.plain_lines[table_start].width();
+    for idx in table_start..=table_end {
+        assert_eq!(wrapped.plain_lines[idx].width(), table_w);
+        assert!(!wrapped.soft_wrapped[idx]);
+    }
+
+    // Prose before the table reflowed into a single contiguous paragraph (1 hard row + soft continuations).
+    let pre_end = table_start - 1; // blank separator line
+    assert_eq!(wrapped.plain_lines[pre_end], "");
+    assert!(!wrapped.soft_wrapped[0]);
+    assert!(pre_end >= 2);
+    assert!(
+        wrapped.soft_wrapped[1..pre_end].iter().all(|&s| s),
+        "expected pre-table prose to reflow into one paragraph: {:?}",
+        &wrapped.plain_lines[..pre_end]
+    );
+
+    // Prose after the table reflowed into a single contiguous paragraph as well.
+    let post_start = table_end + 2; // skip blank separator line
+    assert_eq!(wrapped.plain_lines[table_end + 1], "");
+    assert!(!wrapped.soft_wrapped[post_start]);
+    assert!(wrapped.plain_lines.len() >= post_start + 2);
+    assert!(
+        wrapped.soft_wrapped[(post_start + 1)..].iter().all(|&s| s),
+        "expected post-table prose to reflow into one paragraph: {:?}",
+        &wrapped.plain_lines[post_start..]
+    );
+}
