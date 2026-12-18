@@ -1141,6 +1141,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
         extract_selected_text(
             &lines,
             &[],
+            &[],
             TextPos { line: 0, col: 6 },
             TextPos { line: 0, col: 9 }
         ),
@@ -1151,6 +1152,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
         extract_selected_text(
             &lines,
             &[],
+            &[],
             TextPos { line: 0, col: 6 },
             TextPos { line: 0, col: 11 }
         ),
@@ -1159,6 +1161,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             &[],
             TextPos { line: 0, col: 6 },
             TextPos { line: 0, col: 20 }
@@ -1171,6 +1174,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
         extract_selected_text(
             &lines,
             &[],
+            &[],
             TextPos { line: 1, col: 1 },
             TextPos { line: 1, col: 6 }
         ),
@@ -1179,6 +1183,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             &[],
             TextPos { line: 1, col: 2 },
             TextPos { line: 1, col: 7 }
@@ -1190,6 +1195,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             &[],
             TextPos { line: 2, col: 3 },
             TextPos { line: 0, col: 6 }
@@ -1432,7 +1438,8 @@ fn wrap_styled_text_preserves_styles_marks_soft_wraps_and_rejoins_selection() {
     // while preserving the real empty line and real newline before "second line".
     let selected = extract_selected_text(
         &wrapped.plain_lines,
-        &wrapped.soft_wrapped,
+        &wrapped.soft_wrap_kinds,
+        &wrapped.synthetic_indents,
         TextPos { line: 0, col: 0 },
         TextPos { line: 3, col: 10 },
     );
@@ -1446,7 +1453,8 @@ fn wrap_styled_text_preserves_styles_marks_soft_wraps_and_rejoins_selection() {
     assert!(wrapped_url.soft_wrapped[1..].iter().all(|&s| s));
     let rejoined_url = extract_selected_text(
         &wrapped_url.plain_lines,
-        &wrapped_url.soft_wrapped,
+        &wrapped_url.soft_wrap_kinds,
+        &wrapped_url.synthetic_indents,
         TextPos { line: 0, col: 0 },
         TextPos {
             line: wrapped_url.plain_lines.len() - 1,
@@ -1891,6 +1899,27 @@ fn wrap_styled_text_trims_wide_tui_trailing_padding_and_clamps_horizontal_rules(
     assert_eq!(wrapped.plain_lines[1], "│");
     assert_eq!(wrapped.plain_lines[2], "  Build · GPT 5.6");
     assert_eq!(wrapped.plain_lines[3], "─".repeat(60));
+
+    // Decorated/titled separator lines (working spinners, box corners, right labels)
+    // must compress cleanly to a single row without wrapping a stub onto a second line.
+    let working_sep = format!("─── ⠋ Working (12s) {}", "─".repeat(120));
+    let box_top = format!("╭{}╮", "─".repeat(140));
+    let right_label_sep = format!("{} esc to cancel", "─".repeat(130));
+    let decorated = Text::from(vec![
+        Line::from(working_sep),
+        Line::from(box_top),
+        Line::from(right_label_sep),
+    ]);
+    let wrapped_dec = render::wrap_styled_text(decorated, 60);
+    assert_eq!(wrapped_dec.plain_lines.len(), 3);
+    assert_eq!(wrapped_dec.soft_wrapped, vec![false, false, false]);
+    assert!(wrapped_dec.plain_lines[0].contains("⠋ Working (12s)"));
+    assert_eq!(wrapped_dec.plain_lines[0].chars().count(), 60);
+    assert!(wrapped_dec.plain_lines[1].starts_with('╭'));
+    assert!(wrapped_dec.plain_lines[1].ends_with('╮'));
+    assert_eq!(wrapped_dec.plain_lines[1].chars().count(), 60);
+    assert!(wrapped_dec.plain_lines[2].ends_with(" esc to cancel"));
+    assert_eq!(wrapped_dec.plain_lines[2].chars().count(), 60);
 }
 
 #[test]
@@ -2061,4 +2090,236 @@ fn cycle_theme_cycles_all_presets_and_renders_cleanly() {
 
     assert_eq!(visited.as_slice(), ThemeName::all());
     assert_eq!(app.theme_name, ThemeName::Terminal);
+}
+
+#[test]
+fn wrap_styled_text_reflows_wider_hard_wrapped_prose_and_preserves_hanging_indent() {
+    use ratatui::text::{Line, Text};
+
+    // Simulated 160-column OpenCode / Agy 4-space-indented paragraph hard-wrapped at ~150 cols.
+    let line0 = "    This implementation updates the preview renderer so that prose paragraphs hard-wrapped by wider remote coding agent panes reflow cleanly into the";
+    let line1 = "    narrower atm preview viewport without creating saw-tooth short orphan lines or losing the four-space left margin on wrapped continuation rows in";
+    let line2 = "    every terminal session.";
+
+    let text = Text::from(vec![
+        Line::from(line0),
+        Line::from(line1),
+        Line::from(line2),
+    ]);
+    let wrapped = render::wrap_styled_text(text, 80);
+
+    // Must reflow into a single contiguous paragraph (1 hard row + N soft continuations).
+    assert!(wrapped.plain_lines.len() >= 4);
+    assert!(!wrapped.soft_wrapped[0]);
+    assert!(
+        wrapped.soft_wrapped[1..].iter().all(|&s| s),
+        "expected reflowed paragraph to wrap as one continuous block, got {:?}",
+        wrapped.plain_lines
+    );
+
+    // Every visual row must preserve the 4-space margin and no non-final row may be a short saw-tooth stub.
+    let last_idx = wrapped.plain_lines.len() - 1;
+    for (idx, row) in wrapped.plain_lines.iter().enumerate() {
+        assert!(
+            row.starts_with("    ") && !row.starts_with("     "),
+            "row {idx} must start with exactly 4 spaces: {row:?}"
+        );
+        assert!(row.len() <= 80, "row {idx} exceeded max_width 80: {row:?}");
+        if idx > 0 {
+            assert_eq!(wrapped.synthetic_indents[idx], 4);
+        } else {
+            assert_eq!(wrapped.synthetic_indents[idx], 0);
+        }
+        if idx < last_idx {
+            assert!(
+                row.trim_end().len() >= 55,
+                "saw-tooth short non-final row {idx} (len {}): {row:?}",
+                row.trim_end().len()
+            );
+        }
+    }
+
+    // Copying across the entire reflowed + hanging-indented paragraph reproduces clean single-spaced text.
+    let copied = extract_selected_text(
+        &wrapped.plain_lines,
+        &wrapped.soft_wrap_kinds,
+        &wrapped.synthetic_indents,
+        TextPos { line: 0, col: 0 },
+        TextPos {
+            line: last_idx,
+            col: 100,
+        },
+    );
+    let expected = format!("{} {} {}", line0, line1.trim_start(), line2.trim_start());
+    assert_eq!(copied, expected);
+    assert!(!copied.contains("     "));
+
+    // 3-line paragraph where line 2 breaks early before a long identifier on line 3
+    // must still reflow all 3 lines into one continuous paragraph (no short break on line 2).
+    let three_line = Text::from(vec![
+        Line::from(
+            "  This paragraph starts in a wider agy pane and runs past the atm preview column limit before breaking cleanly onto",
+        ),
+        Line::from("  line two where it breaks early before a very long symbol like"),
+        Line::from(
+            "  wrap_styled_text_reflows_wider_hard_wrapped_prose_cleanly and then finishes the rest of the sentence here.",
+        ),
+    ]);
+    let wrapped3 = render::wrap_styled_text(three_line, 76);
+    assert!(wrapped3.plain_lines.len() >= 4);
+    assert!(!wrapped3.soft_wrapped[0]);
+    assert!(
+        wrapped3.soft_wrapped[1..].iter().all(|&s| s),
+        "expected all 3 source lines to reflow as one paragraph, got {:?}",
+        wrapped3.plain_lines
+    );
+    let copied3 = extract_selected_text(
+        &wrapped3.plain_lines,
+        &wrapped3.soft_wrap_kinds,
+        &wrapped3.synthetic_indents,
+        TextPos { line: 0, col: 0 },
+        TextPos {
+            line: wrapped3.plain_lines.len() - 1,
+            col: 120,
+        },
+    );
+    assert_eq!(
+        copied3,
+        "  This paragraph starts in a wider agy pane and runs past the atm preview column limit before breaking cleanly onto line two where it breaks early before a very long symbol like wrap_styled_text_reflows_wider_hard_wrapped_prose_cleanly and then finishes the rest of the sentence here."
+    );
+}
+
+#[test]
+fn wrap_styled_text_reflows_bullets_and_never_merges_code_tables_or_borders() {
+    use ratatui::text::{Line, Text};
+
+    // 1. Long bullet items align continuation lines under the bullet text column and do not merge across items.
+    let bullet_text = Text::from(vec![
+        Line::from(
+            "  - First bullet explains a detailed constraint spanning well past seventy display columns in a wide pane",
+        ),
+        Line::from("    and continues cleanly on a second source line with matching hanging indent."),
+        Line::from(
+            "  - Second bullet starts a distinct list item that must remain separate from the first bullet item even when wide",
+        ),
+        Line::from("    with its own continuation."),
+    ]);
+
+    let wrapped_bullets = render::wrap_styled_text(bullet_text, 64);
+    let second_bullet_idx = wrapped_bullets
+        .plain_lines
+        .iter()
+        .position(|l| l.starts_with("  - Second bullet"))
+        .expect("second bullet must start on its own visual line");
+    assert!(
+        !wrapped_bullets.soft_wrapped[second_bullet_idx],
+        "second bullet must be a hard break, not merged into first bullet"
+    );
+    // Continuation rows of bullet 1 must have 4-space hanging indent aligned under 'F'.
+    assert!(second_bullet_idx >= 2);
+    for idx in 1..second_bullet_idx {
+        assert!(wrapped_bullets.soft_wrapped[idx]);
+        assert_eq!(wrapped_bullets.synthetic_indents[idx], 4);
+        assert!(
+            wrapped_bullets.plain_lines[idx].starts_with("    ")
+                && !wrapped_bullets.plain_lines[idx].starts_with("     "),
+            "bullet continuation row {idx} should align under column 4: {:?}",
+            wrapped_bullets.plain_lines[idx]
+        );
+    }
+    // Continuation rows of bullet 2 must also align under column 4.
+    for idx in (second_bullet_idx + 1)..wrapped_bullets.plain_lines.len() {
+        assert!(wrapped_bullets.soft_wrapped[idx]);
+        assert_eq!(wrapped_bullets.synthetic_indents[idx], 4);
+        assert!(wrapped_bullets.plain_lines[idx].starts_with("    "));
+    }
+
+    // 2. Structural elements (borders, headings, tool lines, pipe tables, colon intros) must never merge.
+    let structured_lines = [
+        "│ Left bordered box text that easily exceeds seventy columns inside a wider remote agent pane │",
+        "│ Second bordered box line that must stay separate from the first bordered line at all times │",
+        "# Very Long Markdown Heading Line Exceeding Seventy Columns Inside Narrow Preview Pane",
+        "Paragraph immediately following heading must never merge onto the heading line above.",
+        "  ↳ Read /Users/dev/project/src/some/very/long/path/to/a/source_file_exceeding_seventy_cols.rs",
+        "  ● Running cargo clippy --all-targets -- -D warnings with very long arguments past seventy cols",
+        "| Column A | Column B | Long pipe table description cell exceeding seventy display columns |",
+        "| Value A  | Value B  | Second pipe table row cell exceeding seventy display columns here  |",
+        "    Run the following verification command to check formatting, lint, and tests across targets:",
+        "    cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test",
+    ];
+    let structured_text = Text::from(
+        structured_lines
+            .iter()
+            .copied()
+            .map(Line::from)
+            .collect::<Vec<_>>(),
+    );
+    let wrapped_structured = render::wrap_styled_text(structured_text, 64);
+
+    // Count hard line starts (soft_wrapped == false): must equal the exact number of input lines
+    // because NONE of these structural lines may be merged together.
+    let hard_line_count = wrapped_structured
+        .soft_wrapped
+        .iter()
+        .filter(|&&s| !s)
+        .count();
+    assert_eq!(
+        hard_line_count,
+        structured_lines.len(),
+        "structural lines must never merge together; got lines: {:?}",
+        wrapped_structured.plain_lines
+    );
+}
+
+#[test]
+fn toggle_preview_wrap_switches_between_wrapped_and_raw_lines() {
+    assert_eq!(
+        map_key_event(
+            InputMode::Browse,
+            key(KeyCode::Char('w'), KeyModifiers::NONE)
+        ),
+        UiCommand::TogglePreviewWrap
+    );
+
+    let long_line = "    ".to_string() + &"alpha beta gamma delta ".repeat(8);
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(format!("{long_line}\nsecond line"));
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    assert!(app.preview_wrap);
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let now = Instant::now();
+
+    // With wrap ON (default): long line soft-wraps across multiple rows and no [wrap:off] badge appears.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render wrapped preview");
+    let wrapped_count = app.preview_plain_lines.len();
+    assert!(wrapped_count > 2);
+    assert!(app.preview_soft_wrapped.iter().any(|&s| s));
+    let rendered_on = buffer_to_string(terminal.backend().buffer());
+    assert!(!rendered_on.contains("[wrap:off]"));
+
+    // Toggle wrap OFF: raw lines pass through without wrapping and header shows [wrap:off].
+    assert!(!app.toggle_preview_wrap());
+    assert!(!app.preview_wrap);
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render raw preview");
+    assert_eq!(app.preview_plain_lines.len(), 2);
+    assert_eq!(app.preview_soft_wrapped, vec![false, false]);
+    let rendered_off = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered_off.contains("[wrap:off]"));
+
+    // Toggle wrap back ON: soft wrapping resumes cleanly.
+    assert!(app.toggle_preview_wrap());
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render re-wrapped preview");
+    assert_eq!(app.preview_plain_lines.len(), wrapped_count);
+    let rendered_back_on = buffer_to_string(terminal.backend().buffer());
+    assert!(!rendered_back_on.contains("[wrap:off]"));
 }

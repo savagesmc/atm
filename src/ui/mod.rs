@@ -455,6 +455,16 @@ fn handle_command(
             app.set_toast(format!("Theme: {}", next.as_str()), false, Instant::now());
             false
         }
+        UiCommand::TogglePreviewWrap => {
+            let enabled = app.toggle_preview_wrap();
+            let msg = if enabled {
+                "Preview wrap ON"
+            } else {
+                "Preview wrap OFF (raw pane lines)"
+            };
+            app.set_toast(msg, false, Instant::now());
+            false
+        }
         UiCommand::ForceRefresh => {
             let _ = terminal.clear();
             supervisor.refresh_now();

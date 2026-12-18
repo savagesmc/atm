@@ -240,6 +240,7 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 | `f` | Cycle filter: `All`, `Attention`, and each monitored host. |
 | `s` | Toggle sort order between `Urgency` and `Host/Session`. |
 | `t` | Cycle through built-in UI themes. |
+| `w` | Toggle live preview wrapping on or off (displays `[wrap:off]` in the header when disabled). |
 | `r` | Force an immediate refresh across all hosts. |
 | `?` | Toggle the Help modal. |
 | `q` / `Ctrl+c` | Quit `atm`. |
@@ -315,8 +316,8 @@ For native terminal selection, press `m` in Browse mode to toggle mouse capture 
 
 ### Soft Wrapping
 
-- **Live preview**: Preview lines soft-wrap to the pane inner width while preserving ANSI styles and Unicode display widths. Tabs expand to 8-column stops. Wrapping breaks after a space in the second half of the line when possible, or at the exact cell width otherwise.
-- **Soft-wrap-aware selection copy**: Copying a preview mouse selection rejoins soft-wrapped continuation lines without inserting newlines and preserves spaces across wrap boundaries. Hard line breaks remain newlines and trim trailing padding spaces.
+- **Live preview**: Preview lines soft-wrap to the pane inner width while preserving ANSI styles, Unicode display widths, and hanging indentation for indented paragraphs and list items. Tabs expand to 8-column stops. When a wider source pane hard-wraps prose or list items beyond the preview width, `atm` reflows consecutive lines with matching indentation before wrapping. Code blocks, tables, diffs, headings, tool status lines, and box-drawing borders stay unmerged. Press `w` in Browse mode to toggle wrapping off and view raw pane lines.
+- **Soft-wrap-aware selection copy**: Copying a preview mouse selection rejoins soft-wrapped continuation lines without inserting newlines, strips synthetic hanging-indent spaces on continuation rows, and preserves spaces across wrap boundaries. Hard line breaks remain newlines and trim trailing padding spaces.
 - **Prompt Composer**: Composer lines soft-wrap to the input width using the same word-boundary rule and expand tabs to 4 spaces. The input area expands from 3 to 7 visual text rows (plus 1 row for attached images) and scrolls vertically with the cursor.
 
 ## Optional Hook Installation

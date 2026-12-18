@@ -13,7 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::detector::parsers::strip_ansi_lines;
 use crate::model::{AgentState, DetectionSource, HostHealth, TrackedPane};
 use crate::supervisor::HostInfo;
-use crate::ui::app::{AppState, DragState, FilterMode, InputMode, TextPos};
+use crate::ui::app::{AppState, DragState, FilterMode, InputMode, SoftWrapKind, TextPos};
 use crate::ui::theme::{adapt_preview_colors, Theme};
 
 #[derive(Debug, Clone)]
@@ -21,6 +21,11 @@ pub struct WrappedPreview {
     pub lines: Vec<Line<'static>>,
     pub plain_lines: Vec<String>,
     pub soft_wrapped: Vec<bool>,
+    pub soft_wrap_kinds: Vec<SoftWrapKind>,
+    /// Number of synthetic hanging-indent columns prepended onto each visual line
+    /// (0 for non-continuation lines). Used by `extract_selected_text` so copying
+    /// across soft-wrapped lines never injects duplicate indentation spaces.
+    pub synthetic_indents: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +193,22 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme
     );
     let mut right_spans = Vec::new();
     let mut right_width = filter_sort_text.width();
+    if !state.preview_wrap {
+        let wrap_badge = "[wrap:off]";
+        let sep = " | ";
+        right_width += wrap_badge.width() + sep.width();
+        right_spans.push(Span::styled(
+            wrap_badge,
+            Style::default()
+                .fg(theme.wait)
+                .bg(theme.header_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        right_spans.push(Span::styled(
+            sep,
+            Style::default().fg(theme.muted).bg(theme.header_bg),
+        ));
+    }
     if !state.mouse_capture_enabled {
         let mouse_badge = "[mouse:off]";
         let sep = " | ";
@@ -479,6 +500,8 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         state.layout.preview_scroll_y = 0;
         state.preview_plain_lines.clear();
         state.preview_soft_wrapped.clear();
+        state.preview_soft_wrap_kinds.clear();
+        state.preview_synthetic_indents.clear();
         let mut empty = Paragraph::new(Line::from(Span::styled(
             "Select an agent pane to view live terminal output.",
             Style::default().fg(theme.muted),
@@ -583,9 +606,16 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         ))),
     };
 
-    let wrapped = wrap_styled_text(raw_preview_text, inner.width as usize);
+    let wrap_width = if state.preview_wrap {
+        inner.width as usize
+    } else {
+        0
+    };
+    let wrapped = wrap_styled_text(raw_preview_text, wrap_width);
     state.preview_plain_lines = wrapped.plain_lines;
     state.preview_soft_wrapped = wrapped.soft_wrapped;
+    state.preview_soft_wrap_kinds = wrapped.soft_wrap_kinds;
+    state.preview_synthetic_indents = wrapped.synthetic_indents;
     let mut preview_text = Text::from(wrapped.lines);
 
     let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
@@ -621,7 +651,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
 
 fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant, theme: &Theme) {
     let bg = Style::default().bg(theme.header_bg).fg(theme.muted);
-    let hints = " j/k nav  Tab next  a act  i prompt  [/] split  m mouse  c copy  f filter  s sort  t theme  ? help  q quit";
+    let hints = " j/k nav  Tab next  a act  i prompt  [/] split  w wrap  m mouse  c copy  f filter  s sort  t theme  ? help  q quit";
 
     if let Some((toast_msg, is_error)) = state.active_toast(now) {
         let toast_display = format!(" {toast_msg} ");
@@ -871,8 +901,8 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         ),
         help_row("G", "Snap live preview back to bottom", theme),
         help_row(
-            "f / s / t / r",
-            "Cycle filter / toggle sort / cycle theme / refresh",
+            "f / s / t / w / r",
+            "Filter / sort / theme / toggle wrap / refresh",
             theme,
         ),
         Line::from(""),
@@ -988,205 +1018,745 @@ fn centered_rect(max_width: u16, max_height: u16, area: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
+struct PreparedLine {
+    cells: Vec<(char, Style, usize)>,
+    line_style: Style,
+    plain: String,
+    visual_width: usize,
+    leading_spaces: usize,
+    bullet_hanging_indent: Option<usize>,
+    is_blank: bool,
+    is_horizontal_rule: bool,
+    has_vivid_bg: bool,
+}
+
+struct PreviewWrapBuffer<'a> {
+    max_width: usize,
+    hanging_indent: usize,
+    indent_style: Style,
+    cells: Vec<(char, Style, usize)>,
+    cur_width: usize,
+    row_kind: SoftWrapKind,
+    row_synthetic_indent: usize,
+    out_lines: &'a mut Vec<Line<'static>>,
+    out_plain: &'a mut Vec<String>,
+    out_soft: &'a mut Vec<bool>,
+    out_kinds: &'a mut Vec<SoftWrapKind>,
+    out_indents: &'a mut Vec<usize>,
+}
+
+impl PreviewWrapBuffer<'_> {
+    fn flush_row(&mut self) {
+        let (vis_line, plain) = build_styled_line(&self.cells);
+        self.out_lines.push(vis_line);
+        self.out_plain.push(plain);
+        self.out_soft.push(self.row_kind.is_soft());
+        self.out_kinds.push(self.row_kind);
+        self.out_indents.push(self.row_synthetic_indent);
+        self.cells.clear();
+        self.cur_width = 0;
+    }
+
+    fn start_continuation(&mut self, kind: SoftWrapKind, remainder: Vec<(char, Style, usize)>) {
+        self.row_kind = kind;
+        self.row_synthetic_indent = self.hanging_indent;
+        self.cells.clear();
+        self.cells.reserve(self.hanging_indent + remainder.len());
+        for _ in 0..self.hanging_indent {
+            self.cells.push((' ', self.indent_style, 1));
+        }
+        let rem_width: usize = remainder.iter().map(|c| c.2).sum();
+        self.cells.extend(remainder);
+        self.cur_width = self.hanging_indent + rem_width;
+    }
+
+    fn push_cell(&mut self, ch: char, style: Style, ch_width: usize) {
+        if ch_width == 0 {
+            self.cells.push((ch, style, 0));
+            return;
+        }
+
+        if self.cur_width + ch_width <= self.max_width || self.cells.is_empty() {
+            self.cells.push((ch, style, ch_width));
+            self.cur_width += ch_width;
+            return;
+        }
+
+        // Exact-fit space at the right edge: flush the completed row, consume the
+        // boundary space, and record `JoinSpace` so copy rejoins with a single space.
+        if ch == ' ' {
+            self.flush_row();
+            self.start_continuation(SoftWrapKind::JoinSpace, Vec::new());
+            return;
+        }
+
+        let available = self.max_width.saturating_sub(self.hanging_indent);
+        let min_prefix = self.hanging_indent + (available / 3).max(1);
+        if let Some(split_idx) =
+            find_word_wrap_split(&self.cells, min_prefix, |c| c.0 == ' ', |c| c.2)
+        {
+            let remainder = self.cells.split_off(split_idx);
+            self.flush_row();
+            self.start_continuation(SoftWrapKind::JoinDirect, remainder);
+
+            if self.cells.len() > self.row_synthetic_indent
+                && self.cur_width + ch_width > self.max_width
+            {
+                self.flush_row();
+                self.start_continuation(SoftWrapKind::JoinDirect, Vec::new());
+            }
+        } else {
+            self.flush_row();
+            self.start_continuation(SoftWrapKind::JoinDirect, Vec::new());
+        }
+
+        self.cells.push((ch, style, ch_width));
+        self.cur_width += ch_width;
+    }
+
+    fn finish(mut self) {
+        if self.cells.len() > self.row_synthetic_indent
+            || (!self.row_kind.is_soft() && !self.cells.is_empty())
+        {
+            self.flush_row();
+        }
+    }
+}
+
 /// Wraps ANSI-styled preview `Text` to `max_width` visual cells while preserving exact
-/// span styles, expanding tabs to spaces, and recording soft-wrap continuations so text
-/// selection rejoins wrapped lines cleanly.
+/// span styles, expanding tabs to spaces, reflowing wider hard-wrapped prose/bullets,
+/// preserving hanging indentation, and recording soft-wrap metadata so text selection
+/// rejoins wrapped lines cleanly.
 pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview {
+    let prepared: Vec<PreparedLine> = text.lines.into_iter().map(prepare_line).collect();
+
     if max_width == 0 {
-        let plain_lines: Vec<String> = text.lines.iter().map(plain_text_of_line).collect();
-        let soft_wrapped = vec![false; text.lines.len()];
+        let len = prepared.len();
+        let mut out_lines = Vec::with_capacity(len);
+        let mut out_plain = Vec::with_capacity(len);
+        for line in prepared {
+            if line.is_blank {
+                out_lines.push(Line::default().style(line.line_style));
+                out_plain.push(String::new());
+            } else {
+                let (vis_line, plain) = build_styled_line(&line.cells);
+                out_lines.push(vis_line);
+                out_plain.push(plain);
+            }
+        }
         return WrappedPreview {
-            lines: text.lines,
-            plain_lines,
-            soft_wrapped,
+            lines: out_lines,
+            plain_lines: out_plain,
+            soft_wrapped: vec![false; len],
+            soft_wrap_kinds: vec![SoftWrapKind::Hard; len],
+            synthetic_indents: vec![0; len],
         };
     }
 
-    let mut out_lines: Vec<Line<'static>> = Vec::with_capacity(text.lines.len());
-    let mut out_plain: Vec<String> = Vec::with_capacity(text.lines.len());
-    let mut out_soft: Vec<bool> = Vec::with_capacity(text.lines.len());
+    let reflowed = reflow_prepared_lines(prepared, max_width);
 
-    for logical_line in text.lines {
-        let line_style = logical_line.style;
-        let mut raw_cells: Vec<(char, Style, usize)> = Vec::new();
-        let mut logical_col = 0usize;
+    let mut out_lines: Vec<Line<'static>> = Vec::with_capacity(reflowed.len());
+    let mut out_plain: Vec<String> = Vec::with_capacity(reflowed.len());
+    let mut out_soft: Vec<bool> = Vec::with_capacity(reflowed.len());
+    let mut out_kinds: Vec<SoftWrapKind> = Vec::with_capacity(reflowed.len());
+    let mut out_indents: Vec<usize> = Vec::with_capacity(reflowed.len());
 
-        for span in logical_line.spans {
-            let eff_style = line_style.patch(span.style);
-            for ch in span.content.chars() {
-                if ch == '\t' {
-                    let spaces = 8 - (logical_col % 8);
-                    for _ in 0..spaces {
-                        raw_cells.push((' ', eff_style, 1));
-                        logical_col += 1;
-                    }
-                    continue;
-                }
-                if ch.is_control()
-                    || matches!(
-                        ch,
-                        '\u{00AD}'
-                            | '\u{200B}'
-                            | '\u{200C}'
-                            | '\u{200D}'
-                            | '\u{2060}'
-                            | '\u{FE0E}'
-                            | '\u{FE0F}'
-                            | '\u{FEFF}'
-                    )
-                {
-                    continue;
-                }
-                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w == 0 && raw_cells.is_empty() {
-                    continue;
-                }
-                raw_cells.push((ch, eff_style, w));
-                logical_col += w;
-            }
-        }
-
-        // Trim trailing viewport-padding spaces (such as full-screen TUI
-        // background fills from a wider remote tmux pane) so empty padding
-        // never wraps onto extra blank/striped visual rows.
-        while raw_cells.last().is_some_and(|c| c.0 == ' ') {
-            raw_cells.pop();
-        }
-
-        if raw_cells.is_empty() {
-            out_lines.push(Line::default().style(line_style));
+    for line in reflowed {
+        if line.is_blank {
+            out_lines.push(Line::default().style(line.line_style));
             out_plain.push(String::new());
             out_soft.push(false);
+            out_kinds.push(SoftWrapKind::Hard);
+            out_indents.push(0);
             continue;
         }
 
-        // Keep pure horizontal box-drawing dividers as a single line clamped to
-        // `max_width` rather than wrapping a ragged stub onto a second row.
-        if is_horizontal_rule_line(&raw_cells) {
-            let mut clamped = Vec::with_capacity(raw_cells.len().min(max_width));
-            let mut width = 0usize;
-            for cell in raw_cells {
-                if width + cell.2 > max_width {
-                    break;
-                }
-                width += cell.2;
-                clamped.push(cell);
-            }
-            let (vis_line, plain) = build_styled_line(&clamped);
+        // Keep pure and decorated/titled horizontal box-drawing dividers as a
+        // single line sized to `max_width` by shrinking excess rule runs while
+        // preserving embedded labels, working spinners, and box corners.
+        if line.is_horizontal_rule {
+            let compressed = compress_horizontal_rule_line(line.cells, max_width);
+            let (vis_line, plain) = build_styled_line(&compressed);
             out_lines.push(vis_line);
             out_plain.push(plain);
             out_soft.push(false);
+            out_kinds.push(SoftWrapKind::Hard);
+            out_indents.push(0);
             continue;
         }
 
-        let mut cells: Vec<(char, Style, usize)> = Vec::new();
-        let mut cur_width = 0usize;
-        let mut is_continuation = false;
-        for (ch, eff_style, w) in raw_cells {
-            push_styled_cell(
-                ch,
-                eff_style,
-                w,
-                max_width,
-                &mut cells,
-                &mut cur_width,
-                &mut is_continuation,
-                &mut out_lines,
-                &mut out_plain,
-                &mut out_soft,
-            );
-        }
+        let hanging_indent = if max_width >= 12 {
+            let raw_indent = line.bullet_hanging_indent.unwrap_or(line.leading_spaces);
+            let capped = raw_indent.min(max_width / 3);
+            if capped < max_width.saturating_sub(4) {
+                capped
+            } else {
+                0
+            }
+        } else {
+            0
+        };
 
-        if !cells.is_empty() {
-            let (vis_line, plain) = build_styled_line(&cells);
-            out_lines.push(vis_line);
-            out_plain.push(plain);
-            out_soft.push(is_continuation);
+        let indent_style = Style {
+            bg: line
+                .cells
+                .first()
+                .and_then(|c| c.1.bg)
+                .or(line.line_style.bg),
+            ..Style::default()
+        };
+
+        let mut buf = PreviewWrapBuffer {
+            max_width,
+            hanging_indent,
+            indent_style,
+            cells: Vec::new(),
+            cur_width: 0,
+            row_kind: SoftWrapKind::Hard,
+            row_synthetic_indent: 0,
+            out_lines: &mut out_lines,
+            out_plain: &mut out_plain,
+            out_soft: &mut out_soft,
+            out_kinds: &mut out_kinds,
+            out_indents: &mut out_indents,
+        };
+
+        for (ch, eff_style, w) in line.cells {
+            buf.push_cell(ch, eff_style, w);
         }
+        buf.finish();
     }
 
     WrappedPreview {
         lines: out_lines,
         plain_lines: out_plain,
         soft_wrapped: out_soft,
+        soft_wrap_kinds: out_kinds,
+        synthetic_indents: out_indents,
     }
+}
+
+fn prepare_line(logical_line: Line<'static>) -> PreparedLine {
+    let line_style = logical_line.style;
+    let mut cells: Vec<(char, Style, usize)> = Vec::new();
+    let mut logical_col = 0usize;
+
+    for span in logical_line.spans {
+        let eff_style = line_style.patch(span.style);
+        for ch in span.content.chars() {
+            if ch == '\t' {
+                let spaces = 8 - (logical_col % 8);
+                for _ in 0..spaces {
+                    cells.push((' ', eff_style, 1));
+                    logical_col += 1;
+                }
+                continue;
+            }
+            if ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{00AD}'
+                        | '\u{200B}'
+                        | '\u{200C}'
+                        | '\u{200D}'
+                        | '\u{2060}'
+                        | '\u{FE0E}'
+                        | '\u{FE0F}'
+                        | '\u{FEFF}'
+                )
+            {
+                continue;
+            }
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if w == 0 && cells.is_empty() {
+                continue;
+            }
+            cells.push((ch, eff_style, w));
+            logical_col += w;
+        }
+    }
+
+    // Trim trailing viewport-padding spaces (such as full-screen TUI
+    // background fills from a wider remote tmux pane) so empty padding
+    // never wraps onto extra blank/striped visual rows.
+    while cells.last().is_some_and(|c| c.0 == ' ') {
+        cells.pop();
+    }
+
+    let is_blank = cells.is_empty();
+    let mut plain = String::with_capacity(cells.len());
+    let mut visual_width = 0usize;
+    let mut has_vivid_bg = false;
+    for &(ch, style, w) in &cells {
+        plain.push(ch);
+        visual_width += w;
+        if style.bg.is_some_and(is_vivid_bg) {
+            has_vivid_bg = true;
+        }
+    }
+
+    let leading_spaces = cells.iter().take_while(|c| c.0 == ' ').count();
+    let trimmed = plain.trim_start_matches(' ');
+    let bullet_hanging_indent = if is_blank {
+        None
+    } else {
+        detect_bullet_hanging_indent(leading_spaces, trimmed)
+    };
+    let is_horizontal_rule = !is_blank && is_horizontal_rule_line(&cells);
+
+    PreparedLine {
+        cells,
+        line_style,
+        plain,
+        visual_width,
+        leading_spaces,
+        bullet_hanging_indent,
+        is_blank,
+        is_horizontal_rule,
+        has_vivid_bg,
+    }
+}
+
+fn detect_bullet_hanging_indent(leading_spaces: usize, trimmed: &str) -> Option<usize> {
+    for marker in ["- ", "* ", "• ", "◦ ", "▪ "] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            if !rest.is_empty() {
+                return Some(leading_spaces + marker.width());
+            }
+        }
+    }
+
+    let bytes = trimmed.as_bytes();
+    let digit_count = bytes
+        .iter()
+        .take(4)
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digit_count > 0 && digit_count + 2 < bytes.len() {
+        let punct = bytes[digit_count];
+        let space = bytes[digit_count + 1];
+        if matches!(punct, b'.' | b')') && space == b' ' {
+            return Some(leading_spaces + digit_count + 2);
+        }
+    }
+
+    None
+}
+
+fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<PreparedLine> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut slots: Vec<Option<PreparedLine>> = lines.into_iter().map(Some).collect();
+    let len = slots.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let mut active = slots[i].take().expect("slot exists");
+        let base_eligible = !active.is_blank
+            && !active.is_horizontal_rule
+            && active.leading_spaces <= 12
+            && is_reflowable_prose_start(&active);
+
+        if !base_eligible {
+            out.push(active);
+            i += 1;
+            continue;
+        }
+
+        let expected_indent = active
+            .bullet_hanging_indent
+            .unwrap_or(active.leading_spaces);
+
+        // Start reflowing only when this paragraph actually overflows `max_width`
+        // (this line exceeds `max_width`, the next continuation exceeds `max_width`,
+        // or this line broke early before a long first word on the next line).
+        let can_start = if active.visual_width > max_width {
+            true
+        } else if let Some(Some(next)) = slots.get(i + 1) {
+            next.leading_spaces == expected_indent
+                && is_reflowable_continuation(next)
+                && (next.visual_width > max_width
+                    || active.visual_width + 1 + first_word_width(next) > max_width)
+        } else {
+            false
+        };
+
+        if !can_start {
+            out.push(active);
+            i += 1;
+            continue;
+        }
+
+        let mut source_wrap_width = active.visual_width;
+        let mut j = i + 1;
+
+        while j < len {
+            let can_merge = match slots[j].as_ref() {
+                Some(next) => {
+                    next.leading_spaces == expected_indent && is_reflowable_continuation(next)
+                }
+                None => false,
+            };
+            if !can_merge {
+                break;
+            }
+
+            let next = slots[j].take().expect("checked Some");
+            let next_width = next.visual_width;
+            let next_ends_with_colon = next.plain.trim_end().ends_with(':');
+            let next_ends_sentence = ends_with_sentence_punct(&next);
+
+            if active.cells.last().is_some_and(|c| c.0 != ' ') {
+                let sep_style = active
+                    .cells
+                    .last()
+                    .map(|c| c.1)
+                    .unwrap_or(active.line_style);
+                active.cells.push((' ', sep_style, 1));
+                active.visual_width += 1;
+            }
+
+            for cell in next.cells.into_iter().skip(expected_indent) {
+                active.visual_width += cell.2;
+                active.cells.push(cell);
+            }
+
+            source_wrap_width = source_wrap_width.max(next_width);
+            j += 1;
+
+            if next_ends_with_colon {
+                break;
+            }
+
+            // Decide whether `next` could have wrapped onto `slots[j]` (the
+            // following line) in the source pane: either `next` plus the
+            // following line's first word approaches `source_wrap_width`, or
+            // `next` clearly ended mid-sentence into a lowercase continuation.
+            let should_continue = match slots.get(j).and_then(|s| s.as_ref()) {
+                Some(following)
+                    if following.leading_spaces == expected_indent
+                        && is_reflowable_continuation(following) =>
+                {
+                    let combined = next_width + 1 + first_word_width(following);
+                    combined * 100 >= source_wrap_width * 80
+                        || (!next_ends_sentence && starts_with_lowercase(following))
+                }
+                _ => false,
+            };
+
+            if !should_continue {
+                break;
+            }
+        }
+
+        out.push(active);
+        i = j;
+    }
+
+    out
+}
+
+fn first_word_width(line: &PreparedLine) -> usize {
+    let trimmed = line.plain.trim_start_matches(' ');
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    first.width()
+}
+
+fn ends_with_sentence_punct(line: &PreparedLine) -> bool {
+    matches!(
+        line.plain.trim_end().chars().last(),
+        Some('.' | '!' | '?' | ':' | ';')
+    )
+}
+
+fn starts_with_lowercase(line: &PreparedLine) -> bool {
+    line.plain
+        .trim_start_matches(' ')
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_lowercase())
+}
+
+fn is_reflowable_prose_start(line: &PreparedLine) -> bool {
+    is_reflowable_common(line) && !line.plain.trim_end().ends_with(':')
+}
+
+fn is_reflowable_continuation(line: &PreparedLine) -> bool {
+    line.bullet_hanging_indent.is_none() && is_reflowable_common(line)
+}
+
+fn is_reflowable_common(line: &PreparedLine) -> bool {
+    if line.is_blank || line.is_horizontal_rule || line.has_vivid_bg {
+        return false;
+    }
+    if has_box_drawing_char(&line.plain) {
+        return false;
+    }
+
+    let trimmed = line.plain.trim_start_matches(' ');
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // Pipe tables
+    if trimmed.starts_with('|') || line.plain.matches('|').count() >= 2 {
+        return false;
+    }
+
+    // Diff headers, headings, code fences, blockquotes, comments, shell prompts
+    if is_diff_header(trimmed)
+        || is_markdown_heading(trimmed)
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed.starts_with("$ ")
+        || trimmed.starts_with("% ")
+        || trimmed.starts_with("❯ ")
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+    {
+        return false;
+    }
+
+    if starts_with_tool_or_status_prefix(trimmed) {
+        return false;
+    }
+
+    true
+}
+
+fn is_vivid_bg(color: Color) -> bool {
+    match color {
+        Color::Reset | Color::Black | Color::DarkGray => false,
+        Color::Indexed(n) => !matches!(n, 0 | 8 | 16 | 232..=242),
+        Color::Rgb(r, g, b) => {
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let chroma = max - min;
+            let is_dark_neutral = chroma <= 28 && max <= 88;
+            let is_light_neutral = min >= 210 && chroma <= 24;
+            !(is_dark_neutral || is_light_neutral)
+        }
+        _ => true,
+    }
+}
+
+fn has_box_drawing_char(plain: &str) -> bool {
+    plain.chars().any(|ch| {
+        matches!(
+            ch,
+            '│' | '┌'
+                | '┐'
+                | '└'
+                | '┘'
+                | '├'
+                | '┤'
+                | '┬'
+                | '┴'
+                | '┼'
+                | '─'
+                | '━'
+                | '═'
+                | '┃'
+                | '╔'
+                | '╗'
+                | '╚'
+                | '╝'
+                | '╭'
+                | '╮'
+                | '╰'
+                | '╯'
+                | '║'
+                | '╠'
+                | '╣'
+                | '╦'
+                | '╩'
+                | '╬'
+                | '▏'
+                | '▕'
+        )
+    })
+}
+
+fn is_diff_header(trimmed: &str) -> bool {
+    trimmed.starts_with("@@")
+        || trimmed.starts_with("+++")
+        || trimmed.starts_with("---")
+        || trimmed.starts_with("diff --git")
+}
+
+fn is_markdown_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ')
+}
+
+fn starts_with_tool_or_status_prefix(trimmed: &str) -> bool {
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        '↳' | '└'
+            | '●'
+            | '○'
+            | '◆'
+            | '◇'
+            | '▸'
+            | '▾'
+            | '▶'
+            | '✦'
+            | '⚡'
+            | 'Δ'
+            | '✓'
+            | '✔'
+            | '✗'
+            | '✘'
+            | '⚠'
+            | '\u{2800}'..='\u{28FF}'
+    ) {
+        return true;
+    }
+    trimmed.starts_with("ctrl+")
+        || trimmed.starts_with("Ctrl+")
+        || trimmed.starts_with("CTRL+")
+        || trimmed.starts_with("esc ")
+        || trimmed.starts_with("Esc ")
+        || trimmed.starts_with("enter ")
+}
+
+fn is_horizontal_rule_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '─' | '━'
+            | '═'
+            | '╌'
+            | '╍'
+            | '┄'
+            | '┅'
+            | '┈'
+            | '┉'
+            | '⎯'
+            | '▔'
+            | '▁'
+            | '▀'
+            | '▄'
+    )
 }
 
 fn is_horizontal_rule_line(cells: &[(char, Style, usize)]) -> bool {
-    let mut has_rule_char = false;
+    let mut rule_chars = 0usize;
+    let mut non_space = 0usize;
+    let mut cur_run = 0usize;
+    let mut max_run = 0usize;
+
     for &(ch, _, _) in cells {
-        if matches!(
-            ch,
-            '─' | '━' | '═' | '╌' | '╍' | '┄' | '┅' | '┈' | '┉' | '⎯'
-        ) {
-            has_rule_char = true;
-        } else if ch != ' ' {
-            return false;
+        if is_horizontal_rule_char(ch) {
+            rule_chars += 1;
+            non_space += 1;
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+            if ch != ' ' {
+                non_space += 1;
+            }
         }
     }
-    has_rule_char
+
+    if rule_chars == 0 {
+        return false;
+    }
+    // Pure horizontal rule OR decorated/titled separator (e.g., `─── ⠋ Working ───────`,
+    // `╭──────────╮`, `────────── esc to cancel`).
+    rule_chars == non_space
+        || (max_run >= 8 && rule_chars >= 12 && rule_chars * 100 >= non_space * 40)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_styled_cell(
-    ch: char,
-    style: Style,
-    ch_width: usize,
+fn compress_horizontal_rule_line(
+    cells: Vec<(char, Style, usize)>,
     max_width: usize,
-    cells: &mut Vec<(char, Style, usize)>,
-    cur_width: &mut usize,
-    is_continuation: &mut bool,
-    out_lines: &mut Vec<Line<'static>>,
-    out_plain: &mut Vec<String>,
-    out_soft: &mut Vec<bool>,
-) {
-    if ch_width == 0 {
-        cells.push((ch, style, 0));
-        return;
+) -> Vec<(char, Style, usize)> {
+    let total_width: usize = cells.iter().map(|c| c.2).sum();
+    if total_width <= max_width {
+        return cells;
     }
 
-    if *cur_width + ch_width <= max_width || cells.is_empty() {
-        cells.push((ch, style, ch_width));
-        *cur_width += ch_width;
-        return;
-    }
+    let mut excess = total_width - max_width;
 
-    if let Some(split_idx) = find_word_wrap_split(cells, max_width, |c| c.0 == ' ', |c| c.2) {
-        let remainder = cells.split_off(split_idx);
-        let (vis_line, plain) = build_styled_line(cells);
-        out_lines.push(vis_line);
-        out_plain.push(plain);
-        out_soft.push(*is_continuation);
-        *is_continuation = true;
-
-        *cells = remainder;
-        *cur_width = cells.iter().map(|c| c.2).sum();
-
-        if !cells.is_empty() && *cur_width + ch_width > max_width {
-            let (vis_line, plain) = build_styled_line(cells);
-            out_lines.push(vis_line);
-            out_plain.push(plain);
-            out_soft.push(*is_continuation);
-            cells.clear();
-            *cur_width = 0;
+    // Collect contiguous horizontal-rule runs (start_idx, len) and trim excess
+    // width from the longest runs first so labels, spinners, and corners remain intact.
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut idx = 0usize;
+    while idx < cells.len() {
+        if is_horizontal_rule_char(cells[idx].0) && cells[idx].2 > 0 {
+            let start = idx;
+            while idx < cells.len() && is_horizontal_rule_char(cells[idx].0) && cells[idx].2 > 0 {
+                idx += 1;
+            }
+            runs.push((start, idx - start));
+        } else {
+            idx += 1;
         }
-    } else {
-        let (vis_line, plain) = build_styled_line(cells);
-        out_lines.push(vis_line);
-        out_plain.push(plain);
-        out_soft.push(*is_continuation);
-        *is_continuation = true;
-        cells.clear();
-        *cur_width = 0;
     }
 
-    cells.push((ch, style, ch_width));
-    *cur_width += ch_width;
+    // Sort longest runs first (tie-break right-to-left so trailing padding trims first).
+    runs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+    let mut drop_mask = vec![false; cells.len()];
+    // Pass 1: trim while preserving at least 1 rule glyph in every run.
+    for &(start, len) in &runs {
+        if excess == 0 {
+            break;
+        }
+        let removable = len.saturating_sub(1);
+        for offset in (0..removable).rev() {
+            if excess == 0 {
+                break;
+            }
+            let pos = start + offset + 1;
+            let w = cells[pos].2;
+            drop_mask[pos] = true;
+            excess = excess.saturating_sub(w);
+        }
+    }
+    // Pass 2: if still wider than `max_width`, allow dropping remaining rule cells.
+    if excess > 0 {
+        for &(start, len) in &runs {
+            if excess == 0 {
+                break;
+            }
+            for offset in (0..len).rev() {
+                if excess == 0 {
+                    break;
+                }
+                let pos = start + offset;
+                if !drop_mask[pos] {
+                    let w = cells[pos].2;
+                    drop_mask[pos] = true;
+                    excess = excess.saturating_sub(w);
+                }
+            }
+        }
+    }
+
+    // Build compressed line and hard-clamp if non-rule text itself exceeds `max_width`.
+    let mut out = Vec::with_capacity(cells.len().min(max_width));
+    let mut width = 0usize;
+    for (pos, cell) in cells.into_iter().enumerate() {
+        if drop_mask[pos] {
+            continue;
+        }
+        if width + cell.2 > max_width {
+            break;
+        }
+        width += cell.2;
+        out.push(cell);
+    }
+    out
 }
 
 fn find_word_wrap_split<T, FSpace, FWidth>(
     items: &[T],
-    max_width: usize,
+    min_prefix: usize,
     is_space: FSpace,
     width_of: FWidth,
 ) -> Option<usize>
@@ -1198,13 +1768,15 @@ where
         return None;
     }
 
-    let min_prefix = (max_width / 2).max(1);
     let mut prefix_width = 0usize;
+    let mut seen_non_space = false;
     let mut best_split: Option<usize> = None;
 
     for (idx, item) in items.iter().enumerate() {
         prefix_width += width_of(item);
-        if is_space(item) && idx + 1 < items.len() && prefix_width >= min_prefix {
+        if !is_space(item) {
+            seen_non_space = true;
+        } else if seen_non_space && idx + 1 < items.len() && prefix_width >= min_prefix {
             let mut split = idx + 1;
             while split < items.len() && width_of(&items[split]) == 0 {
                 split += 1;
@@ -1240,14 +1812,6 @@ fn build_styled_line(cells: &[(char, Style, usize)]) -> (Line<'static>, String) 
     }
 
     (Line::from(spans), plain)
-}
-
-fn plain_text_of_line(line: &Line<'_>) -> String {
-    let mut plain = String::new();
-    for span in &line.spans {
-        plain.push_str(&span.content);
-    }
-    plain
 }
 
 #[derive(Debug, Clone)]
@@ -1337,7 +1901,7 @@ pub fn wrap_composer_lines(
             }
 
             if let Some(split_idx) =
-                find_word_wrap_split(&buf, max_width, |g| g.is_space, |g| g.width)
+                find_word_wrap_split(&buf, (max_width / 2).max(1), |g| g.is_space, |g| g.width)
             {
                 let remainder = buf.split_off(split_idx);
                 segments.push(std::mem::take(&mut buf));

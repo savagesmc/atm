@@ -114,6 +114,20 @@ pub enum DragState {
     SelectingPreview,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SoftWrapKind {
+    #[default]
+    Hard,
+    JoinDirect,
+    JoinSpace,
+}
+
+impl SoftWrapKind {
+    pub fn is_soft(self) -> bool {
+        self != Self::Hard
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub snapshot: DashboardSnapshot,
@@ -124,6 +138,7 @@ pub struct AppState {
     pub filter: FilterMode,
     pub theme_name: ThemeName,
     pub preview_colors: PreviewColorMode,
+    pub preview_wrap: bool,
     pub preview_scroll: Option<u16>,
     pub last_preview_max_scroll: u16,
     pub composer_lines: Vec<String>,
@@ -138,6 +153,8 @@ pub struct AppState {
     pub layout: UiLayoutGeometry,
     pub preview_plain_lines: Vec<String>,
     pub preview_soft_wrapped: Vec<bool>,
+    pub preview_soft_wrap_kinds: Vec<SoftWrapKind>,
+    pub preview_synthetic_indents: Vec<usize>,
 }
 
 impl Default for AppState {
@@ -157,6 +174,7 @@ impl AppState {
             filter: FilterMode::All,
             theme_name: ThemeName::default(),
             preview_colors: PreviewColorMode::default(),
+            preview_wrap: true,
             preview_scroll: None,
             last_preview_max_scroll: 0,
             composer_lines: vec![String::new()],
@@ -171,6 +189,8 @@ impl AppState {
             layout: UiLayoutGeometry::default(),
             preview_plain_lines: Vec::new(),
             preview_soft_wrapped: Vec::new(),
+            preview_soft_wrap_kinds: Vec::new(),
+            preview_synthetic_indents: Vec::new(),
         }
     }
 
@@ -354,6 +374,12 @@ impl AppState {
         self.theme_name
     }
 
+    pub fn toggle_preview_wrap(&mut self) -> bool {
+        self.preview_wrap = !self.preview_wrap;
+        self.clear_preview_selection();
+        self.preview_wrap
+    }
+
     pub fn scroll_preview_up(&mut self, lines: u16) {
         let current = self.preview_scroll.unwrap_or(self.last_preview_max_scroll);
         self.preview_scroll = Some(current.saturating_sub(lines));
@@ -504,7 +530,8 @@ impl AppState {
         let (start, end) = sel.normalized_range();
         let extracted = extract_selected_text(
             &self.preview_plain_lines,
-            &self.preview_soft_wrapped,
+            &self.preview_soft_wrap_kinds,
+            &self.preview_synthetic_indents,
             start,
             end,
         );
@@ -523,7 +550,8 @@ impl AppState {
         let (start, end) = sel.normalized_range();
         let extracted = extract_selected_text(
             &self.preview_plain_lines,
-            &self.preview_soft_wrapped,
+            &self.preview_soft_wrap_kinds,
+            &self.preview_synthetic_indents,
             start,
             end,
         );
@@ -863,7 +891,8 @@ pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
 
 pub fn extract_selected_text(
     lines: &[String],
-    soft_wrapped: &[bool],
+    soft_wrap_kinds: &[SoftWrapKind],
+    synthetic_indents: &[usize],
     start: TextPos,
     end: TextPos,
 ) -> String {
@@ -879,10 +908,17 @@ pub fn extract_selected_text(
         return String::new();
     }
 
+    let kind_at = |idx: usize| -> SoftWrapKind {
+        soft_wrap_kinds
+            .get(idx)
+            .copied()
+            .unwrap_or(SoftWrapKind::Hard)
+    };
+
     if start.line == end.line {
         let (mut slice, line_width) =
             slice_line_by_visual_cols(&lines[start.line], start.col, Some(end.col));
-        let next_is_soft = soft_wrapped.get(start.line + 1).copied().unwrap_or(false);
+        let next_is_soft = kind_at(start.line + 1).is_soft();
         if end.col >= line_width && !next_is_soft {
             slice = slice.trim_end().to_string();
         }
@@ -893,7 +929,14 @@ pub fn extract_selected_text(
     let mut out = String::new();
 
     for idx in start.line..=last_line {
-        let next_is_soft = idx < last_line && soft_wrapped.get(idx + 1).copied().unwrap_or(false);
+        let cur_kind = kind_at(idx);
+        let next_is_soft = idx < last_line && kind_at(idx + 1).is_soft();
+        let skip_cols = if idx > start.line && cur_kind.is_soft() {
+            synthetic_indents.get(idx).copied().unwrap_or(0)
+        } else {
+            0
+        };
+
         let segment = if idx == start.line {
             let (slice, _) = slice_line_by_visual_cols(&lines[idx], start.col, None);
             if next_is_soft {
@@ -902,25 +945,35 @@ pub fn extract_selected_text(
                 slice.trim_end().to_string()
             }
         } else if idx < last_line {
+            let (slice, _) = slice_line_by_visual_cols(&lines[idx], skip_cols, None);
             if next_is_soft {
-                lines[idx].clone()
+                slice
             } else {
-                lines[idx].trim_end().to_string()
+                slice.trim_end().to_string()
             }
         } else if end.line >= lines.len() {
-            lines[last_line].trim_end().to_string()
+            let (slice, _) = slice_line_by_visual_cols(&lines[last_line], skip_cols, None);
+            slice.trim_end().to_string()
         } else {
             let (mut last_slice, line_width) =
-                slice_line_by_visual_cols(&lines[last_line], 0, Some(end.col));
-            let trailing_soft = soft_wrapped.get(last_line + 1).copied().unwrap_or(false);
+                slice_line_by_visual_cols(&lines[last_line], skip_cols, Some(end.col));
+            let trailing_soft = kind_at(last_line + 1).is_soft();
             if end.col.saturating_add(1) >= line_width && !trailing_soft {
                 last_slice = last_slice.trim_end().to_string();
             }
             last_slice
         };
 
-        if idx > start.line && !soft_wrapped.get(idx).copied().unwrap_or(false) {
-            out.push('\n');
+        if idx > start.line {
+            match cur_kind {
+                SoftWrapKind::Hard => out.push('\n'),
+                SoftWrapKind::JoinDirect => {}
+                SoftWrapKind::JoinSpace => {
+                    if idx < last_line || end.line >= lines.len() || end.col >= skip_cols {
+                        out.push(' ');
+                    }
+                }
+            }
         }
         out.push_str(&segment);
     }
