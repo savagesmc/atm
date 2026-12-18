@@ -1,5 +1,5 @@
 use crate::detector::parsers::{
-    find_matching_line, has_prompt_line, has_spinner_char, tail_non_empty, truncate_detail,
+    find_matching_line, has_prompt_line, has_spinner_char, last_n, tail_non_empty, truncate_detail,
     AgentParser, HeuristicAssessment,
 };
 use crate::model::{AgentState, RawPane, WaitKind};
@@ -31,13 +31,13 @@ const ERROR_NEEDLES: &[&str] = &[
     "openai api error",
     "rate_limit_exceeded",
     "stream disconnected",
-    "error:",
 ];
 
 const WORKING_NEEDLES: &[&str] = &[
     "esc to interrupt",
-    "working",
-    "thinking",
+    "ctrl+c to interrupt",
+    "working...",
+    "thinking...",
     "applying patch",
     "running command",
 ];
@@ -45,8 +45,10 @@ const WORKING_NEEDLES: &[&str] = &[
 impl AgentParser for CodexParser {
     fn parse(&self, pane: &RawPane, plain_lines: &[String]) -> HeuristicAssessment {
         let tail = tail_non_empty(plain_lines, 18);
+        let dialog_tail = last_n(&tail, 8);
+        let status_tail = last_n(&tail, 5);
 
-        if let Some(line) = find_matching_line(&tail, PERMISSION_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, PERMISSION_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Permission,
@@ -56,7 +58,7 @@ impl AgentParser for CodexParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, AUTH_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, AUTH_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Auth,
@@ -66,7 +68,7 @@ impl AgentParser for CodexParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, QUESTION_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, QUESTION_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Question,
@@ -85,16 +87,16 @@ impl AgentParser for CodexParser {
             );
         }
 
-        if let Some(line) = tail.iter().rev().take(10).find(|l| has_spinner_char(l)) {
+        if let Some(line) = status_tail.iter().rev().find(|l| has_spinner_char(l)) {
             return HeuristicAssessment::confident(
                 AgentState::Working {
                     detail: Some(truncate_detail(line, 80)),
                 },
-                "codex spinner detected in pane tail",
+                "codex spinner detected in pane status",
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, WORKING_NEEDLES) {
+        if let Some(line) = find_matching_line(status_tail, WORKING_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Working {
                     detail: Some(truncate_detail(line, 80)),
@@ -103,7 +105,7 @@ impl AgentParser for CodexParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, ERROR_NEEDLES) {
+        if let Some(line) = find_matching_line(status_tail, ERROR_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Error {
                     detail: Some(truncate_detail(line, 80)),
@@ -112,8 +114,8 @@ impl AgentParser for CodexParser {
             );
         }
 
-        if has_prompt_line(&tail, &["›", ">", "❯"]).is_some()
-            || find_matching_line(&tail, &["ask codex", "send a message"]).is_some()
+        if has_prompt_line(status_tail, &["›", ">", "❯"]).is_some()
+            || find_matching_line(status_tail, &["ask codex", "send a message"]).is_some()
         {
             return HeuristicAssessment::confident(
                 AgentState::Idle,

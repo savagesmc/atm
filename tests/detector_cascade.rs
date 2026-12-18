@@ -520,3 +520,178 @@ fn acknowledging_hook_done_stays_idle_across_identical_polls_and_retriggers_on_n
     assert!(tracked_new.state.is_done());
     assert!(tracked_new.unacked_done);
 }
+
+#[test]
+fn idle_claude_with_auto_compact_footer_and_prose_keywords_is_not_working() {
+    let cfg = Config::default();
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    let mut claude = base_pane("claude");
+    claude.pane_title = "✳ Claude Code".into();
+    claude.captured_ansi = Some(
+        [
+            "I finished reading the config and editing src/main.rs.",
+            "After searching for edge cases, the compact layout works.",
+            "Note: Error: example messages are handled gracefully.",
+            "Press Esc to cancel any modal dialog.",
+            "✻ Worked for 42s",
+            "────────────────────────────────────────────────────────",
+            "❯ ",
+            "────────────────────────────────────────────────────────",
+            "  ? for shortcuts · Context left until auto-compact: 82%",
+        ]
+        .join("\n"),
+    );
+
+    let d = detect_pane(&claude, &cfg, now).expect("claude detected");
+    assert_eq!(d.agent, AgentKind::Claude);
+    assert!(
+        d.state.is_idle(),
+        "idle claude session must not report working/error/waiting, got: {:?} ({})",
+        d.state,
+        d.reason
+    );
+
+    // Active Claude with `esc to interrupt` above the composer box still detects Working.
+    claude.captured_ansi = Some(
+        [
+            "✻ Crunching… (esc to interrupt · 12s)",
+            "────────────────────────────────────────────────────────",
+            "❯ ",
+            "────────────────────────────────────────────────────────",
+            "  ? for shortcuts · Context left until auto-compact: 82%",
+        ]
+        .join("\n"),
+    );
+    let d_work = detect_pane(&claude, &cfg, now).expect("claude working");
+    assert!(
+        d_work.state.is_working(),
+        "active claude with esc to interrupt must detect working, got: {:?}",
+        d_work.state
+    );
+
+    // Active Claude with Braille spinner in pane title detects Working even with idle-looking tail.
+    claude.pane_title = "⠂ Claude Code".into();
+    claude.captured_ansi = Some("❯ \n? for shortcuts".into());
+    let d_title = detect_pane(&claude, &cfg, now).expect("claude working via title");
+    assert!(d_title.state.is_working());
+
+    // Active Claude compacting conversation detects Working.
+    claude.pane_title = "✳ Claude Code".into();
+    claude.captured_ansi = Some("Compacting conversation...\n❯ ".into());
+    let d_compact = detect_pane(&claude, &cfg, now).expect("claude compacting");
+    assert!(d_compact.state.is_working());
+}
+
+#[test]
+fn idle_agents_ignore_prose_keywords_above_prompt() {
+    let cfg = Config::default();
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    let prose = [
+        "Finished thinking about the design and working through the fix.",
+        "I am no longer running or generating or searching or streaming.",
+        "Also done delegating and executing; Vec<String> and </div> compile.",
+        "Fixed the old Error: foo and Failed: bar cases. Esc to cancel works.",
+    ]
+    .join("\n");
+
+    let cases: Vec<(&str, Vec<&str>, &str, AgentKind)> = vec![
+        ("agy", vec![], "agy> ", AgentKind::Agy),
+        (
+            "node",
+            vec!["node /usr/local/bin/codex"],
+            "› ",
+            AgentKind::Codex,
+        ),
+        (
+            "opencode",
+            vec![],
+            "❯ \nctrl+p commands",
+            AgentKind::OpenCode,
+        ),
+        ("pi", vec![], "pi> ", AgentKind::Pi),
+        (
+            "python3",
+            vec!["python3 -m hermes_cli"],
+            "❯ Ask anything, or type / for commands…\n────────────────────────────────────────\n ☤ model-name · ~40K/128K · [████░░░░░░] ~31% · ◎ 80% · ◷ 12.3s · ⏲ 2m · ~/project",
+            AgentKind::Hermes,
+        ),
+    ];
+
+    for (cmd, children, prompt_footer, expected_agent) in cases {
+        let mut pane = base_pane(cmd);
+        pane.child_commands = children.into_iter().map(String::from).collect();
+        pane.captured_ansi = Some(format!(
+            "{prose}\n\
+             Summary line 1\n\
+             Summary line 2\n\
+             Summary line 3\n\
+             Summary line 4\n\
+             Summary line 5\n\
+             {prompt_footer}"
+        ));
+
+        let d = detect_pane(&pane, &cfg, now).expect("agent detected");
+        assert_eq!(d.agent, expected_agent);
+        assert!(
+            d.state.is_idle(),
+            "{expected_agent} with completed prose must be Idle, got: {:?} ({})",
+            d.state,
+            d.reason
+        );
+    }
+}
+
+#[test]
+fn pi_detects_working_and_idle_above_expanded_bottom_widgets() {
+    let cfg = Config::default();
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    let widget_footer = [
+        "────────────────────────────────────────────────────",
+        "diagnostics  ●12E !4W",
+        "suppressed: 3",
+        "  ● module_a.py 2E  ● module_b.py 1E",
+        "⚠ background check still running",
+        "  ● L10 Lint: warning one",
+        "  ● L20 Lint: warning two",
+        "└─ click to collapse",
+        "↳ Ok continue",
+    ]
+    .join("\n");
+
+    let mut pi = base_pane("pi");
+    pi.captured_ansi = Some(format!(
+        "Model | think:med | dir example | ⎇ main | ◫ 40k/1M\n\
+         ── ⠋ Working ───────────────────────────────────────\n\
+         >\n\
+         {widget_footer}"
+    ));
+
+    let d_work = detect_pane(&pi, &cfg, now).expect("pi working detected");
+    assert_eq!(d_work.agent, AgentKind::Pi);
+    assert!(
+        d_work.state.is_working(),
+        "pi with spinner above bottom widget must detect Working, got: {:?} ({})",
+        d_work.state,
+        d_work.reason
+    );
+
+    // Once the spinner line disappears, the same widget footer must report Idle.
+    pi.captured_ansi = Some(format!(
+        "Completed refactoring.\n\
+         Model | think:med | dir example | ⎇ main | ◫ 40k/1M\n\
+         ────────────────────────────────────────────────────\n\
+         >\n\
+         {widget_footer}"
+    ));
+
+    let d_idle = detect_pane(&pi, &cfg, now).expect("pi idle detected");
+    assert!(
+        d_idle.state.is_idle(),
+        "pi without spinner above bottom widget must detect Idle, got: {:?} ({})",
+        d_idle.state,
+        d_idle.reason
+    );
+}

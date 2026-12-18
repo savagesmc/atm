@@ -82,10 +82,9 @@ pub fn has_spinner_char(text: &str) -> bool {
 }
 
 fn is_spinner_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{2801}'..='\u{28FF}' | '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵'
-    )
+    // Only match non-blank Braille spinner glyphs; geometric circle quadrants/halves
+    // (such as `◷` elapsed-time clocks or `◐` context icons) appear in idle status bars.
+    matches!(ch, '\u{2801}'..='\u{28FF}')
 }
 
 pub fn find_matching_line<'a>(lines: &[&'a str], needles: &[&str]) -> Option<&'a str> {
@@ -101,14 +100,16 @@ pub fn find_matching_line<'a>(lines: &[&'a str], needles: &[&str]) -> Option<&'a
     None
 }
 
+pub fn last_n<'a>(lines: &'a [&'a str], max_lines: usize) -> &'a [&'a str] {
+    let start = lines.len().saturating_sub(max_lines);
+    &lines[start..]
+}
+
 pub fn has_prompt_line(tail: &[&str], prompt_prefixes: &[&str]) -> Option<String> {
-    for line in tail.iter().rev().take(4) {
+    for line in tail.iter().rev() {
         let trimmed = line.trim();
         for prefix in prompt_prefixes {
-            if trimmed == *prefix
-                || trimmed.starts_with(&format!("{prefix} "))
-                || trimmed.ends_with(*prefix)
-            {
+            if trimmed == *prefix || trimmed.starts_with(&format!("{prefix} ")) {
                 return Some(trimmed.to_string());
             }
         }

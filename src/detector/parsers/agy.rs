@@ -1,5 +1,5 @@
 use crate::detector::parsers::{
-    find_matching_line, has_prompt_line, has_spinner_char, tail_non_empty, truncate_detail,
+    find_matching_line, has_prompt_line, has_spinner_char, last_n, tail_non_empty, truncate_detail,
     AgentParser, HeuristicAssessment,
 };
 use crate::model::{AgentState, RawPane, WaitKind};
@@ -14,7 +14,6 @@ const PERMISSION_NEEDLES: &[&str] = &[
     "approve action",
     "approve?",
     "proceed?",
-    "esc to cancel",
     "[y/n]",
     "(y/n)",
 ];
@@ -23,21 +22,24 @@ const AUTH_NEEDLES: &[&str] = &["sign in", "authenticate", "token expired"];
 
 const QUESTION_NEEDLES: &[&str] = &["select an option", "choose an option", "waiting for input"];
 
-const ERROR_NEEDLES: &[&str] = &["quota exceeded", "internal error", "failed:", "error:"];
+const ERROR_NEEDLES: &[&str] = &["quota exceeded", "internal error"];
 
 const WORKING_NEEDLES: &[&str] = &[
     "esc to interrupt",
-    "thinking",
-    "generating",
-    "searching",
-    "running",
+    "ctrl+c to interrupt",
+    "thinking...",
+    "generating...",
+    "searching...",
+    "running...",
 ];
 
 impl AgentParser for AgyParser {
     fn parse(&self, pane: &RawPane, plain_lines: &[String]) -> HeuristicAssessment {
         let tail = tail_non_empty(plain_lines, 18);
+        let dialog_tail = last_n(&tail, 8);
+        let status_tail = last_n(&tail, 5);
 
-        if let Some(line) = find_matching_line(&tail, PERMISSION_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, PERMISSION_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Permission,
@@ -47,7 +49,7 @@ impl AgentParser for AgyParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, AUTH_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, AUTH_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Auth,
@@ -57,7 +59,7 @@ impl AgentParser for AgyParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, QUESTION_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, QUESTION_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Question,
@@ -76,16 +78,16 @@ impl AgentParser for AgyParser {
             );
         }
 
-        if let Some(line) = tail.iter().rev().take(10).find(|l| has_spinner_char(l)) {
+        if let Some(line) = status_tail.iter().rev().find(|l| has_spinner_char(l)) {
             return HeuristicAssessment::confident(
                 AgentState::Working {
                     detail: Some(truncate_detail(line, 80)),
                 },
-                "agy spinner detected in pane tail",
+                "agy spinner detected in pane status",
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, WORKING_NEEDLES) {
+        if let Some(line) = find_matching_line(status_tail, WORKING_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Working {
                     detail: Some(truncate_detail(line, 80)),
@@ -94,7 +96,7 @@ impl AgentParser for AgyParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, ERROR_NEEDLES) {
+        if let Some(line) = find_matching_line(status_tail, ERROR_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Error {
                     detail: Some(truncate_detail(line, 80)),
@@ -103,8 +105,8 @@ impl AgentParser for AgyParser {
             );
         }
 
-        if has_prompt_line(&tail, &["agy>", "❯", ">"]).is_some()
-            || find_matching_line(&tail, &["ask anything"]).is_some()
+        if has_prompt_line(status_tail, &["agy>", "❯", ">"]).is_some()
+            || find_matching_line(status_tail, &["ask anything"]).is_some()
         {
             return HeuristicAssessment::confident(AgentState::Idle, "agy idle prompt detected");
         }

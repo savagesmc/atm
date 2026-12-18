@@ -1,5 +1,5 @@
 use crate::detector::parsers::{
-    find_matching_line, has_prompt_line, has_spinner_char, tail_non_empty, truncate_detail,
+    find_matching_line, has_prompt_line, has_spinner_char, last_n, tail_non_empty, truncate_detail,
     AgentParser, HeuristicAssessment,
 };
 use crate::model::{AgentState, RawPane, WaitKind};
@@ -20,22 +20,24 @@ const AUTH_NEEDLES: &[&str] = &["api key missing", "connect provider", "authenti
 
 const QUESTION_NEEDLES: &[&str] = &["waiting for input", "select an option", "enter answer"];
 
-const ERROR_NEEDLES: &[&str] = &["provider error", "request failed", "rate limit", "error:"];
+const ERROR_NEEDLES: &[&str] = &["provider error", "request failed", "rate limit"];
 
 const WORKING_NEEDLES: &[&str] = &[
     "esc interrupt",
     "esc to interrupt",
-    "generating",
-    "streaming",
-    "thinking",
-    "executing",
+    "generating...",
+    "streaming...",
+    "thinking...",
+    "executing...",
 ];
 
 impl AgentParser for OpenCodeParser {
     fn parse(&self, pane: &RawPane, plain_lines: &[String]) -> HeuristicAssessment {
         let tail = tail_non_empty(plain_lines, 18);
+        let dialog_tail = last_n(&tail, 8);
+        let status_tail = last_n(&tail, 5);
 
-        if let Some(line) = find_matching_line(&tail, PERMISSION_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, PERMISSION_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Permission,
@@ -45,7 +47,7 @@ impl AgentParser for OpenCodeParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, AUTH_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, AUTH_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Auth,
@@ -55,7 +57,7 @@ impl AgentParser for OpenCodeParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, QUESTION_NEEDLES) {
+        if let Some(line) = find_matching_line(dialog_tail, QUESTION_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Question,
@@ -74,16 +76,16 @@ impl AgentParser for OpenCodeParser {
             );
         }
 
-        if let Some(line) = tail.iter().rev().take(10).find(|l| has_spinner_char(l)) {
+        if let Some(line) = status_tail.iter().rev().find(|l| has_spinner_char(l)) {
             return HeuristicAssessment::confident(
                 AgentState::Working {
                     detail: Some(truncate_detail(line, 80)),
                 },
-                "opencode spinner detected in pane tail",
+                "opencode spinner detected in pane status",
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, WORKING_NEEDLES) {
+        if let Some(line) = find_matching_line(status_tail, WORKING_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Working {
                     detail: Some(truncate_detail(line, 80)),
@@ -92,7 +94,7 @@ impl AgentParser for OpenCodeParser {
             );
         }
 
-        if let Some(line) = find_matching_line(&tail, ERROR_NEEDLES) {
+        if let Some(line) = find_matching_line(status_tail, ERROR_NEEDLES) {
             return HeuristicAssessment::confident(
                 AgentState::Error {
                     detail: Some(truncate_detail(line, 80)),
@@ -101,8 +103,12 @@ impl AgentParser for OpenCodeParser {
             );
         }
 
-        if has_prompt_line(&tail, &["❯", ">"]).is_some()
-            || find_matching_line(&tail, &["ask anything", "type a message"]).is_some()
+        if has_prompt_line(status_tail, &["❯", ">"]).is_some()
+            || find_matching_line(
+                status_tail,
+                &["ask anything", "type a message", "ctrl+p commands"],
+            )
+            .is_some()
         {
             return HeuristicAssessment::confident(
                 AgentState::Idle,
