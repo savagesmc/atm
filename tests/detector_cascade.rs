@@ -245,6 +245,7 @@ fn hysteresis_prevents_flicker_and_settles_working_to_done() {
         host: "local".into(),
         tmux_version: None,
         panes: vec![working_pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t0,
     };
     let ev0 = tracker.update_host(&probe0, vec![(working_pane.clone(), det0)]);
@@ -260,6 +261,7 @@ fn hysteresis_prevents_flicker_and_settles_working_to_done() {
         host: "local".into(),
         tmux_version: None,
         panes: vec![idle_pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t1,
     };
     let ev1 = tracker.update_host(&probe1, vec![(idle_pane.clone(), det1)]);
@@ -273,6 +275,7 @@ fn hysteresis_prevents_flicker_and_settles_working_to_done() {
         host: "local".into(),
         tmux_version: None,
         panes: vec![working_pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t2,
     };
     let ev2 = tracker.update_host(&probe2, vec![(working_pane.clone(), det2)]);
@@ -286,6 +289,7 @@ fn hysteresis_prevents_flicker_and_settles_working_to_done() {
         host: "local".into(),
         tmux_version: None,
         panes: vec![idle_pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t3,
     };
     let ev3 = tracker.update_host(&probe3, vec![(idle_pane.clone(), det3)]);
@@ -299,6 +303,7 @@ fn hysteresis_prevents_flicker_and_settles_working_to_done() {
         host: "local".into(),
         tmux_version: None,
         panes: vec![idle_pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t4,
     };
     let ev4 = tracker.update_host(&probe4, vec![(idle_pane.clone(), det4)]);
@@ -312,6 +317,7 @@ fn hysteresis_prevents_flicker_and_settles_working_to_done() {
         host: "local".into(),
         tmux_version: None,
         panes: vec![idle_pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t5,
     };
     let ev5 = tracker.update_host(&probe5, vec![(idle_pane, det5)]);
@@ -345,6 +351,7 @@ fn push_signal_done_emits_immediately_without_hysteresis() {
         host: "local".into(),
         tmux_version: None,
         panes: vec![pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t0,
     };
     tracker.update_host(&probe0, vec![(pane.clone(), det0)]);
@@ -360,6 +367,7 @@ fn push_signal_done_emits_immediately_without_hysteresis() {
         host: "local".into(),
         tmux_version: None,
         panes: vec![pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t1,
     };
     let events = tracker.update_host(&probe1, vec![(pane, det1)]);
@@ -467,6 +475,7 @@ fn acknowledging_hook_done_stays_idle_across_identical_polls_and_retriggers_on_n
         host: "local".into(),
         tmux_version: None,
         panes: vec![pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t0,
     };
     let ev0 = tracker.update_host(&probe0, vec![(pane.clone(), det0)]);
@@ -488,6 +497,7 @@ fn acknowledging_hook_done_stays_idle_across_identical_polls_and_retriggers_on_n
             host: "local".into(),
             tmux_version: None,
             panes: vec![pane.clone()],
+            unmanaged_agents: Vec::new(),
             probed_at: t,
         };
         let ev = tracker.update_host(&probe, vec![(pane.clone(), det)]);
@@ -511,6 +521,7 @@ fn acknowledging_hook_done_stays_idle_across_identical_polls_and_retriggers_on_n
         host: "local".into(),
         tmux_version: None,
         panes: vec![pane.clone()],
+        unmanaged_agents: Vec::new(),
         probed_at: t_new,
     };
     let ev_new = tracker.update_host(&probe_new, vec![(pane, det_new)]);

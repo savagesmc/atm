@@ -12,7 +12,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::detector::parsers::strip_ansi_lines;
 use crate::model::{
-    AgentKind, AgentState, DetectionSource, HostHealth, TokenUsage, TrackedPane, WaitKind,
+    AgentKind, AgentState, DetectionSource, HostHealth, TokenUsage, TrackedPane, UnmanagedAgent,
+    WaitKind,
 };
 use crate::supervisor::HostInfo;
 use crate::ui::app::{AppState, DragState, FilterMode, InputMode, SoftWrapKind, TextPos};
@@ -339,7 +340,24 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
 
-    let roster_inner = block.inner(area);
+    let roster_inner_full = block.inner(area);
+    let unmanaged_notice = state
+        .warn_unmanaged_agents
+        .then(|| format_unmanaged_notice(&state.snapshot.unmanaged_agents))
+        .flatten();
+    let show_notice = unmanaged_notice.is_some() && roster_inner_full.height >= 4;
+
+    frame.render_widget(block, area);
+
+    let (roster_inner, notice_area) = if show_notice {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(2)])
+            .split(roster_inner_full);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (roster_inner_full, None)
+    };
 
     if visible.is_empty() {
         let empty_text = if total > 0 {
@@ -387,37 +405,65 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
             ])
         };
 
-        let paragraph = Paragraph::new(empty_text)
-            .block(block)
-            .wrap(Wrap { trim: false });
-        frame.render_widget(paragraph, area);
+        let paragraph = Paragraph::new(empty_text).wrap(Wrap { trim: false });
+        frame.render_widget(paragraph, roster_inner);
         state.layout.roster_inner = roster_inner;
         state.layout.roster_scroll_offset = 0;
-        return;
+    } else {
+        let now = Utc::now();
+        let selected_idx = state.selected_index();
+        let inner_width = roster_inner.width as usize;
+
+        let items: Vec<ListItem<'_>> = visible
+            .iter()
+            .enumerate()
+            .map(|(idx, pane)| {
+                build_roster_item(pane, Some(idx) == selected_idx, inner_width, now, theme)
+            })
+            .collect();
+
+        let list = List::new(items).highlight_style(Style::default().bg(theme.selected_bg));
+
+        let mut list_state = ListState::default();
+        list_state.select(selected_idx);
+
+        frame.render_stateful_widget(list, roster_inner, &mut list_state);
+        state.layout.roster_inner = roster_inner;
+        state.layout.roster_scroll_offset = list_state.offset();
     }
 
-    let now = Utc::now();
-    let selected_idx = state.selected_index();
-    let inner_width = roster_inner.width as usize;
+    if let (Some(notice_rect), Some(notice_text)) = (notice_area, unmanaged_notice) {
+        let width = notice_rect.width as usize;
+        let divider = "─".repeat(width);
+        let text_budget = width.saturating_sub(3); // " ! "
+        let fitted = truncate_to_width(&notice_text, text_budget);
+        let footer = Paragraph::new(vec![
+            Line::from(Span::styled(divider, Style::default().fg(theme.border))),
+            Line::from(vec![
+                Span::styled(
+                    " ! ",
+                    Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(fitted, Style::default().fg(theme.muted)),
+            ]),
+        ]);
+        frame.render_widget(footer, notice_rect);
+    }
+}
 
-    let items: Vec<ListItem<'_>> = visible
+pub fn format_unmanaged_notice(unmanaged: &[UnmanagedAgent]) -> Option<String> {
+    if unmanaged.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = unmanaged
         .iter()
-        .enumerate()
-        .map(|(idx, pane)| {
-            build_roster_item(pane, Some(idx) == selected_idx, inner_width, now, theme)
-        })
+        .map(|u| format!("{} ({})", u.agent.as_str(), u.host))
         .collect();
-
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(Style::default().bg(theme.selected_bg));
-
-    let mut list_state = ListState::default();
-    list_state.select(selected_idx);
-
-    frame.render_stateful_widget(list, area, &mut list_state);
-    state.layout.roster_inner = roster_inner;
-    state.layout.roster_scroll_offset = list_state.offset();
+    Some(format!(
+        "{} outside tmux: {}",
+        unmanaged.len(),
+        items.join(", ")
+    ))
 }
 
 fn build_roster_item<'a>(

@@ -11,7 +11,9 @@ use tracing::debug;
 
 use crate::config::Config;
 use crate::detector::detect_pane;
-use crate::model::{HostHealth, HostProbeResult, PaneKey, TmuxVersion, TrackedPane};
+use crate::model::{
+    HostHealth, HostProbeResult, PaneKey, TmuxVersion, TrackedPane, UnmanagedAgent,
+};
 use crate::state::{StateEvent, StateTracker};
 use crate::transport::local::LocalTransport;
 use crate::transport::ssh::SshTransport;
@@ -37,6 +39,8 @@ pub struct HostInfo {
 pub struct DashboardSnapshot {
     pub hosts: Vec<HostInfo>,
     pub panes: Vec<TrackedPane>,
+    #[serde(default)]
+    pub unmanaged_agents: Vec<UnmanagedAgent>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -45,6 +49,7 @@ impl Default for DashboardSnapshot {
         Self {
             hosts: Vec::new(),
             panes: Vec::new(),
+            unmanaged_agents: Vec::new(),
             updated_at: Utc::now(),
         }
     }
@@ -170,6 +175,7 @@ impl Supervisor {
                     stop_tx,
                     known_panes_tx,
                     ssh_present: true,
+                    unmanaged_agents: Vec::new(),
                 },
             );
         }
@@ -177,6 +183,7 @@ impl Supervisor {
         let initial_snapshot = DashboardSnapshot {
             hosts: sorted_host_infos(&managed_hosts),
             panes: Vec::new(),
+            unmanaged_agents: Vec::new(),
             updated_at: Utc::now(),
         };
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
@@ -355,6 +362,7 @@ struct ManagedHost {
     stop_tx: watch::Sender<bool>,
     known_panes_tx: watch::Sender<Vec<String>>,
     ssh_present: bool,
+    unmanaged_agents: Vec<UnmanagedAgent>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,6 +431,7 @@ async fn run_coordinator(
                     managed.info.tmux_version = result.tmux_version;
                     managed.info.agent_count = agent_count;
                     managed.info.last_ok = Some(result.probed_at);
+                    managed.unmanaged_agents = result.unmanaged_agents;
                     let _ = managed.known_panes_tx.send(known_ids);
 
                     if was_offline {
@@ -449,6 +458,7 @@ async fn run_coordinator(
                 let should_prune = if let Some(managed) = hosts.get_mut(&host) {
                     let was_offline = matches!(managed.info.health, HostHealth::Offline(_));
                     managed.info.health = HostHealth::Offline(error.clone());
+                    managed.unmanaged_agents.clear();
                     if !was_offline {
                         let _ = events_tx.send(SupervisorEvent::HostOffline {
                             host: host.clone(),
@@ -522,6 +532,7 @@ async fn run_coordinator(
                             stop_tx,
                             known_panes_tx,
                             ssh_present: true,
+                            unmanaged_agents: Vec::new(),
                         },
                     );
                     changed = true;
@@ -969,9 +980,27 @@ fn publish_snapshot(
     let snapshot = DashboardSnapshot {
         hosts: sorted_host_infos(hosts),
         panes: tracker.panes().into_iter().cloned().collect(),
+        unmanaged_agents: sorted_unmanaged_agents(hosts),
         updated_at: Utc::now(),
     };
     let _ = snapshot_tx.send(snapshot);
+}
+
+fn sorted_unmanaged_agents(hosts: &HashMap<String, ManagedHost>) -> Vec<UnmanagedAgent> {
+    let mut items: Vec<UnmanagedAgent> = hosts
+        .values()
+        .flat_map(|m| m.unmanaged_agents.iter().cloned())
+        .collect();
+    items.sort_by(|a, b| {
+        let a_local = a.host == "local";
+        let b_local = b.host == "local";
+        b_local
+            .cmp(&a_local)
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| a.agent.as_str().cmp(b.agent.as_str()))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    items
 }
 
 fn sorted_host_infos(hosts: &HashMap<String, ManagedHost>) -> Vec<HostInfo> {
@@ -1087,6 +1116,7 @@ mod tests {
                 hook_detail: Some("finished tests".to_string()),
                 ..RawPane::default()
             }],
+            unmanaged_agents: Vec::new(),
             probed_at: Utc::now(),
         }
     }
@@ -1278,6 +1308,7 @@ mod tests {
                 stop_tx,
                 known_panes_tx: known_tx,
                 ssh_present: true,
+                unmanaged_agents: Vec::new(),
             },
         );
         assert!(host_already_managed(&managed, "alice@devbox"));

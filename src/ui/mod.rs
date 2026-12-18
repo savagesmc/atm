@@ -185,6 +185,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let mut app = AppState::new();
     app.theme_name = config.theme;
     app.preview_colors = config.preview_colors;
+    app.warn_unmanaged_agents = config.warn_unmanaged_agents;
     app.update_snapshot(supervisor.snapshot_rx.borrow().clone());
     supervisor.set_selected_pane(app.selected_key.clone());
 

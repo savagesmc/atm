@@ -208,9 +208,11 @@ async fn cmd_list(
 
     let now = Utc::now();
     let mut rows: Vec<(String, RawPane, Option<DetectionResult>)> = Vec::new();
+    let mut unmanaged = Vec::new();
 
     for probe in probes {
         let host_name = probe.host;
+        unmanaged.extend(probe.unmanaged_agents);
         for pane in probe.panes {
             let det = detect_pane(&pane, config, now);
             if det.is_some() || all_panes {
@@ -257,6 +259,7 @@ async fn cmd_list(
         } else {
             println!("No agent panes found across {} host(s).", host_infos.len());
         }
+        print_unmanaged_summary(config, &unmanaged);
         return Ok(());
     }
 
@@ -287,7 +290,19 @@ async fn cmd_list(
         );
     }
 
+    print_unmanaged_summary(config, &unmanaged);
     Ok(())
+}
+
+fn print_unmanaged_summary(config: &Config, unmanaged: &[crate::model::UnmanagedAgent]) {
+    if !config.warn_unmanaged_agents || unmanaged.is_empty() {
+        return;
+    }
+    let items: Vec<String> = unmanaged
+        .iter()
+        .map(|u| format!("{} on {} (pid {}, {})", u.agent, u.host, u.pid, u.tty))
+        .collect();
+    println!("\nOutside tmux (not previewable): {}", items.join(", "));
 }
 
 async fn cmd_explain(

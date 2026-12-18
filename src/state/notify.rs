@@ -304,6 +304,7 @@ mod tests {
         DashboardSnapshot {
             hosts: Vec::new(),
             panes: vec![pane],
+            unmanaged_agents: Vec::new(),
             updated_at: Utc::now(),
         }
     }

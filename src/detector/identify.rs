@@ -87,13 +87,17 @@ pub fn identify_agent_at(pane: &RawPane, config: &Config, now: DateTime<Utc>) ->
     identify_agent_from_processes(pane, &config.custom_agents)
 }
 
-fn match_command_line(cmdline: &str) -> Option<AgentKind> {
+pub(crate) fn match_command_line(cmdline: &str) -> Option<AgentKind> {
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
     let first = *tokens.first()?;
     let argv0 = basename(first).to_ascii_lowercase();
 
     if let Some(kind) = match_exact_binary(&argv0) {
         return Some(kind);
+    }
+
+    if is_semver(&argv0) && first.to_ascii_lowercase().contains("/claude/versions/") {
+        return Some(AgentKind::Claude);
     }
 
     let wrapper = is_runtime_wrapper(&argv0);

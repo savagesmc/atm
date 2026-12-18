@@ -79,6 +79,8 @@ pub struct Config {
     pub preview_colors: PreviewColorMode,
     pub auto_detect_ssh: bool,
     pub ssh_ignore_hosts: Vec<String>,
+    #[serde(default = "default_true")]
+    pub warn_unmanaged_agents: bool,
     pub notifications: NotificationConfig,
     pub hosts: Vec<HostConfig>,
     pub custom_agents: Vec<CustomAgentConfig>,
@@ -96,6 +98,7 @@ impl Default for Config {
             preview_colors: PreviewColorMode::default(),
             auto_detect_ssh: true,
             ssh_ignore_hosts: vec!["github.com".to_string(), "gitlab.com".to_string()],
+            warn_unmanaged_agents: true,
             notifications: NotificationConfig::default(),
             hosts: Vec::new(),
             custom_agents: Vec::new(),
@@ -194,6 +197,9 @@ auto_detect_ssh = true
 
 # SSH host aliases to ignore during automatic discovery.
 ssh_ignore_hosts = ["github.com", "gitlab.com"]
+
+# Show a footer notice when interactive coding agents are detected outside tmux.
+warn_unmanaged_agents = true
 
 [notifications]
 enabled = true

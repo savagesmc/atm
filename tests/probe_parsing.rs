@@ -351,3 +351,72 @@ tmux 3.6a
         Some("ctx=126000/1100000 pct=12 in=48200 out=9100")
     );
 }
+
+#[test]
+fn detects_interactive_non_tmux_agents_owned_by_current_user_only() {
+    use atm::model::AgentKind;
+
+    let sentinel = "__ATM_BOUNDARY_1122334455667788__";
+    let pane_row = [
+        "work",
+        "1",
+        "0",
+        "claude",
+        "0",
+        "%1",
+        "0",
+        "200",
+        "zsh",
+        "claude",
+        "/tmp/project",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ]
+    .join("\t");
+
+    let stdout = format!(
+        "\
+{sentinel} VERSION
+tmux 3.6a
+{sentinel} PANES
+{pane_row}
+{sentinel} UID 501
+{sentinel} PS
+  100     1 501 ??       tmux: server
+  200   100 501 ttys001  -zsh
+  201   200 501 ttys001  claude
+  202   100 501 ttys002  opencode
+  300     1 501 ttys003  -zsh
+  301   300 501 ttys003  node /usr/local/bin/opencode
+  302   301 501 ttys003  opencode
+  310     1 501 ttys004  -zsh
+  311   310 501 ttys004  /Users/dev/.local/share/claude/versions/2.1.352
+  400     1 501 ??       opencode serve
+  401     1 501 ttys005  claude -p summarize
+  402     1 501 ttys006  codex exec fix
+  500     1 999 pts/9    opencode
+{sentinel} END
+"
+    );
+
+    let result = parse_probe_output("local", sentinel, &stdout).expect("parse succeeds");
+    assert_eq!(result.unmanaged_agents.len(), 2);
+
+    assert_eq!(result.unmanaged_agents[0].host, "local");
+    assert_eq!(result.unmanaged_agents[0].agent, AgentKind::Claude);
+    assert_eq!(result.unmanaged_agents[0].pid, 311);
+    assert_eq!(result.unmanaged_agents[0].tty, "ttys004");
+
+    assert_eq!(result.unmanaged_agents[1].host, "local");
+    assert_eq!(result.unmanaged_agents[1].agent, AgentKind::OpenCode);
+    assert_eq!(result.unmanaged_agents[1].pid, 301);
+    assert_eq!(result.unmanaged_agents[1].tty, "ttys003");
+}

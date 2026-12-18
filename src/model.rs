@@ -534,10 +534,20 @@ pub struct RawPane {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmanagedAgent {
+    pub host: String,
+    pub agent: AgentKind,
+    pub pid: u32,
+    pub tty: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProbeResult {
     pub host: String,
     pub tmux_version: Option<TmuxVersion>,
     pub panes: Vec<RawPane>,
+    #[serde(default)]
+    pub unmanaged_agents: Vec<UnmanagedAgent>,
     pub probed_at: DateTime<Utc>,
 }
 

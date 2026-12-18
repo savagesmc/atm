@@ -92,6 +92,7 @@ impl HostTransport for MockTransport {
             host: self.host.clone(),
             tmux_version: None,
             panes: self.panes.lock().expect("panes lock").clone(),
+            unmanaged_agents: Vec::new(),
             probed_at: Utc::now(),
         })
     }
@@ -220,6 +221,7 @@ fn make_sample_snapshot() -> DashboardSnapshot {
                 true,
             ),
         ],
+        unmanaged_agents: Vec::new(),
         updated_at: Utc::now(),
     }
 }
@@ -325,6 +327,7 @@ async fn send_prompt_deletes_buffer_when_paste_buffer_fails() {
                 host: "local".to_string(),
                 tmux_version: None,
                 panes: vec![self.pane.clone()],
+                unmanaged_agents: Vec::new(),
                 probed_at: Utc::now(),
             })
         }
@@ -2984,5 +2987,65 @@ fn roster_shows_compact_context_badge_and_preview_footer_shows_full_tokens() {
     assert!(
         preview_footer.contains("ctx 12% (126k/1.1M) · in 48.2k · out 9.1k"),
         "preview bottom border should show full token breakdown: {preview_footer:?}"
+    );
+}
+
+#[test]
+fn roster_shows_unmanaged_agents_footer_when_enabled_and_hides_when_disabled() {
+    use atm::model::UnmanagedAgent;
+
+    let mut snapshot = make_sample_snapshot();
+    snapshot.unmanaged_agents = vec![
+        UnmanagedAgent {
+            host: "local".to_string(),
+            agent: AgentKind::OpenCode,
+            pid: 4201,
+            tty: "ttys004".to_string(),
+        },
+        UnmanagedAgent {
+            host: "devbox".to_string(),
+            agent: AgentKind::Claude,
+            pid: 8812,
+            tty: "pts/3".to_string(),
+        },
+    ];
+
+    let mut app = AppState::new();
+    app.warn_unmanaged_agents = true;
+    app.update_snapshot(snapshot.clone());
+    let now = Instant::now();
+
+    let backend = TestBackend::new(140, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render with unmanaged notice");
+
+    assert_eq!(
+        render::format_unmanaged_notice(&snapshot.unmanaged_agents).as_deref(),
+        Some("2 outside tmux: opencode (local), claude (devbox)")
+    );
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(
+        rendered.contains("! 2 outside tmux: opencode (local)"),
+        "expected unmanaged agents footer in Agents pane:\n{rendered}"
+    );
+
+    // Clicking on the footer row must NOT be inside `roster_inner` hit area.
+    let footer_y = app.layout.roster_area.y + app.layout.roster_area.height - 2;
+    assert!(
+        footer_y >= app.layout.roster_inner.y + app.layout.roster_inner.height,
+        "unmanaged footer must stay below roster_inner click area"
+    );
+
+    // Disabling warn_unmanaged_agents hides the footer cleanly.
+    app.warn_unmanaged_agents = false;
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render with unmanaged notice hidden");
+    let rendered_hidden = buffer_to_string(terminal.backend().buffer());
+    assert!(
+        !rendered_hidden.contains("outside tmux"),
+        "unmanaged notice must be hidden when disabled:\n{rendered_hidden}"
     );
 }

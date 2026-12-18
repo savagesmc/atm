@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use chrono::Utc;
 
-use crate::model::{HostProbeResult, RawPane, TmuxVersion};
+use crate::detector::identify::match_command_line;
+use crate::model::{HostProbeResult, RawPane, TmuxVersion, UnmanagedAgent};
 
 static SENTINEL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -116,8 +117,9 @@ printf '%s PANES\n' "$S"
 if [ -n "$PANES_OUT" ]; then
   printf '%s\n' "$PANES_OUT"
 fi
+printf '%s UID %s\n' "$S" "$(id -u 2>/dev/null || true)"
 printf '%s PS\n' "$S"
-ps -A -o pid=,ppid=,args= 2>/dev/null || ps -eo pid=,ppid=,args= 2>/dev/null || true
+ps -A -o pid=,ppid=,uid=,tty=,args= 2>/dev/null || ps -eo pid=,ppid=,uid=,tty=,args= 2>/dev/null || ps -A -o pid=,ppid=,args= 2>/dev/null || true
 if [ -n "$PANES_OUT" ]; then
   KNOWN_PANES={quoted_known}
   DEEP_PANE_ID={quoted_deep_pane}
@@ -188,6 +190,7 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
     let prefix = format!("{sentinel} ");
     let mut section = Section::None;
     let mut seen_sentinel = false;
+    let mut probe_uid: Option<u32> = None;
 
     let mut version_lines: Vec<&str> = Vec::new();
     let mut pane_lines: Vec<&str> = Vec::new();
@@ -204,6 +207,12 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
             if header == "PANES" {
                 seen_sentinel = true;
                 section = Section::Panes;
+                continue;
+            }
+            if let Some(uid_raw) = header.strip_prefix("UID ") {
+                seen_sentinel = true;
+                probe_uid = uid_raw.trim().parse::<u32>().ok();
+                section = Section::None;
                 continue;
             }
             if header == "PS" {
@@ -248,7 +257,8 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
         .iter()
         .find_map(|line| TmuxVersion::parse(line));
 
-    let children_by_ppid = parse_process_table(&ps_lines);
+    let has_uid_tty_cols = probe_uid.is_some();
+    let (procs, children_by_ppid) = parse_process_table(&ps_lines, has_uid_tty_cols);
 
     let mut panes = Vec::new();
     for line in pane_lines {
@@ -264,10 +274,14 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
         }
     }
 
+    let unmanaged_agents =
+        detect_unmanaged_agents(host, probe_uid, &procs, &panes, &children_by_ppid);
+
     Ok(HostProbeResult {
         host: host.to_string(),
         tmux_version,
         panes,
+        unmanaged_agents,
         probed_at: Utc::now(),
     })
 }
@@ -324,17 +338,36 @@ fn parse_pane_line(line: &str) -> Option<RawPane> {
     })
 }
 
-fn parse_process_table(lines: &[&str]) -> HashMap<u32, Vec<(u32, String)>> {
-    let mut children_by_ppid: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
-    for line in lines {
-        if let Some((pid, ppid, args)) = parse_ps_line(line) {
-            children_by_ppid.entry(ppid).or_default().push((pid, args));
-        }
-    }
-    children_by_ppid
+#[derive(Debug, Clone)]
+struct ProcessEntry {
+    pid: u32,
+    ppid: u32,
+    uid: Option<u32>,
+    tty: Option<String>,
+    args: String,
 }
 
-fn parse_ps_line(line: &str) -> Option<(u32, u32, String)> {
+type ChildrenByPpid = HashMap<u32, Vec<(u32, String)>>;
+
+fn parse_process_table(
+    lines: &[&str],
+    expect_uid_tty: bool,
+) -> (Vec<ProcessEntry>, ChildrenByPpid) {
+    let mut procs = Vec::new();
+    let mut children_by_ppid: ChildrenByPpid = HashMap::new();
+    for line in lines {
+        if let Some(entry) = parse_ps_line(line, expect_uid_tty) {
+            children_by_ppid
+                .entry(entry.ppid)
+                .or_default()
+                .push((entry.pid, entry.args.clone()));
+            procs.push(entry);
+        }
+    }
+    (procs, children_by_ppid)
+}
+
+fn parse_ps_line(line: &str, expect_uid_tty: bool) -> Option<ProcessEntry> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() {
         return None;
@@ -347,12 +380,230 @@ fn parse_ps_line(line: &str) -> Option<(u32, u32, String)> {
     let ppid_end = rest.find(char::is_whitespace)?;
     let ppid: u32 = rest[..ppid_end].parse().ok()?;
 
-    let args = rest[ppid_end..].trim();
-    if args.is_empty() {
+    let after_ppid = rest[ppid_end..].trim_start();
+    if after_ppid.is_empty() {
         return None;
     }
 
-    Some((pid, ppid, args.to_string()))
+    if expect_uid_tty {
+        if let Some(uid_end) = after_ppid.find(char::is_whitespace) {
+            if let Ok(uid) = after_ppid[..uid_end].parse::<u32>() {
+                let after_uid = after_ppid[uid_end..].trim_start();
+                if let Some(tty_end) = after_uid.find(char::is_whitespace) {
+                    let tty = after_uid[..tty_end].trim();
+                    let args = after_uid[tty_end..].trim();
+                    if !tty.is_empty() && !args.is_empty() {
+                        return Some(ProcessEntry {
+                            pid,
+                            ppid,
+                            uid: Some(uid),
+                            tty: Some(tty.to_string()),
+                            args: args.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Some(ProcessEntry {
+        pid,
+        ppid,
+        uid: None,
+        tty: None,
+        args: after_ppid.trim().to_string(),
+    })
+}
+
+fn detect_unmanaged_agents(
+    host: &str,
+    probe_uid: Option<u32>,
+    procs: &[ProcessEntry],
+    panes: &[RawPane],
+    children_by_ppid: &ChildrenByPpid,
+) -> Vec<UnmanagedAgent> {
+    if probe_uid.is_none() && procs.iter().all(|p| p.tty.is_none()) {
+        return Vec::new();
+    }
+
+    let mut by_pid: HashMap<u32, &ProcessEntry> = HashMap::with_capacity(procs.len());
+    for proc in procs {
+        by_pid.insert(proc.pid, proc);
+    }
+
+    let mut tmux_pids: HashSet<u32> = HashSet::new();
+    for pane in panes {
+        if pane.pane_pid == 0 {
+            continue;
+        }
+        collect_descendant_pids(pane.pane_pid, children_by_ppid, 32, &mut tmux_pids);
+    }
+
+    let mut candidates: Vec<(&ProcessEntry, crate::model::AgentKind)> = Vec::new();
+    let mut candidate_pids: HashSet<u32> = HashSet::new();
+
+    for proc in procs {
+        if let Some(uid) = probe_uid {
+            if proc.uid != Some(uid) {
+                continue;
+            }
+        }
+
+        let Some(tty) = proc.tty.as_deref() else {
+            continue;
+        };
+        if !is_interactive_tty(tty) {
+            continue;
+        }
+
+        if tmux_pids.contains(&proc.pid) || has_tmux_ancestor(proc.pid, &by_pid) {
+            continue;
+        }
+
+        if is_non_interactive_agent_invocation(&proc.args) {
+            continue;
+        }
+
+        if let Some(agent) = match_command_line(&proc.args) {
+            candidate_pids.insert(proc.pid);
+            candidates.push((proc, agent));
+        }
+    }
+
+    // Deduplicate wrapper -> child agent hierarchies so each interactive session counts once.
+    let mut unmanaged = Vec::new();
+    for (proc, agent) in candidates {
+        if has_ancestor_in_set(proc.ppid, &by_pid, &candidate_pids) {
+            continue;
+        }
+        unmanaged.push(UnmanagedAgent {
+            host: host.to_string(),
+            agent,
+            pid: proc.pid,
+            tty: proc.tty.clone().unwrap_or_default(),
+        });
+    }
+
+    unmanaged.sort_by(|a, b| {
+        a.agent
+            .as_str()
+            .cmp(b.agent.as_str())
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    unmanaged
+}
+
+fn collect_descendant_pids(
+    root_pid: u32,
+    children_by_ppid: &ChildrenByPpid,
+    max_depth: usize,
+    out: &mut HashSet<u32>,
+) {
+    if !out.insert(root_pid) {
+        return;
+    }
+    let mut queue = VecDeque::new();
+    queue.push_back((root_pid, 0usize));
+    while let Some((pid, depth)) = queue.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+        let Some(children) = children_by_ppid.get(&pid) else {
+            continue;
+        };
+        for (child_pid, _) in children {
+            if out.insert(*child_pid) {
+                queue.push_back((*child_pid, depth + 1));
+            }
+        }
+    }
+}
+
+fn has_tmux_ancestor(pid: u32, by_pid: &HashMap<u32, &ProcessEntry>) -> bool {
+    let mut visited = HashSet::new();
+    let mut current = pid;
+    while let Some(proc) = by_pid.get(&current) {
+        if !visited.insert(current) {
+            break;
+        }
+        if is_tmux_process(&proc.args) {
+            return true;
+        }
+        if proc.ppid == 0 || proc.ppid == current {
+            break;
+        }
+        current = proc.ppid;
+    }
+    false
+}
+
+fn has_ancestor_in_set(
+    start_ppid: u32,
+    by_pid: &HashMap<u32, &ProcessEntry>,
+    set: &HashSet<u32>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut current = start_ppid;
+    while current != 0 && visited.insert(current) {
+        if set.contains(&current) {
+            return true;
+        }
+        let Some(proc) = by_pid.get(&current) else {
+            break;
+        };
+        if proc.ppid == current {
+            break;
+        }
+        current = proc.ppid;
+    }
+    false
+}
+
+fn is_tmux_process(args: &str) -> bool {
+    let Some(first) = args.split_whitespace().next() else {
+        return false;
+    };
+    let base = first
+        .trim_start_matches('-')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    base == "tmux" || base.starts_with("tmux:")
+}
+
+fn is_interactive_tty(tty: &str) -> bool {
+    let trimmed = tty.trim();
+    !trimmed.is_empty() && !matches!(trimmed, "?" | "??" | "-")
+}
+
+fn is_non_interactive_agent_invocation(args: &str) -> bool {
+    let lower = args.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    for tok in &tokens {
+        if matches!(
+            *tok,
+            "--version"
+                | "-v"
+                | "--help"
+                | "-h"
+                | "--print"
+                | "-p"
+                | "mcp"
+                | "serve"
+                | "daemon"
+                | "worker"
+                | "install-hooks"
+                | "uninstall-hooks"
+        ) {
+            return true;
+        }
+        if tok.contains("langserver") || tok.contains("language-server") {
+            return true;
+        }
+    }
+    // Skip `codex exec ...` one-shot non-interactive invocations.
+    tokens.len() >= 2 && tokens[1] == "exec"
 }
 
 fn collect_descendants(
