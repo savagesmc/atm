@@ -11,7 +11,9 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::detector::parsers::strip_ansi_lines;
-use crate::model::{AgentKind, AgentState, DetectionSource, HostHealth, TrackedPane, WaitKind};
+use crate::model::{
+    AgentKind, AgentState, DetectionSource, HostHealth, TokenUsage, TrackedPane, WaitKind,
+};
 use crate::supervisor::HostInfo;
 use crate::ui::app::{AppState, DragState, FilterMode, InputMode, SoftWrapKind, TextPos};
 use crate::ui::table;
@@ -456,6 +458,10 @@ fn build_roster_item<'a>(
 
     let cwd_base = path_basename(&pane.raw.pane_current_path);
     let elapsed = format_elapsed(pane.state_since, now);
+    let token_badge = pane
+        .tokens
+        .as_ref()
+        .and_then(TokenUsage::format_compact_badge);
     let detail = format_state_detail(&pane.state, &pane.agent);
 
     let mut line2_spans = vec![
@@ -464,13 +470,24 @@ fn build_roster_item<'a>(
         Span::styled(" · ", Style::default().fg(theme.muted)),
         Span::styled(elapsed.clone(), Style::default().fg(theme.idle)),
     ];
+    let mut used_width = 4 + cwd_base.width() + 3 + elapsed.width();
+
+    if let (Some(tokens), Some(badge_text)) = (pane.tokens.as_ref(), token_badge) {
+        let badge_style = token_context_style(tokens, theme);
+        let badge_w = 3 + badge_text.width();
+        if inner_width == 0 || used_width + badge_w <= inner_width {
+            line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+            line2_spans.push(Span::styled(badge_text, badge_style));
+            used_width += badge_w;
+        }
+    }
 
     if let Some(clean_detail) = detail {
-        let used_width = 4 + cwd_base.width() + 3 + elapsed.width() + 3;
+        let detail_prefix = 3;
         let max_detail_width = if inner_width == 0 {
             28
         } else {
-            inner_width.saturating_sub(used_width)
+            inner_width.saturating_sub(used_width + detail_prefix)
         };
         if max_detail_width >= 6 {
             line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
@@ -616,6 +633,13 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
                 ))
                 .alignment(Alignment::Left),
             );
+        } else if let Some(tokens) = pane.tokens.as_ref() {
+            let right_reserved = if is_scrolled { scroll_badge.len() } else { 0 };
+            let avail_bottom =
+                (area.width.saturating_sub(2) as usize).saturating_sub(right_reserved);
+            if let Some(token_line) = build_preview_token_footer(tokens, avail_bottom, theme) {
+                block = block.title_bottom(token_line.alignment(Alignment::Left));
+            }
         }
 
         if is_scrolled {
@@ -2312,6 +2336,49 @@ fn source_badge(source: DetectionSource, theme: &Theme) -> (&'static str, Color)
         DetectionSource::Osc94 => ("OSC94", theme.accent),
         DetectionSource::Heuristic => ("HEUR", theme.muted),
     }
+}
+
+fn token_context_style(tokens: &TokenUsage, theme: &Theme) -> Style {
+    match tokens.effective_context_percent() {
+        Some(pct) if pct >= 85 => Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        Some(pct) if pct >= 60 => Style::default().fg(theme.wait),
+        _ => Style::default().fg(theme.idle),
+    }
+}
+
+fn build_preview_token_footer(
+    tokens: &TokenUsage,
+    max_width: usize,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let summary = tokens.format_full_summary()?;
+    if max_width < 8 {
+        return None;
+    }
+
+    let inner_budget = max_width.saturating_sub(2); // leading + trailing space
+    let fitted = truncate_to_width(&summary, inner_budget);
+    let ctx_style = token_context_style(tokens, theme);
+
+    let mut spans = vec![Span::raw(" ")];
+    let mut parts = fitted.split(" · ");
+    if let Some(first) = parts.next() {
+        let first_style = if first.starts_with("ctx ") {
+            ctx_style
+        } else {
+            Style::default().fg(theme.text)
+        };
+        spans.push(Span::styled(first.to_string(), first_style));
+        for rest in parts {
+            spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+            spans.push(Span::styled(
+                rest.to_string(),
+                Style::default().fg(theme.text),
+            ));
+        }
+    }
+    spans.push(Span::raw(" "));
+    Some(Line::from(spans))
 }
 
 fn path_basename(raw_path: &str) -> String {

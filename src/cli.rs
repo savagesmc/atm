@@ -87,6 +87,25 @@ pub enum Command {
         #[arg(long)]
         uninstall: bool,
     },
+
+    /// Remove atm-managed agent lifecycle hooks and prune empty plugin directories.
+    UninstallHooks {
+        /// Remote host name or SSH target (defaults to local machine).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+
+        /// Restrict operation to specific agent(s) (repeatable: claude, codex, opencode, pi, hermes, agy).
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+
+        /// Target all supported agents even if not currently detected.
+        #[arg(long)]
+        all: bool,
+
+        /// Preview hook removals without modifying any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +118,8 @@ struct ListEntry<'a> {
     state: Option<String>,
     source: Option<String>,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokens: Option<crate::model::TokenUsage>,
     command: &'a str,
     path: &'a str,
 }
@@ -128,15 +149,32 @@ pub async fn run(cli: Cli) -> Result<()> {
             dry_run,
             uninstall,
         }) => {
-            let effective_host = match (host, cli.hosts.as_slice()) {
-                (Some(h), []) => Some(h),
-                (None, []) => None,
-                (None, [single]) => Some(single.clone()),
-                (Some(_), [..]) | (None, [_, _, ..]) => {
-                    bail!("install-hooks accepts at most one --host target at a time");
-                }
-            };
+            let effective_host = resolve_single_host_arg(host, &cli.hosts, "install-hooks")?;
             cmd_install_hooks(&config, effective_host, agents, all, dry_run, uninstall).await
+        }
+        Some(Command::UninstallHooks {
+            host,
+            agents,
+            all,
+            dry_run,
+        }) => {
+            let effective_host = resolve_single_host_arg(host, &cli.hosts, "uninstall-hooks")?;
+            cmd_install_hooks(&config, effective_host, agents, all, dry_run, true).await
+        }
+    }
+}
+
+fn resolve_single_host_arg(
+    host: Option<String>,
+    global_hosts: &[String],
+    cmd_name: &str,
+) -> Result<Option<String>> {
+    match (host, global_hosts) {
+        (Some(h), []) => Ok(Some(h)),
+        (None, []) => Ok(None),
+        (None, [single]) => Ok(Some(single.clone())),
+        (Some(_), [..]) | (None, [_, _, ..]) => {
+            bail!("{cmd_name} accepts at most one --host target at a time");
         }
     }
 }
@@ -204,6 +242,7 @@ async fn cmd_list(
                 detail: det
                     .as_ref()
                     .and_then(|d| d.state.detail().map(ToString::to_string)),
+                tokens: det.as_ref().and_then(|d| d.tokens.clone()),
                 command: &pane.pane_current_command,
                 path: &pane.pane_current_path,
             })
@@ -314,8 +353,8 @@ async fn cmd_explain(
         pane.pane_pb_state, pane.pane_last_output_time
     );
     println!(
-        "Hook options: @atm_agent={:?} @atm_state={:?} @atm_ts={:?} @atm_detail={:?}",
-        pane.hook_agent, pane.hook_state, pane.hook_ts, pane.hook_detail
+        "Hook options: @atm_agent={:?} @atm_state={:?} @atm_ts={:?} @atm_detail={:?} @atm_tokens={:?}",
+        pane.hook_agent, pane.hook_state, pane.hook_ts, pane.hook_detail, pane.hook_tokens
     );
 
     match detection {
@@ -324,6 +363,13 @@ async fn cmd_explain(
             println!("Detected state: {}", det.state);
             println!("Detection source: {}", det.source);
             println!("Detection reason: {}", det.reason);
+            if let Some(summary) = det
+                .tokens
+                .as_ref()
+                .and_then(crate::model::TokenUsage::format_full_summary)
+            {
+                println!("Tokens: {summary}");
+            }
         }
         None => {
             println!("Detected agent: none");
@@ -504,6 +550,32 @@ mod tests {
                 assert!(uninstall);
             }
             other => panic!("expected InstallHooks command, got {other:?}"),
+        }
+
+        let uninstall_cmd = Cli::try_parse_from([
+            "atm",
+            "uninstall-hooks",
+            "--host",
+            "devbox",
+            "--agent",
+            "opencode",
+            "--dry-run",
+        ])
+        .expect("uninstall-hooks flags");
+
+        match uninstall_cmd.command {
+            Some(Command::UninstallHooks {
+                host,
+                agents,
+                all,
+                dry_run,
+            }) => {
+                assert_eq!(host.as_deref(), Some("devbox"));
+                assert_eq!(agents, vec!["opencode"]);
+                assert!(!all);
+                assert!(dry_run);
+            }
+            other => panic!("expected UninstallHooks command, got {other:?}"),
         }
     }
 }

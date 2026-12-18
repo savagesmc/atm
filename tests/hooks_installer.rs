@@ -591,9 +591,25 @@ fn local_install_dry_run_backups_idempotency_and_uninstall_for_all_six_agents() 
     }
 
     assert!(!home.join(HookAgent::Pi.relative_target_path()).exists());
+    assert!(
+        !home.join(".pi/agent/extensions").exists(),
+        "empty pi extensions dir must be pruned on uninstall"
+    );
     assert!(!home
         .join(HookAgent::OpenCode.relative_target_path())
         .exists());
+    assert!(
+        !home.join(".config/opencode/plugins").exists(),
+        "empty opencode plugins dir must be pruned on uninstall"
+    );
+    assert!(
+        !home.join(HookAgent::Codex.relative_target_path()).exists(),
+        "atm-only codex hooks.json must be removed on uninstall"
+    );
+    assert!(
+        !home.join(HookAgent::Agy.relative_target_path()).exists(),
+        "atm-only agy hooks.json must be removed on uninstall"
+    );
     assert_eq!(
         fs::read_to_string(&hermes_path).expect("read restored hermes"),
         initial_hermes
@@ -726,7 +742,14 @@ fn remote_read_and_write_scripts_execute_cleanly_in_posix_sh() {
         .iter()
         .all(|s| s.action == HookActionKind::Unchanged));
 
-    // Round-trip 4: remote uninstall restores claude and removes pi/opencode
+    // Seed a user extension alongside pi's atm-status.ts and a stale .bak in opencode/plugins
+    // to verify non-empty user dirs are preserved while empty plugins/ dirs are removed cleanly.
+    let user_pi_ext = remote_home.join(".pi/agent/extensions/user-lens.ts");
+    fs::write(&user_pi_ext, "// user extension\n").expect("write user pi ext");
+    let stale_oc_bak = remote_home.join(".config/opencode/plugins/atm-status.js.bak.999");
+    fs::write(&stale_oc_bak, "// stale backup\n").expect("write stale opencode bak");
+
+    // Round-trip 4: remote uninstall restores claude, removes pi/opencode, and prunes empty plugins dir
     let (uninstall_summaries, uninstall_mutations) =
         plan_remote_actions(&snapshot_2, agents, true, true, false, ts + 20)
             .expect("plan remote uninstall");
@@ -739,9 +762,29 @@ fn remote_read_and_write_scripts_execute_cleanly_in_posix_sh() {
     assert!(!remote_home
         .join(HookAgent::Pi.relative_target_path())
         .exists());
+    assert!(
+        user_pi_ext.exists(),
+        "user pi extension must remain untouched when uninstalling atm-status.ts"
+    );
     assert!(!remote_home
         .join(HookAgent::OpenCode.relative_target_path())
         .exists());
+    assert!(
+        !remote_home.join(".config/opencode/plugins").exists(),
+        "empty opencode plugins dir (including stale .bak files) must be removed on remote uninstall"
+    );
+    assert!(
+        !remote_home
+            .join(HookAgent::Codex.relative_target_path())
+            .exists(),
+        "atm-only remote codex hooks.json must be removed on uninstall"
+    );
+    assert!(
+        !remote_home
+            .join(HookAgent::Agy.relative_target_path())
+            .exists(),
+        "atm-only remote agy hooks.json must be removed on uninstall"
+    );
     let restored_claude: Value =
         serde_json::from_str(&fs::read_to_string(&claude_path).expect("read restored"))
             .expect("parse restored");
@@ -768,7 +811,23 @@ fn hook_command_payloads_and_detector_state_parsing_align() {
     assert!(clear_cmd.contains("@atm_state"));
     assert!(clear_cmd.contains("@atm_ts"));
     assert!(clear_cmd.contains("@atm_detail"));
+    assert!(clear_cmd.contains("@atm_tokens"));
     assert!(clear_cmd.ends_with(HOOK_COMMAND_MARKER));
+
+    let pi_src = pi_extension_source();
+    assert!(pi_src.contains("turn_end"));
+    assert!(pi_src.contains("getContextUsage"));
+    assert!(pi_src.contains("@atm_tokens"));
+
+    let oc_src = opencode_plugin_source();
+    assert!(oc_src.contains("message.updated"));
+    assert!(oc_src.contains("@atm_tokens"));
+
+    let claude_json = merge_json_hooks(None, HookAgent::Claude, false)
+        .expect("claude hooks")
+        .expect("claude json");
+    assert!(claude_json.contains("transcript_path"));
+    assert!(claude_json.contains("@atm_tokens"));
 
     let now = Utc::now();
     let cfg = Config::default();

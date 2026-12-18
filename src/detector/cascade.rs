@@ -3,10 +3,13 @@ use chrono::{DateTime, Utc};
 use crate::config::Config;
 use crate::detector::identify::identify_agent_at;
 use crate::detector::parsers::{parser_for_agent, strip_ansi_lines, HeuristicAssessment};
+use crate::detector::tokens::resolve_tokens;
 use crate::model::{AgentKind, AgentState, DetectionResult, DetectionSource, RawPane, WaitKind};
 
 pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Option<DetectionResult> {
     let agent = identify_agent_at(pane, config, now)?;
+    let plain_lines = pane.captured_ansi.as_deref().map(strip_ansi_lines);
+    let tokens = resolve_tokens(pane, &agent, config, now, plain_lines.as_deref());
 
     if let Some((state, reason)) = eval_osc7501(pane) {
         return Some(DetectionResult {
@@ -14,18 +17,26 @@ pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Optio
             state,
             source: DetectionSource::Osc7501,
             reason,
+            tokens,
         });
     }
 
     let mut heuristic_cache: Option<HeuristicAssessment> = None;
 
-    if let Some((state, reason)) = eval_hook_option(pane, config, now, &agent, &mut heuristic_cache)
-    {
+    if let Some((state, reason)) = eval_hook_option(
+        pane,
+        config,
+        now,
+        &agent,
+        plain_lines.as_deref(),
+        &mut heuristic_cache,
+    ) {
         return Some(DetectionResult {
             agent,
             state,
             source: DetectionSource::HookOption,
             reason,
+            tokens,
         });
     }
 
@@ -35,27 +46,30 @@ pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Optio
             state,
             source: DetectionSource::Osc94,
             reason,
+            tokens,
         });
     }
 
-    let heuristic = heuristic_cache.unwrap_or_else(|| compute_heuristic(pane, &agent, config));
+    let heuristic = heuristic_cache
+        .unwrap_or_else(|| compute_heuristic(pane, &agent, config, plain_lines.as_deref()));
 
     Some(DetectionResult {
         agent,
         state: heuristic.state,
         source: DetectionSource::Heuristic,
         reason: heuristic.reason,
+        tokens,
     })
 }
 
-fn compute_heuristic(pane: &RawPane, agent: &AgentKind, config: &Config) -> HeuristicAssessment {
-    let plain_lines = pane
-        .captured_ansi
-        .as_deref()
-        .map(strip_ansi_lines)
-        .unwrap_or_default();
+fn compute_heuristic(
+    pane: &RawPane,
+    agent: &AgentKind,
+    config: &Config,
+    plain_lines: Option<&[String]>,
+) -> HeuristicAssessment {
     let parser = parser_for_agent(agent, &config.custom_agents);
-    parser.parse(pane, &plain_lines)
+    parser.parse(pane, plain_lines.unwrap_or(&[]))
 }
 
 fn eval_osc7501(pane: &RawPane) -> Option<(AgentState, String)> {
@@ -74,6 +88,7 @@ fn eval_hook_option(
     config: &Config,
     now: DateTime<Utc>,
     agent: &AgentKind,
+    plain_lines: Option<&[String]>,
     heuristic_cache: &mut Option<HeuristicAssessment>,
 ) -> Option<(AgentState, String)> {
     let raw_state = pane.hook_state.as_deref()?.trim();
@@ -92,8 +107,8 @@ fn eval_hook_option(
 
     // Retire stale waiting hooks when captured pane content clearly shows active work or an idle prompt.
     if state.is_waiting() && pane.captured_ansi.is_some() {
-        let heuristic =
-            heuristic_cache.get_or_insert_with(|| compute_heuristic(pane, agent, config));
+        let heuristic = heuristic_cache
+            .get_or_insert_with(|| compute_heuristic(pane, agent, config, plain_lines));
         if heuristic.confident
             && matches!(
                 heuristic.state,

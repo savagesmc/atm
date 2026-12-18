@@ -281,6 +281,231 @@ impl TmuxVersion {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_limit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    pub fn is_empty(&self) -> bool {
+        self.context_used.is_none()
+            && self.context_limit.is_none()
+            && self.context_percent.is_none()
+            && self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+    }
+
+    pub fn effective_context_percent(&self) -> Option<u8> {
+        if let Some(pct) = self.context_percent {
+            return Some(pct.min(100));
+        }
+        match (self.context_used, self.context_limit) {
+            (Some(used), Some(limit)) if limit > 0 => {
+                let pct = ((used as f64 / limit as f64) * 100.0).round();
+                Some(pct.clamp(0.0, 100.0) as u8)
+            }
+            _ => None,
+        }
+    }
+
+    /// Parses the `@atm_tokens` tmux pane option wire format, e.g.:
+    /// `ctx=126000/1100000 pct=12 in=48200 out=9100 cache=347000000`.
+    pub fn parse_wire(raw: &str) -> Option<Self> {
+        let mut usage = Self::default();
+        for token in raw.split_whitespace() {
+            let Some((key, val)) = token.split_once('=') else {
+                continue;
+            };
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match key.to_ascii_lowercase().as_str() {
+                "ctx" | "context" => {
+                    if let Some((used_s, limit_s)) = val.split_once('/') {
+                        if let Some(used) = parse_human_token_count(used_s) {
+                            usage.context_used = Some(used);
+                        }
+                        if let Some(limit) = parse_human_token_count(limit_s) {
+                            usage.context_limit = Some(limit);
+                        }
+                    } else if let Some(used) = parse_human_token_count(val) {
+                        usage.context_used = Some(used);
+                    }
+                }
+                "max" | "limit" | "ctx_max" | "ctx_limit" => {
+                    if let Some(limit) = parse_human_token_count(val) {
+                        usage.context_limit = Some(limit);
+                    }
+                }
+                "pct" | "ctx_pct" => {
+                    let cleaned = val.trim_end_matches('%');
+                    if let Ok(pct) = cleaned.parse::<f64>() {
+                        if pct.is_finite() && (0.0..=100.0).contains(&pct) {
+                            usage.context_percent = Some(pct.round() as u8);
+                        }
+                    }
+                }
+                "in" | "input" => {
+                    if let Some(v) = parse_human_token_count(val) {
+                        usage.input_tokens = Some(v);
+                    }
+                }
+                "out" | "output" => {
+                    if let Some(v) = parse_human_token_count(val) {
+                        usage.output_tokens = Some(v);
+                    }
+                }
+                "cache" | "cache_read" => {
+                    if let Some(v) = parse_human_token_count(val) {
+                        usage.cache_read_tokens = Some(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (!usage.is_empty()).then_some(usage)
+    }
+
+    /// Fills any missing fields from a lower-priority source (e.g. footer heuristics).
+    pub fn merge_fallback(&self, fallback: &Self) -> Self {
+        Self {
+            context_used: self.context_used.or(fallback.context_used),
+            context_limit: self.context_limit.or(fallback.context_limit),
+            context_percent: self.context_percent.or(fallback.context_percent),
+            input_tokens: self.input_tokens.or(fallback.input_tokens),
+            output_tokens: self.output_tokens.or(fallback.output_tokens),
+            cache_read_tokens: self.cache_read_tokens.or(fallback.cache_read_tokens),
+        }
+    }
+
+    /// Compact badge for the Agents roster line 2 (e.g. `ctx 45%`, `ctx 58.5k`, or `in 12k`).
+    pub fn format_compact_badge(&self) -> Option<String> {
+        if let Some(pct) = self.effective_context_percent() {
+            return Some(format!("ctx {pct}%"));
+        }
+        if let Some(used) = self.context_used {
+            return Some(format!("ctx {}", format_compact_token_count(used)));
+        }
+        match (self.input_tokens, self.output_tokens) {
+            (Some(i), Some(o)) => Some(format!(
+                "in {} out {}",
+                format_compact_token_count(i),
+                format_compact_token_count(o)
+            )),
+            (Some(i), None) => Some(format!("in {}", format_compact_token_count(i))),
+            (None, Some(o)) => Some(format!("out {}", format_compact_token_count(o))),
+            (None, None) => None,
+        }
+    }
+
+    /// Detailed breakdown for the Preview panel footer and CLI output.
+    pub fn format_full_summary(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+
+        let ctx_part = match (
+            self.effective_context_percent(),
+            self.context_used,
+            self.context_limit,
+        ) {
+            (Some(pct), Some(used), Some(limit)) => Some(format!(
+                "ctx {pct}% ({}/{})",
+                format_compact_token_count(used),
+                format_compact_token_count(limit)
+            )),
+            (Some(pct), Some(used), None) => {
+                Some(format!("ctx {pct}% ({})", format_compact_token_count(used)))
+            }
+            (Some(pct), None, _) => Some(format!("ctx {pct}%")),
+            (None, Some(used), Some(limit)) => Some(format!(
+                "ctx {}/{}",
+                format_compact_token_count(used),
+                format_compact_token_count(limit)
+            )),
+            (None, Some(used), None) => Some(format!("ctx {}", format_compact_token_count(used))),
+            (None, None, _) => None,
+        };
+        if let Some(ctx) = ctx_part {
+            parts.push(ctx);
+        }
+
+        if let Some(input) = self.input_tokens {
+            parts.push(format!("in {}", format_compact_token_count(input)));
+        }
+        if let Some(output) = self.output_tokens {
+            parts.push(format!("out {}", format_compact_token_count(output)));
+        }
+
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+}
+
+pub fn parse_human_token_count(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().trim_start_matches('~').replace(',', "");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = trimmed.chars().last()?;
+    let (num_str, mult) = match last {
+        'k' | 'K' => (&trimmed[..trimmed.len() - 1], 1_000.0_f64),
+        'm' | 'M' => (&trimmed[..trimmed.len() - 1], 1_000_000.0_f64),
+        'b' | 'B' => (&trimmed[..trimmed.len() - 1], 1_000_000_000.0_f64),
+        _ => (trimmed.as_str(), 1.0_f64),
+    };
+    let val = num_str.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some((val * mult).round() as u64)
+}
+
+pub fn format_compact_token_count(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    if n < 999_500 {
+        if n < 100_000 {
+            let tenths = (n + 50) / 100;
+            let whole = tenths / 10;
+            let frac = tenths % 10;
+            if frac == 0 {
+                format!("{whole}k")
+            } else {
+                format!("{whole}.{frac}k")
+            }
+        } else {
+            format!("{}k", (n + 500) / 1_000)
+        }
+    } else if n < 100_000_000 {
+        let tenths = (n + 50_000) / 100_000;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}M")
+        } else {
+            format!("{whole}.{frac}M")
+        }
+    } else {
+        format!("{}M", (n + 500_000) / 1_000_000)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RawPane {
     pub session_name: String,
@@ -303,6 +528,7 @@ pub struct RawPane {
     pub hook_agent: Option<String>,
     pub hook_ts: Option<i64>,
     pub hook_detail: Option<String>,
+    pub hook_tokens: Option<String>,
     pub child_commands: Vec<String>,
     pub captured_ansi: Option<String>,
 }
@@ -321,6 +547,7 @@ pub struct DetectionResult {
     pub state: AgentState,
     pub source: DetectionSource,
     pub reason: String,
+    pub tokens: Option<TokenUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +558,7 @@ pub struct TrackedPane {
     pub state: AgentState,
     pub source: DetectionSource,
     pub reason: String,
+    pub tokens: Option<TokenUsage>,
     pub state_since: DateTime<Utc>,
     pub unacked_done: bool,
     pub last_seen: DateTime<Utc>,

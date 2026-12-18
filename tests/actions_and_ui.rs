@@ -146,6 +146,7 @@ fn make_tracked_pane(
         state,
         source: DetectionSource::HookOption,
         reason: "test fixture".to_string(),
+        tokens: None,
         state_since: now,
         unacked_done,
         last_seen: now,
@@ -2924,5 +2925,64 @@ fn roster_omits_source_badge_and_preview_header_displays_it() {
     assert!(
         preview_header.contains("[HEUR]") || preview_header.contains("[HOOK]"),
         "preview header must display source badge: {preview_header:?}"
+    );
+}
+
+#[test]
+fn roster_shows_compact_context_badge_and_preview_footer_shows_full_tokens() {
+    use atm::model::TokenUsage;
+
+    let mut snapshot = make_sample_snapshot();
+    for pane in &mut snapshot.panes {
+        pane.tokens = Some(TokenUsage {
+            context_used: Some(126_000),
+            context_limit: Some(1_100_000),
+            context_percent: Some(12),
+            input_tokens: Some(48_200),
+            output_tokens: Some(9_100),
+            cache_read_tokens: Some(347_000_000),
+        });
+    }
+
+    let mut app = AppState::new();
+    app.update_snapshot(snapshot);
+    let now = Instant::now();
+
+    let backend = TestBackend::new(140, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render tokens");
+
+    let buf = terminal.backend().buffer();
+    let roster_end_x = app.layout.split_divider_x;
+
+    let mut roster_text = String::new();
+    for y in app.layout.roster_inner.y..(app.layout.roster_inner.y + app.layout.roster_inner.height)
+    {
+        for x in app.layout.roster_inner.x..roster_end_x {
+            roster_text.push_str(buf[(x, y)].symbol());
+        }
+        roster_text.push('\n');
+    }
+
+    let footer_y = app.layout.preview_area.y + app.layout.preview_area.height - 1;
+    let mut preview_footer = String::new();
+    for x in app.layout.preview_area.x..(app.layout.preview_area.x + app.layout.preview_area.width)
+    {
+        preview_footer.push_str(buf[(x, footer_y)].symbol());
+    }
+
+    assert!(
+        roster_text.contains("ctx 12%"),
+        "roster line 2 should show compact ctx badge:\n{roster_text}"
+    );
+    assert!(
+        !roster_text.contains("in 48.2k"),
+        "roster line 2 should stay compact without full in/out breakdown:\n{roster_text}"
+    );
+    assert!(
+        preview_footer.contains("ctx 12% (126k/1.1M) · in 48.2k · out 9.1k"),
+        "preview bottom border should show full token breakdown: {preview_footer:?}"
     );
 }

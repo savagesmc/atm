@@ -122,6 +122,7 @@ impl StateTracker {
                     state: effective_state,
                     source: effective_source,
                     reason: effective_reason,
+                    tokens: detection.tokens,
                     state_since,
                     unacked_done,
                     last_seen: now,

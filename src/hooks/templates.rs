@@ -127,7 +127,41 @@ pub fn hook_command(agent: HookAgent, state: &str, detail: &str) -> String {
 
 pub fn clear_hook_command() -> String {
     format!(
-        r#"[ -n "${{TMUX_PANE:-}}" ] && tmux set-option -pu -t "$TMUX_PANE" @atm_agent \; set-option -pu -t "$TMUX_PANE" @atm_state \; set-option -pu -t "$TMUX_PANE" @atm_ts \; set-option -pu -t "$TMUX_PANE" @atm_detail 2>/dev/null || true {HOOK_COMMAND_MARKER}"#
+        r#"[ -n "${{TMUX_PANE:-}}" ] && tmux set-option -pu -t "$TMUX_PANE" @atm_agent \; set-option -pu -t "$TMUX_PANE" @atm_state \; set-option -pu -t "$TMUX_PANE" @atm_ts \; set-option -pu -t "$TMUX_PANE" @atm_detail \; set-option -pu -t "$TMUX_PANE" @atm_tokens 2>/dev/null || true {HOOK_COMMAND_MARKER}"#
+    )
+}
+
+fn claude_stop_hook_command() -> String {
+    let set_state = r#"[ -n "${TMUX_PANE:-}" ] && tmux set-option -p -t "$TMUX_PANE" @atm_agent "claude" \; set-option -p -t "$TMUX_PANE" @atm_state "done" \; set-option -p -t "$TMUX_PANE" @atm_ts "$(date +%s)" \; set-option -p -t "$TMUX_PANE" @atm_detail "turn complete" 2>/dev/null || true"#;
+    let py = concat!(
+        "import json,os,subprocess,sys\n",
+        "try:\n",
+        " p=json.load(sys.stdin).get('transcript_path')\n",
+        " if not p or not os.path.isfile(p): sys.exit(0)\n",
+        " ti=to=ctx=0\n",
+        " with open(p,'rb') as f:\n",
+        "  f.seek(0,2); sz=f.tell(); off=max(0,sz-524288); f.seek(off)\n",
+        "  lines=f.read().decode('utf-8','ignore').splitlines()\n",
+        "  if off>0 and lines: lines=lines[1:]\n",
+        " for ln in lines:\n",
+        "  try: o=json.loads(ln)\n",
+        "  except Exception: continue\n",
+        "  u=(o.get('message') or {}).get('usage') or o.get('usage')\n",
+        "  if isinstance(u,dict):\n",
+        "   i=int(u.get('input_tokens') or 0); o2=int(u.get('output_tokens') or 0)\n",
+        "   cr=int(u.get('cache_read_input_tokens') or 0); cc=int(u.get('cache_creation_input_tokens') or 0)\n",
+        "   ti+=i; to+=o2; c=i+cr+cc\n",
+        "   if c>0: ctx=c\n",
+        " parts=[]\n",
+        " if ctx>0: parts.append(f'ctx={ctx}')\n",
+        " if ti>0: parts.append(f'in={ti}')\n",
+        " if to>0: parts.append(f'out={to}')\n",
+        " if parts:\n",
+        "  subprocess.run(['tmux','set-option','-p','-t',os.environ['TMUX_PANE'],'@atm_tokens',' '.join(parts)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n",
+        "except Exception: pass"
+    );
+    format!(
+        r#"({set_state}); ([ -n "${{TMUX_PANE:-}}" ] && command -v python3 >/dev/null 2>&1 && python3 -c "{py}" 2>/dev/null || true) {HOOK_COMMAND_MARKER}"#
     )
 }
 
@@ -223,6 +257,12 @@ function clearAtmState(): void {
         "-t",
         pane,
         "@atm_detail",
+        ";",
+        "set-option",
+        "-pu",
+        "-t",
+        pane,
+        "@atm_tokens",
       ],
       { stdio: "ignore" }
     );
@@ -232,12 +272,94 @@ function clearAtmState(): void {
 }
 
 export default function atmStatusExtension(pi: PiExtensionApi): void {
+  let sessionInput = 0;
+  let sessionOutput = 0;
+
+  function setAtmTokens(wire: string): void {
+    const pane = process.env.TMUX_PANE;
+    if (!pane || !wire) {
+      return;
+    }
+    try {
+      spawnSync(
+        "tmux",
+        ["set-option", "-p", "-t", pane, "@atm_tokens", wire],
+        { stdio: "ignore" }
+      );
+    } catch {
+      // Ignore tmux invocation failures when running outside an active server.
+    }
+  }
+
+  function asRecord(value: unknown): Record<string, unknown> | null {
+    return value && typeof value === "object"
+      ? (value as Record<string, unknown>)
+      : null;
+  }
+
+  function positiveNumber(value: unknown): number | null {
+    return typeof value === "number" && Number.isFinite(value) && value > 0
+      ? Math.round(value)
+      : null;
+  }
+
+  function reportTokens(event: unknown, ctx: unknown): void {
+    const evObj = asRecord(event);
+    const msgObj = asRecord(evObj?.message);
+    const usage = asRecord(msgObj?.usage) ?? asRecord(evObj?.usage);
+
+    let lastTotal: number | null = null;
+    let lastCache: number | null = null;
+    if (usage) {
+      const inp = positiveNumber(usage.input);
+      const out = positiveNumber(usage.output);
+      if (inp) sessionInput += inp;
+      if (out) sessionOutput += out;
+      lastCache = positiveNumber(usage.cacheRead);
+      lastTotal = positiveNumber(usage.totalTokens);
+    }
+
+    const ctxObj = asRecord(ctx);
+    const getCtx = ctxObj?.getContextUsage;
+    const ctxUsage =
+      typeof getCtx === "function" ? asRecord(getCtx.call(ctxObj)) : null;
+
+    const ctxTokens = positiveNumber(ctxUsage?.tokens) ?? lastTotal;
+    const ctxLimit = positiveNumber(ctxUsage?.contextWindow);
+    const ctxPct =
+      typeof ctxUsage?.percent === "number" && Number.isFinite(ctxUsage.percent)
+        ? Math.round(ctxUsage.percent)
+        : null;
+
+    const parts: string[] = [];
+    if (ctxTokens && ctxLimit) {
+      parts.push(`ctx=${ctxTokens}/${ctxLimit}`);
+    } else if (ctxTokens) {
+      parts.push(`ctx=${ctxTokens}`);
+    }
+    if (ctxPct !== null && ctxPct >= 0 && ctxPct <= 100) {
+      parts.push(`pct=${ctxPct}`);
+    }
+    if (sessionInput > 0) parts.push(`in=${sessionInput}`);
+    if (sessionOutput > 0) parts.push(`out=${sessionOutput}`);
+    if (lastCache) parts.push(`cache=${lastCache}`);
+
+    if (parts.length > 0) {
+      setAtmTokens(parts.join(" "));
+    }
+  }
+
   pi.on("agent_start", () => {
     setAtmState("working", "agent running");
   });
 
-  pi.on("agent_settled", () => {
+  pi.on("turn_end", (event: unknown, ctx: unknown) => {
+    reportTokens(event, ctx);
+  });
+
+  pi.on("agent_settled", (event: unknown, ctx: unknown) => {
     setAtmState("done", "agent settled");
+    reportTokens(event, ctx);
   });
 
   pi.on("ui_prompt_start", () => {
@@ -339,7 +461,30 @@ function clearAtmState() {
         "-t",
         pane,
         "@atm_detail",
+        ";",
+        "set-option",
+        "-pu",
+        "-t",
+        pane,
+        "@atm_tokens",
       ],
+      { stdio: "ignore" }
+    );
+  } catch {
+    // Ignore tmux invocation failures when running outside an active server.
+  }
+}
+
+function setAtmTokens(wire) {
+  const pane = process.env.TMUX_PANE;
+  if (!pane || !wire) {
+    return;
+  }
+
+  try {
+    spawnSync(
+      "tmux",
+      ["set-option", "-p", "-t", pane, "@atm_tokens", wire],
       { stdio: "ignore" }
     );
   } catch {
@@ -374,6 +519,7 @@ function truncateDetail(raw, fallback) {
 
 export default async function atmStatusPlugin() {
   registerExitCleanup();
+  const messageTokens = new Map();
 
   return {
     event: async ({ event }) => {
@@ -391,6 +537,39 @@ export default async function atmStatusPlugin() {
           }
           break;
         }
+        case "message.updated": {
+          const info = event.properties?.info;
+          const tok = info?.tokens;
+          if (info?.id && tok && typeof tok === "object") {
+            const inp = Number(tok.input || 0);
+            const out = Number(tok.output || 0);
+            const cacheRead = Number(tok.cache?.read || 0);
+            const cacheWrite = Number(tok.cache?.write || 0);
+            if (inp > 0 || out > 0 || cacheRead > 0 || cacheWrite > 0) {
+              messageTokens.set(info.id, { inp, out, cacheRead, cacheWrite });
+              if (messageTokens.size > 200) {
+                const oldest = messageTokens.keys().next().value;
+                messageTokens.delete(oldest);
+              }
+              let totalIn = 0;
+              let totalOut = 0;
+              for (const m of messageTokens.values()) {
+                totalIn += m.inp;
+                totalOut += m.out;
+              }
+              const ctx = inp + cacheRead + cacheWrite + out;
+              const parts = [];
+              if (ctx > 0) parts.push(`ctx=${Math.round(ctx)}`);
+              if (totalIn > 0) parts.push(`in=${Math.round(totalIn)}`);
+              if (totalOut > 0) parts.push(`out=${Math.round(totalOut)}`);
+              if (cacheRead > 0) parts.push(`cache=${Math.round(cacheRead)}`);
+              if (parts.length > 0) {
+                setAtmTokens(parts.join(" "));
+              }
+            }
+          }
+          break;
+        }
         case "session.error": {
           const detail = truncateDetail(event.properties?.error?.message, "session error");
           setAtmState("error", detail);
@@ -403,6 +582,7 @@ export default async function atmStatusPlugin() {
         }
         case "session.deleted":
         case "server.instance.disposed": {
+          messageTokens.clear();
           clearAtmState();
           break;
         }
@@ -632,10 +812,7 @@ fn json_hook_events(agent: HookAgent) -> Result<Vec<(&'static str, String)>> {
                     "permission requested",
                 ),
             ),
-            (
-                "Stop",
-                hook_command(HookAgent::Claude, "done", "turn complete"),
-            ),
+            ("Stop", claude_stop_hook_command()),
             (
                 "StopFailure",
                 hook_command(HookAgent::Claude, "error", "stop failure"),

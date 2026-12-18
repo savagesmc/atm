@@ -100,6 +100,7 @@ pub enum RemoteMutation {
     },
     Delete {
         relative_path: &'static str,
+        prune_empty_parent: bool,
     },
 }
 
@@ -214,25 +215,28 @@ pub fn apply_local_hooks_with_env(
                 });
             }
             FilePlan::DeleteFile => {
-                let backup_path = if existing.is_some() {
-                    let bak = create_backup(&target_path, now_ts)?;
-                    Some(bak.display().to_string())
-                } else {
-                    None
-                };
+                if target_path.exists() {
+                    fs::remove_file(&target_path).with_context(|| {
+                        format!(
+                            "failed to remove managed hook file {}",
+                            target_path.display()
+                        )
+                    })?;
+                }
 
-                fs::remove_file(&target_path).with_context(|| {
-                    format!(
-                        "failed to remove managed hook file {}",
-                        target_path.display()
-                    )
-                })?;
+                if agent.is_standalone() {
+                    remove_standalone_backups(&target_path);
+                    if let Some(parent) = target_path.parent() {
+                        // Only succeeds when the plugins/extensions directory is completely empty.
+                        let _ = fs::remove_dir(parent);
+                    }
+                }
 
                 summaries.push(HookActionSummary {
                     agent,
                     path: display_path,
                     action: HookActionKind::Remove,
-                    backup_path,
+                    backup_path: None,
                     note: None,
                     preview: None,
                 });
@@ -343,6 +347,9 @@ pub fn plan_hook_file(
             let Some(updated) = merge_json_hooks(existing, agent, uninstall)? else {
                 return Ok(FilePlan::Unchanged { note: None });
             };
+            if uninstall && updated.trim() == "{}" {
+                return Ok(FilePlan::DeleteFile);
+            }
             let kind = if uninstall {
                 HookActionKind::Remove
             } else if existing.is_some() {
@@ -638,19 +645,17 @@ pub fn plan_remote_actions(
                 });
             }
             FilePlan::DeleteFile => {
-                let backup_path = if !dry_run && existing.is_some() {
-                    Some(format!("{display_path}.bak.{unix_ts}"))
-                } else {
-                    None
-                };
                 if !dry_run {
-                    mutations.push(RemoteMutation::Delete { relative_path: rel });
+                    mutations.push(RemoteMutation::Delete {
+                        relative_path: rel,
+                        prune_empty_parent: agent.is_standalone(),
+                    });
                 }
                 summaries.push(HookActionSummary {
                     agent,
                     path: display_path,
                     action: HookActionKind::Remove,
-                    backup_path,
+                    backup_path: None,
                     note: dry_run.then(|| "dry-run (no remote files removed)".to_string()),
                     preview,
                 });
@@ -754,9 +759,12 @@ atm_write_empty() {{
 }}
 atm_delete_file() {{
   target="$1"
-  if [ -f "$target" ]; then
-    atm_backup_file "$target"
-    rm -f "$target"
+  prune_dir="$2"
+  rm -f "$target"
+  if [ "$prune_dir" = "1" ]; then
+    rm -f "${{target}}.bak."* 2>/dev/null || true
+    dir=$(dirname "$target")
+    rmdir "$dir" 2>/dev/null || true
   fi
 }}
 "##
@@ -777,8 +785,14 @@ atm_delete_file() {{
                     ));
                 }
             }
-            RemoteMutation::Delete { relative_path } => {
-                script.push_str(&format!("atm_delete_file \"$HOME/{relative_path}\"\n"));
+            RemoteMutation::Delete {
+                relative_path,
+                prune_empty_parent,
+            } => {
+                let flag = if *prune_empty_parent { "1" } else { "0" };
+                script.push_str(&format!(
+                    "atm_delete_file \"$HOME/{relative_path}\" {flag}\n"
+                ));
             }
         }
     }
@@ -839,6 +853,25 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+fn remove_standalone_backups(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
+        return;
+    };
+    let prefix = format!("{file_name}.bak.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|s| s.starts_with(&prefix)) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 

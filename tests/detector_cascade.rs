@@ -695,3 +695,111 @@ fn pi_detects_working_and_idle_above_expanded_bottom_widgets() {
         d_idle.reason
     );
 }
+
+#[test]
+fn parses_footer_tokens_across_agents_and_merges_with_hook_tokens() {
+    let cfg = Config::default();
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    // 1. Pi status bar above expanded bottom widget
+    let mut pi = base_pane("pi");
+    pi.captured_ansi = Some(
+        [
+            "Model | think:med | dir example | ⎇ main | ◫ 126k/1.1M (12.0%) AC | cache in: 347M",
+            "────────────────────────────────────────",
+            ">",
+            "────────────────────────────────────────",
+            "diagnostics ●2E !1W",
+            "  ● a.py 1E",
+            "  ● b.py 1E",
+            "└─ click to collapse",
+        ]
+        .join("\n"),
+    );
+    let d_pi = detect_pane(&pi, &cfg, now).expect("pi detected");
+    let pi_tok = d_pi.tokens.expect("pi tokens");
+    assert_eq!(pi_tok.context_used, Some(126_000));
+    assert_eq!(pi_tok.context_limit, Some(1_100_000));
+    assert_eq!(pi_tok.effective_context_percent(), Some(12));
+    assert_eq!(pi_tok.cache_read_tokens, Some(347_000_000));
+    assert_eq!(pi_tok.format_compact_badge().as_deref(), Some("ctx 12%"));
+    assert_eq!(
+        pi_tok.format_full_summary().as_deref(),
+        Some("ctx 12% (126k/1.1M)")
+    );
+
+    // 2. Hermes footer (must not misread `↑ 94 t/s` throughput as input tokens)
+    let mut hermes = base_pane("python3");
+    hermes.child_commands = vec!["python3 -m hermes_cli".into()];
+    hermes.captured_ansi = Some(
+        [
+            "❯ Ask anything, or type / for commands…",
+            "────────────────────────────────────────",
+            " ☤ model-a · ~58.5K/131.1K · [████░░░░░░] ~45% · ◎ 81.4% · ◷ 26.1s · ↑ 94 t/s · ~/project",
+        ]
+        .join("\n"),
+    );
+    let d_hermes = detect_pane(&hermes, &cfg, now).expect("hermes detected");
+    let h_tok = d_hermes.tokens.expect("hermes tokens");
+    assert_eq!(h_tok.context_used, Some(58_500));
+    assert_eq!(h_tok.context_limit, Some(131_100));
+    assert_eq!(h_tok.effective_context_percent(), Some(45));
+    assert_eq!(h_tok.input_tokens, None);
+    assert_eq!(h_tok.output_tokens, None);
+
+    // 3. OpenCode footer
+    let mut opencode = base_pane("opencode");
+    opencode.captured_ansi = Some("❯ \n  323.8K (31%)  ctrl+p commands".into());
+    let d_oc = detect_pane(&opencode, &cfg, now).expect("opencode detected");
+    let oc_tok = d_oc.tokens.expect("opencode tokens");
+    assert_eq!(oc_tok.context_used, Some(323_800));
+    assert_eq!(oc_tok.effective_context_percent(), Some(31));
+    assert_eq!(
+        oc_tok.format_full_summary().as_deref(),
+        Some("ctx 31% (324k)")
+    );
+
+    // 4. Claude remaining-percent footer + Tier-1 @atm_tokens merge
+    let mut claude = base_pane("claude");
+    claude.captured_ansi =
+        Some("❯ \n  ? for shortcuts · Context left until auto-compact: 78%".into());
+    claude.hook_state = Some("done".into());
+    claude.hook_ts = Some(now.timestamp());
+    claude.hook_tokens = Some("ctx=45000 in=48200 out=9100".into());
+    let d_claude = detect_pane(&claude, &cfg, now).expect("claude detected");
+    let c_tok = d_claude.tokens.expect("claude merged tokens");
+    assert_eq!(c_tok.context_used, Some(45_000));
+    assert_eq!(c_tok.effective_context_percent(), Some(22));
+    assert_eq!(c_tok.input_tokens, Some(48_200));
+    assert_eq!(c_tok.output_tokens, Some(9_100));
+    assert_eq!(
+        c_tok.format_full_summary().as_deref(),
+        Some("ctx 22% (45k) · in 48.2k · out 9.1k")
+    );
+
+    // Stale @atm_tokens past hook_stale_secs falls back cleanly to footer-only tokens.
+    claude.hook_ts = Some(now.timestamp() - 1200);
+    let d_stale = detect_pane(&claude, &cfg, now).expect("claude stale hook");
+    let s_tok = d_stale.tokens.expect("footer fallback tokens");
+    assert_eq!(s_tok.effective_context_percent(), Some(22));
+    assert_eq!(s_tok.input_tokens, None);
+
+    // 5. Codex remaining-percent footer
+    let mut codex = base_pane("node");
+    codex.child_commands = vec!["node /usr/local/bin/codex".into()];
+    codex.captured_ansi = Some("› \n85% context left".into());
+    let d_codex = detect_pane(&codex, &cfg, now).expect("codex detected");
+    assert_eq!(
+        d_codex
+            .tokens
+            .as_ref()
+            .and_then(|t| t.effective_context_percent()),
+        Some(15)
+    );
+
+    // 6. Dates and bare fractions in prose must not false-match as token usage.
+    let mut plain = base_pane("claude");
+    plain.captured_ansi = Some("Reviewed 3/5 files on 12/18.\n❯ ".into());
+    let d_plain = detect_pane(&plain, &cfg, now).expect("claude plain");
+    assert_eq!(d_plain.tokens, None);
+}

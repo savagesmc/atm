@@ -296,6 +296,7 @@ mod tests {
             state: AgentState::Done { detail: None },
             source: DetectionSource::HookOption,
             reason: "hook".to_string(),
+            tokens: None,
             state_since: Utc::now(),
             unacked_done: true,
             last_seen: Utc::now(),

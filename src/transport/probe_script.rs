@@ -110,7 +110,7 @@ run_tmux() {{
 printf '%s VERSION\n' "$S"
 run_tmux -V 2>/dev/null || true
 TAB=$(printf '\t')
-FMT="#{{session_name}}${{TAB}}#{{session_attached}}${{TAB}}#{{window_index}}${{TAB}}#{{window_name}}${{TAB}}#{{window_bell_flag}}${{TAB}}#{{pane_id}}${{TAB}}#{{pane_index}}${{TAB}}#{{pane_pid}}${{TAB}}#{{pane_current_command}}${{TAB}}#{{pane_title}}${{TAB}}#{{pane_current_path}}${{TAB}}#{{pane_program_state}}${{TAB}}#{{pane_program_name}}${{TAB}}#{{pane_program_message}}${{TAB}}#{{pane_pb_state}}${{TAB}}#{{pane_last_output_time}}${{TAB}}#{{@atm_state}}${{TAB}}#{{@atm_agent}}${{TAB}}#{{@atm_ts}}${{TAB}}#{{@atm_detail}}"
+FMT="#{{session_name}}${{TAB}}#{{session_attached}}${{TAB}}#{{window_index}}${{TAB}}#{{window_name}}${{TAB}}#{{window_bell_flag}}${{TAB}}#{{pane_id}}${{TAB}}#{{pane_index}}${{TAB}}#{{pane_pid}}${{TAB}}#{{pane_current_command}}${{TAB}}#{{pane_title}}${{TAB}}#{{pane_current_path}}${{TAB}}#{{pane_program_state}}${{TAB}}#{{pane_program_name}}${{TAB}}#{{pane_program_message}}${{TAB}}#{{pane_pb_state}}${{TAB}}#{{pane_last_output_time}}${{TAB}}#{{@atm_state}}${{TAB}}#{{@atm_agent}}${{TAB}}#{{@atm_ts}}${{TAB}}#{{@atm_detail}}${{TAB}}#{{@atm_tokens}}"
 PANES_OUT=$(run_tmux list-panes -a -F "$FMT" 2>/dev/null || true)
 printf '%s PANES\n' "$S"
 if [ -n "$PANES_OUT" ]; then
@@ -318,6 +318,7 @@ fn parse_pane_line(line: &str) -> Option<RawPane> {
         hook_agent: non_empty(fields.get(17)),
         hook_ts: parse_optional_i64(fields.get(18)),
         hook_detail: non_empty(fields.get(19)),
+        hook_tokens: non_empty(fields.get(20)),
         child_commands: Vec::new(),
         captured_ansi: None,
     })

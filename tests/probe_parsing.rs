@@ -301,4 +301,53 @@ fn probe_script_uses_deep_scrollback_only_for_selected_pane() {
     );
     assert!(script_none.contains("DEEP_PANE_ID=''"));
     assert!(script_none.contains("capture-pane -e -p -J -t \"$PANE_ID\" -S -120"));
+    assert!(script_none.contains("#{@atm_tokens}"));
+}
+
+#[test]
+fn parses_hook_tokens_from_pane_row() {
+    let sentinel = "__ATM_BOUNDARY_aabbccddeeff0011__";
+    let pane_row = [
+        "work",
+        "1",
+        "0",
+        "pi",
+        "0",
+        "%9",
+        "0",
+        "3000",
+        "pi",
+        "pi",
+        "/tmp/project",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "done",
+        "pi",
+        "1700000000",
+        "agent settled",
+        "ctx=126000/1100000 pct=12 in=48200 out=9100",
+    ]
+    .join("\t");
+
+    let stdout = format!(
+        "\
+{sentinel} VERSION
+tmux 3.6a
+{sentinel} PANES
+{pane_row}
+{sentinel} PS
+3000 1 pi
+{sentinel} END
+"
+    );
+
+    let result = parse_probe_output("devbox", sentinel, &stdout).expect("parse succeeds");
+    assert_eq!(result.panes.len(), 1);
+    assert_eq!(
+        result.panes[0].hook_tokens.as_deref(),
+        Some("ctx=126000/1100000 pct=12 in=48200 out=9100")
+    );
 }
