@@ -11,7 +11,7 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::detector::parsers::strip_ansi_lines;
-use crate::model::{AgentState, DetectionSource, HostHealth, TrackedPane};
+use crate::model::{AgentKind, AgentState, DetectionSource, HostHealth, TrackedPane, WaitKind};
 use crate::supervisor::HostInfo;
 use crate::ui::app::{AppState, DragState, FilterMode, InputMode, SoftWrapKind, TextPos};
 use crate::ui::table;
@@ -396,11 +396,14 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
 
     let now = Utc::now();
     let selected_idx = state.selected_index();
+    let inner_width = roster_inner.width as usize;
 
     let items: Vec<ListItem<'_>> = visible
         .iter()
         .enumerate()
-        .map(|(idx, pane)| build_roster_item(pane, Some(idx) == selected_idx, now, theme))
+        .map(|(idx, pane)| {
+            build_roster_item(pane, Some(idx) == selected_idx, inner_width, now, theme)
+        })
         .collect();
 
     let list = List::new(items)
@@ -418,6 +421,7 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
 fn build_roster_item<'a>(
     pane: &'a TrackedPane,
     selected: bool,
+    inner_width: usize,
     now: DateTime<Utc>,
     theme: &Theme,
 ) -> ListItem<'a> {
@@ -452,24 +456,29 @@ fn build_roster_item<'a>(
 
     let cwd_base = path_basename(&pane.raw.pane_current_path);
     let elapsed = format_elapsed(pane.state_since, now);
-    let (tier_tag, tier_color) = source_badge(pane.source, theme);
-    let detail = pane.state.detail().unwrap_or("");
+    let detail = format_state_detail(&pane.state, &pane.agent);
 
     let mut line2_spans = vec![
         Span::raw("    "),
-        Span::styled(cwd_base, Style::default().fg(theme.muted)),
-        Span::styled("  ", Style::default().fg(theme.muted)),
-        Span::styled(elapsed, Style::default().fg(theme.idle)),
-        Span::styled("  ", Style::default().fg(theme.muted)),
-        Span::styled(tier_tag, Style::default().fg(tier_color)),
+        Span::styled(cwd_base.clone(), Style::default().fg(theme.muted)),
+        Span::styled(" · ", Style::default().fg(theme.muted)),
+        Span::styled(elapsed.clone(), Style::default().fg(theme.idle)),
     ];
 
-    if !detail.is_empty() {
-        line2_spans.push(Span::styled("  ", Style::default().fg(theme.muted)));
-        line2_spans.push(Span::styled(
-            truncate_chars(detail, 28),
-            Style::default().fg(badge_color),
-        ));
+    if let Some(clean_detail) = detail {
+        let used_width = 4 + cwd_base.width() + 3 + elapsed.width() + 3;
+        let max_detail_width = if inner_width == 0 {
+            28
+        } else {
+            inner_width.saturating_sub(used_width)
+        };
+        if max_detail_width >= 6 {
+            line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+            line2_spans.push(Span::styled(
+                truncate_to_width(&clean_detail, max_detail_width),
+                Style::default().fg(badge_color),
+            ));
+        }
     }
 
     let item = ListItem::new(vec![line1, Line::from(line2_spans)]);
@@ -516,14 +525,13 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         return;
     };
 
-    let state_desc = match pane.state.detail() {
-        Some(detail) if !detail.trim().is_empty() => {
-            format!("{} ({})", pane.state, truncate_chars(detail.trim(), 32))
-        }
-        _ => pane.state.to_string(),
+    let state_desc = match format_state_detail(&pane.state, &pane.agent) {
+        Some(detail) => format!("{} ({})", pane.state.label(), truncate_chars(&detail, 36)),
+        None => pane.state.label().to_string(),
     };
+    let (tier_tag, tier_color) = source_badge(pane.source, theme);
 
-    let title = format!(
+    let raw_title = format!(
         " {} | {}:{}.{} ({}) | {} | {} | {} ",
         pane.key.host,
         pane.raw.session_name,
@@ -534,12 +542,39 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         compact_path(&pane.raw.pane_current_path),
         state_desc,
     );
+    let source_width = tier_tag.width() + 4; // " [TAG] "
+    let max_left_width = (area.width as usize).saturating_sub(2 + source_width);
+    let title = if raw_title.width() > max_left_width && max_left_width > 1 {
+        format!("{} ", truncate_to_width(&raw_title, max_left_width - 1))
+    } else {
+        raw_title
+    };
+    let source_title = Line::from(vec![
+        Span::styled(
+            " [",
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            tier_tag,
+            Style::default().fg(tier_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "] ",
+            Style::default()
+                .fg(theme.muted)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ])
+    .right_aligned();
 
     let mut block = Block::default()
         .title(Span::styled(
             title,
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ))
+        .title(source_title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
     if theme.preview_bg != Color::Reset {
@@ -2322,6 +2357,277 @@ fn format_elapsed(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+pub fn format_state_detail(state: &AgentState, agent: &AgentKind) -> Option<String> {
+    match state {
+        AgentState::Idle => None,
+        AgentState::Working { detail } => {
+            let cleaned = clean_detail_text(detail.as_deref()?);
+            if cleaned.is_empty() || is_redundant_working_detail(&cleaned, agent) {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        AgentState::Done { detail } => {
+            let cleaned = clean_detail_text(detail.as_deref()?);
+            if cleaned.is_empty() || is_redundant_done_detail(&cleaned) {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        AgentState::Waiting { kind, detail } => {
+            let label = match kind {
+                WaitKind::Permission => "needs permission",
+                WaitKind::Question => "question",
+                WaitKind::Auth => "needs auth",
+                WaitKind::Input => "needs input",
+            };
+            let cleaned = detail
+                .as_deref()
+                .map(clean_detail_text)
+                .map(|s| strip_waiting_prefix(&s))
+                .unwrap_or_default();
+            if cleaned.is_empty() || is_redundant_waiting_detail(&cleaned) {
+                Some(label.to_string())
+            } else {
+                Some(format!("{label}: {cleaned}"))
+            }
+        }
+        AgentState::Error { detail } => {
+            let cleaned = clean_detail_text(detail.as_deref()?);
+            if cleaned.is_empty() || is_redundant_error_detail(&cleaned) {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+    }
+}
+
+fn clean_detail_text(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_detail_decoration_char(ch) {
+            stripped.push(' ');
+        } else {
+            stripped.push(ch);
+        }
+    }
+
+    let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let without_hints = strip_interrupt_hints(&collapsed);
+    let trimmed = without_hints
+        .trim_matches(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '-' | '—' | '–' | '|' | ':' | '/')
+        })
+        .trim();
+
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_detail_decoration_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2800}'..='\u{28FF}'
+            | '\u{2500}'..='\u{257F}'
+            | '\u{2580}'..='\u{259F}'
+            | '✳'
+            | '✻'
+            | '✽'
+            | '✶'
+            | '✢'
+            | '•'
+            | '·'
+            | '▸'
+            | '›'
+            | '❯'
+            | '▪'
+            | '▫'
+            | '●'
+            | '○'
+            | '■'
+            | '□'
+            | '◆'
+            | '◇'
+            | '☤'
+            | '◎'
+            | '◷'
+            | '⏲'
+            | '✓'
+            | '⚠'
+            | '↳'
+            | '◐'
+            | '◓'
+            | '◑'
+            | '◒'
+            | '◴'
+            | '◶'
+            | '◵'
+    )
+}
+
+fn strip_interrupt_hints(input: &str) -> String {
+    const HINTS: &[&str] = &[
+        "esc to interrupt",
+        "ctrl+c to interrupt",
+        "esc to abort",
+        "esc interrupt",
+    ];
+
+    let mut current = input.to_string();
+
+    // Remove parenthesized interrupt hints like "(esc to interrupt 12s)".
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut removed = false;
+        let mut search_from = 0;
+        while let Some(rel_open) = lower[search_from..].find('(') {
+            let open = search_from + rel_open;
+            let Some(rel_close) = lower[open..].find(')') else {
+                break;
+            };
+            let close = open + rel_close;
+            let inside = &lower[open + 1..close];
+            if HINTS.iter().any(|hint| inside.contains(hint)) {
+                current.replace_range(open..=close, " ");
+                removed = true;
+                break;
+            }
+            search_from = close + 1;
+        }
+        if !removed {
+            break;
+        }
+    }
+
+    for hint in HINTS {
+        loop {
+            let lower = current.to_ascii_lowercase();
+            let Some(idx) = lower.find(hint) else {
+                break;
+            };
+            current.replace_range(idx..idx + hint.len(), " ");
+        }
+    }
+
+    current
+}
+
+fn normalize_key(text: &str) -> String {
+    text.trim()
+        .trim_end_matches(['.', '…', '!', '?'])
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_redundant_working_detail(cleaned: &str, agent: &AgentKind) -> bool {
+    let key = normalize_key(cleaned);
+    if key.is_empty() || key == agent.as_str() {
+        return true;
+    }
+    matches!(
+        key.as_str(),
+        "working"
+            | "thinking"
+            | "running"
+            | "generating"
+            | "generating response"
+            | "streaming"
+            | "executing"
+            | "busy"
+            | "active"
+            | "processing"
+            | "loading"
+            | "agent running"
+            | "prompt submitted"
+            | "invocation started"
+            | "session busy"
+            | "llm call"
+            | "input received"
+            | "progress active"
+            | "progress indeterminate"
+            | "claude code"
+            | "codex cli"
+            | "hermes agent"
+            | "antigravity"
+    )
+}
+
+fn is_redundant_done_detail(cleaned: &str) -> bool {
+    let key = normalize_key(cleaned);
+    matches!(
+        key.as_str(),
+        "" | "done"
+            | "complete"
+            | "completed"
+            | "finished"
+            | "turn complete"
+            | "agent settled"
+            | "session idle"
+            | "hook complete"
+    )
+}
+
+fn strip_waiting_prefix(cleaned: &str) -> String {
+    let lower = cleaned.to_ascii_lowercase();
+    for prefix in [
+        "permission required:",
+        "confirm action:",
+        "confirm execution of ",
+        "waiting for input:",
+        "clarification:",
+    ] {
+        if lower.starts_with(prefix) {
+            return cleaned[prefix.len()..].trim().to_string();
+        }
+    }
+    cleaned.to_string()
+}
+
+fn is_redundant_waiting_detail(cleaned: &str) -> bool {
+    let trimmed = cleaned.trim();
+    let without_num = trimmed
+        .split_once(". ")
+        .filter(|(prefix, _)| !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()))
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let key = normalize_key(without_num);
+    matches!(
+        key.as_str(),
+        "" | "permission requested"
+            | "approval requested"
+            | "waiting for user input"
+            | "human input requested"
+            | "progress paused"
+            | "do you want to proceed"
+            | "allow once"
+            | "allow once / allow always"
+            | "allow for this session"
+            | "yes, allow"
+            | "proceed"
+            | "approve"
+            | "select an option"
+            | "choose an option"
+            | "enter your choice"
+            | "enter your answer"
+            | "enter answer"
+            | "enter response"
+            | "waiting for your answer"
+            | "waiting for input"
+            | "[y/n]"
+            | "(y/n)"
+    )
+}
+
+fn is_redundant_error_detail(cleaned: &str) -> bool {
+    let key = normalize_key(cleaned);
+    matches!(
+        key.as_str(),
+        "" | "error" | "failed" | "failure" | "progress error" | "session error"
+    )
+}
+
 fn truncate_chars(input: &str, max_chars: usize) -> String {
     let count = input.chars().count();
     if count <= max_chars {
@@ -2331,6 +2637,39 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
         return input.chars().take(max_chars).collect();
     }
     let mut out: String = input.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn truncate_to_width(input: &str, max_width: usize) -> String {
+    if input.width() <= max_width {
+        return input.to_string();
+    }
+    if max_width <= 3 {
+        let mut out = String::new();
+        let mut w = 0;
+        for ch in input.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if w + cw > max_width {
+                break;
+            }
+            out.push(ch);
+            w += cw;
+        }
+        return out;
+    }
+
+    let limit = max_width - 3;
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in input.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if w + cw > limit {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
     out.push_str("...");
     out
 }

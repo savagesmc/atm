@@ -2704,3 +2704,225 @@ fn wrap_styled_text_reformats_table_and_reflows_surrounding_prose() {
         &wrapped.plain_lines[post_start..]
     );
 }
+
+#[test]
+fn format_state_detail_cleans_heuristic_noise_and_deduplicates_labels() {
+    // Redundant working noise (box drawing, spinners, agent names, interrupt hints) is suppressed.
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Working {
+                detail: Some("── ⠏ Working ────────────────────────────".into()),
+            },
+            &AgentKind::Pi,
+        ),
+        None
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Working {
+                detail: Some("⠂ Claude Code".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        None
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Working {
+                detail: Some("Esc to interrupt".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        None
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Working {
+                detail: Some("agent running".into()),
+            },
+            &AgentKind::Pi,
+        ),
+        None
+    );
+
+    // Meaningful working context is cleaned of spinners and interrupt suffixes.
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Working {
+                detail: Some("⣾  Running command... 10s".into()),
+            },
+            &AgentKind::Agy,
+        ),
+        Some("Running command... 10s".into())
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Working {
+                detail: Some("⠙ General Task — Review compatibility".into()),
+            },
+            &AgentKind::OpenCode,
+        ),
+        Some("General Task — Review compatibility".into())
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Working {
+                detail: Some("✻ Crunching… (esc to interrupt · 12s)".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        Some("Crunching…".into())
+    );
+
+    // Waiting states produce crisp human labels and avoid boilerplate duplication.
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Waiting {
+                kind: WaitKind::Permission,
+                detail: Some("1. Allow once".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        Some("needs permission".into())
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Waiting {
+                kind: WaitKind::Permission,
+                detail: Some("Permission required: edit src/main.rs".into()),
+            },
+            &AgentKind::OpenCode,
+        ),
+        Some("needs permission: edit src/main.rs".into())
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Waiting {
+                kind: WaitKind::Question,
+                detail: Some("Select an option".into()),
+            },
+            &AgentKind::Agy,
+        ),
+        Some("question".into())
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Waiting {
+                kind: WaitKind::Auth,
+                detail: Some("Sign in to Claude".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        Some("needs auth: Sign in to Claude".into())
+    );
+
+    // Done suppresses boilerplate but preserves custom summaries.
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Done {
+                detail: Some("turn complete".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        None
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Done {
+                detail: Some("build succeeded".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        Some("build succeeded".into())
+    );
+
+    // Error keeps informative errors and drops bare generic "error".
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Error {
+                detail: Some("API Error: 529 overloaded_error".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        Some("API Error: 529 overloaded_error".into())
+    );
+    assert_eq!(
+        render::format_state_detail(
+            &AgentState::Error {
+                detail: Some("error".into()),
+            },
+            &AgentKind::Claude,
+        ),
+        None
+    );
+
+    // Idle never has a detail string.
+    assert_eq!(
+        render::format_state_detail(&AgentState::Idle, &AgentKind::Hermes),
+        None
+    );
+}
+
+#[test]
+fn roster_omits_source_badge_and_preview_header_displays_it() {
+    let mut snapshot = make_sample_snapshot();
+    // Replace working pane detail with raw Pi box-drawing spinner noise to verify cleanup in UI.
+    for pane in &mut snapshot.panes {
+        if pane.state.is_working() {
+            pane.state = AgentState::Working {
+                detail: Some("── ⠏ Working ────────────────────────────".into()),
+            };
+        }
+    }
+
+    let mut app = AppState::new();
+    app.update_snapshot(snapshot);
+    let now = Instant::now();
+
+    let backend = TestBackend::new(140, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render browse");
+
+    let buf = terminal.backend().buffer();
+    let roster_end_x = app.layout.split_divider_x;
+
+    // Extract left roster pane text and preview header row separately.
+    let mut roster_text = String::new();
+    for y in app.layout.roster_inner.y..(app.layout.roster_inner.y + app.layout.roster_inner.height)
+    {
+        for x in app.layout.roster_inner.x..roster_end_x {
+            roster_text.push_str(buf[(x, y)].symbol());
+        }
+        roster_text.push('\n');
+    }
+
+    let mut preview_header = String::new();
+    let header_y = app.layout.preview_area.y;
+    for x in app.layout.preview_area.x..(app.layout.preview_area.x + app.layout.preview_area.width)
+    {
+        preview_header.push_str(buf[(x, header_y)].symbol());
+    }
+
+    // Source tags (HOOK/HEUR/OSC) no longer clutter the Agents roster.
+    assert!(
+        !roster_text.contains("HEUR") && !roster_text.contains("HOOK"),
+        "roster must not show detection source tags:\n{roster_text}"
+    );
+    // Raw box-drawing spinner detail is suppressed.
+    assert!(
+        !roster_text.contains("⠏ Working"),
+        "roster must not show raw spinner noise:\n{roster_text}"
+    );
+    // Clear waiting label appears in the roster.
+    assert!(
+        roster_text.contains("needs permission"),
+        "roster should show clean waiting label:\n{roster_text}"
+    );
+    // Preview header shows the source badge in brackets.
+    assert!(
+        preview_header.contains("[HEUR]") || preview_header.contains("[HOOK]"),
+        "preview header must display source badge: {preview_header:?}"
+    );
+}
