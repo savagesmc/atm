@@ -70,7 +70,11 @@ impl HostTransport for MockTransport {
         self.host == "local"
     }
 
-    async fn probe(&self, capture_panes: &[String]) -> Result<HostProbeResult> {
+    async fn probe(
+        &self,
+        capture_panes: &[String],
+        _deep_capture: Option<(&str, u32)>,
+    ) -> Result<HostProbeResult> {
         self.probed_panes
             .lock()
             .expect("probes lock")
@@ -295,7 +299,11 @@ async fn send_prompt_deletes_buffer_when_paste_buffer_fails() {
             true
         }
 
-        async fn probe(&self, _capture_panes: &[String]) -> Result<HostProbeResult> {
+        async fn probe(
+            &self,
+            _capture_panes: &[String],
+            _deep_capture: Option<(&str, u32)>,
+        ) -> Result<HostProbeResult> {
             Ok(HostProbeResult {
                 host: "local".to_string(),
                 tmux_version: None,

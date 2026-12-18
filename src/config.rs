@@ -71,6 +71,8 @@ pub struct Config {
     pub remote_poll_interval_ms: u64,
     pub working_hysteresis_ms: u64,
     pub hook_stale_secs: u64,
+    #[serde(default = "default_preview_scrollback_lines")]
+    pub preview_scrollback_lines: u32,
     pub auto_detect_ssh: bool,
     pub ssh_ignore_hosts: Vec<String>,
     pub notifications: NotificationConfig,
@@ -85,6 +87,7 @@ impl Default for Config {
             remote_poll_interval_ms: 1500,
             working_hysteresis_ms: 2500,
             hook_stale_secs: 900,
+            preview_scrollback_lines: default_preview_scrollback_lines(),
             auto_detect_ssh: true,
             ssh_ignore_hosts: vec!["github.com".to_string(), "gitlab.com".to_string()],
             notifications: NotificationConfig::default(),
@@ -96,6 +99,10 @@ impl Default for Config {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_preview_scrollback_lines() -> u32 {
+    2000
 }
 
 pub fn config_path() -> PathBuf {
@@ -165,6 +172,9 @@ working_hysteresis_ms = 2500
 
 # Age in seconds after which @atm_state hook options are treated as stale.
 hook_stale_secs = 900
+
+# Scrollback lines captured for the currently selected pane (0 = full pane history).
+preview_scrollback_lines = 2000
 
 # Automatically discover SSH hosts from active local ssh processes.
 auto_detect_ssh = true

@@ -16,6 +16,8 @@ pub struct ProbeOptions<'a> {
     pub tmux_bin: Option<&'a str>,
     pub tmux_socket: Option<&'a str>,
     pub known_pane_ids: &'a [String],
+    pub deep_capture_pane: Option<&'a str>,
+    pub deep_capture_lines: u32,
 }
 
 pub fn generate_sentinel() -> String {
@@ -61,26 +63,44 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
         None => String::new(),
     };
 
-    let known_joined = if opts.known_pane_ids.is_empty() {
+    let deep_pane = opts
+        .deep_capture_pane
+        .map(str::trim)
+        .filter(|id| is_safe_pane_id(id));
+
+    let mut known_ids: Vec<&str> = opts
+        .known_pane_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|id| is_safe_pane_id(id))
+        .collect();
+    if let Some(deep_id) = deep_pane {
+        if !known_ids.contains(&deep_id) {
+            known_ids.push(deep_id);
+        }
+    }
+
+    let known_joined = if known_ids.is_empty() {
         String::new()
     } else {
         let mut s = String::from(" ");
-        for id in opts.known_pane_ids {
-            let trimmed = id.trim();
-            if !trimmed.is_empty()
-                && trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '%' || c == '_' || c == '-')
-            {
-                s.push_str(trimmed);
-                s.push(' ');
-            }
+        for id in known_ids {
+            s.push_str(id);
+            s.push(' ');
         }
         s
     };
 
+    let deep_start_arg = if opts.deep_capture_lines == 0 {
+        "-".to_string()
+    } else {
+        format!("-{}", opts.deep_capture_lines)
+    };
+
     let quoted_sentinel = shell_quote(sentinel);
     let quoted_known = shell_quote(&known_joined);
+    let quoted_deep_pane = shell_quote(deep_pane.unwrap_or(""));
+    let quoted_deep_start = shell_quote(&deep_start_arg);
 
     format!(
         r##"S={quoted_sentinel}
@@ -100,10 +120,15 @@ printf '%s PS\n' "$S"
 ps -A -o pid=,ppid=,args= 2>/dev/null || ps -eo pid=,ppid=,args= 2>/dev/null || true
 if [ -n "$PANES_OUT" ]; then
   KNOWN_PANES={quoted_known}
-  PANE_IDS=$(printf '%s\n' "$PANES_OUT" | awk -F '\t' -v known="$KNOWN_PANES" '
+  DEEP_PANE_ID={quoted_deep_pane}
+  DEEP_START={quoted_deep_start}
+  PANE_IDS=$(printf '%s\n' "$PANES_OUT" | awk -F '\t' -v known="$KNOWN_PANES" -v deep="$DEEP_PANE_ID" '
     {{
       if ($6 ~ /^%[0-9]+$/) {{
         lines[NR] = $6
+        if (deep != "" && $6 == deep) {{
+          deep_seen = 1
+        }}
         if (index(known, " " $6 " ") > 0 || $13 != "" || $15 != "" || $18 != "" || tolower($9) ~ /(claude|codex|opencode|pi|hermes|agy|node|python|bun|deno|ruby|sh|zsh|bash|fish)/) {{
           cand[NR] = 1
         }}
@@ -114,8 +139,12 @@ if [ -n "$PANES_OUT" ]; then
         for (i = 1; i <= NR; i++) if (lines[i] != "") print lines[i]
       }} else {{
         count = 0
+        if (deep_seen) {{
+          print deep
+          count++
+        }}
         for (i = 1; i <= NR && count < 48; i++) {{
-          if (cand[i]) {{ print lines[i]; count++ }}
+          if (cand[i] && lines[i] != deep) {{ print lines[i]; count++ }}
         }}
       }}
     }}
@@ -123,12 +152,23 @@ if [ -n "$PANES_OUT" ]; then
   printf '%s\n' "$PANE_IDS" | while IFS= read -r PANE_ID; do
     [ -n "$PANE_ID" ] || continue
     printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
-    run_tmux capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
+    if [ -n "$DEEP_PANE_ID" ] && [ "$PANE_ID" = "$DEEP_PANE_ID" ]; then
+      run_tmux capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
+    else
+      run_tmux capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
+    fi
   done
 fi
 printf '%s END\n' "$S"
 "##
     )
+}
+
+fn is_safe_pane_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '%' || c == '_' || c == '-')
 }
 
 #[derive(Debug, PartialEq, Eq)]

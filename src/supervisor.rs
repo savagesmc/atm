@@ -69,6 +69,7 @@ pub struct SupervisorHandle {
     pub events_rx: mpsc::UnboundedReceiver<SupervisorEvent>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
+    selected_pane_tx: watch::Sender<Option<PaneKey>>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     shutdown_tx: watch::Sender<bool>,
     transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
@@ -78,6 +79,17 @@ impl SupervisorHandle {
     pub fn refresh_now(&self) {
         self.refresh_epoch.fetch_add(1, Ordering::SeqCst);
         self.refresh_notify.notify_waiters();
+    }
+
+    pub fn set_selected_pane(&self, key: Option<PaneKey>) {
+        let _ = self.selected_pane_tx.send_if_modified(|current| {
+            if *current == key {
+                false
+            } else {
+                *current = key;
+                true
+            }
+        });
     }
 
     pub fn acknowledge(&self, key: &PaneKey) {
@@ -110,6 +122,7 @@ impl Supervisor {
     ) -> SupervisorHandle {
         let refresh_notify = Arc::new(Notify::new());
         let refresh_epoch = Arc::new(AtomicU64::new(0));
+        let (selected_pane_tx, selected_pane_rx) = watch::channel::<Option<PaneKey>>(None);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<CoordinatorMsg>();
         let (events_tx, events_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
@@ -132,7 +145,9 @@ impl Supervisor {
             spawn_host_worker(
                 Arc::clone(&host.transport),
                 host.poll_interval,
+                config.preview_scrollback_lines,
                 known_panes_rx,
+                selected_pane_rx.clone(),
                 cmd_tx.clone(),
                 Arc::clone(&refresh_notify),
                 Arc::clone(&refresh_epoch),
@@ -194,6 +209,7 @@ impl Supervisor {
                 coordinator_transports,
                 coordinator_refresh,
                 coordinator_epoch,
+                selected_pane_rx,
                 shutdown_rx,
             )
             .await;
@@ -204,6 +220,7 @@ impl Supervisor {
             events_rx,
             refresh_notify,
             refresh_epoch,
+            selected_pane_tx,
             cmd_tx,
             shutdown_tx,
             transports,
@@ -261,7 +278,7 @@ pub async fn probe_hosts_once(
         let transport = item.transport;
 
         join_set.spawn(async move {
-            let outcome = transport.probe(&[]).await;
+            let outcome = transport.probe(&[], None).await;
             (name, ssh_target, is_local, auto_detected, outcome)
         });
     }
@@ -351,6 +368,7 @@ async fn run_coordinator(
     transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
+    selected_pane_rx: watch::Receiver<Option<PaneKey>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut tracker = StateTracker::new(config.working_hysteresis_ms);
@@ -479,7 +497,9 @@ async fn run_coordinator(
                     spawn_host_worker(
                         transport,
                         remote_poll_interval(&config),
+                        config.preview_scrollback_lines,
                         known_panes_rx,
+                        selected_pane_rx.clone(),
                         cmd_tx.clone(),
                         Arc::clone(&refresh_notify),
                         Arc::clone(&refresh_epoch),
@@ -544,10 +564,13 @@ async fn run_coordinator(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_host_worker(
     transport: Arc<dyn HostTransport>,
     poll_interval: Duration,
+    deep_scrollback_lines: u32,
     known_panes_rx: watch::Receiver<Vec<String>>,
+    mut selected_pane_rx: watch::Receiver<Option<PaneKey>>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
@@ -564,6 +587,15 @@ fn spawn_host_worker(
 
             let epoch_before = refresh_epoch.load(Ordering::SeqCst);
             let known_panes = known_panes_rx.borrow().clone();
+            let deep_pane_for_host: Option<String> = selected_pane_rx
+                .borrow_and_update()
+                .as_ref()
+                .filter(|key| key.host == host)
+                .map(|key| key.pane_id.clone());
+            let deep_capture = deep_pane_for_host
+                .as_deref()
+                .map(|pane_id| (pane_id, deep_scrollback_lines));
+
             let probe_result = tokio::select! {
                 biased;
                 changed = stop_rx.changed() => {
@@ -572,7 +604,7 @@ fn spawn_host_worker(
                     }
                     continue;
                 }
-                res = transport.probe(&known_panes) => res,
+                res = transport.probe(&known_panes, deep_capture) => res,
             };
 
             let wait = match probe_result {
@@ -613,17 +645,46 @@ fn spawn_host_worker(
                 continue;
             }
 
-            tokio::select! {
-                biased;
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            let mut should_stop = false;
+
+            loop {
+                let next_deep_pane = selected_pane_rx
+                    .borrow_and_update()
+                    .as_ref()
+                    .filter(|key| key.host == host)
+                    .map(|key| key.pane_id.clone());
+                if next_deep_pane.is_some() && next_deep_pane != deep_pane_for_host {
+                    consecutive_failures = 0;
+                    break;
+                }
+
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            should_stop = true;
+                            break;
+                        }
+                    }
+                    _ = &mut notified => {
+                        consecutive_failures = 0;
+                        break;
+                    }
+                    changed = selected_pane_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = &mut sleep => {
                         break;
                     }
                 }
-                _ = &mut notified => {
-                    consecutive_failures = 0;
-                }
-                _ = tokio::time::sleep(wait) => {}
+            }
+
+            if should_stop {
+                break;
             }
         }
 
@@ -944,6 +1005,7 @@ mod tests {
         is_local: bool,
         responses: Mutex<Vec<Result<HostProbeResult, String>>>,
         calls: AtomicUsize,
+        deep_captures: Mutex<Vec<Option<(String, u32)>>>,
     }
 
     impl MockTransport {
@@ -953,7 +1015,12 @@ mod tests {
                 is_local: false,
                 responses: Mutex::new(responses),
                 calls: AtomicUsize::new(0),
+                deep_captures: Mutex::new(Vec::new()),
             }
+        }
+
+        fn recorded_deep_captures(&self) -> Vec<Option<(String, u32)>> {
+            self.deep_captures.lock().expect("deep lock").clone()
         }
     }
 
@@ -967,7 +1034,15 @@ mod tests {
             self.is_local
         }
 
-        async fn probe(&self, _capture_panes: &[String]) -> Result<HostProbeResult> {
+        async fn probe(
+            &self,
+            _capture_panes: &[String],
+            deep_capture: Option<(&str, u32)>,
+        ) -> Result<HostProbeResult> {
+            self.deep_captures
+                .lock()
+                .expect("deep lock")
+                .push(deep_capture.map(|(id, lines)| (id.to_string(), lines)));
             let idx = self.calls.fetch_add(1, Ordering::SeqCst);
             let guard = self.responses.lock().expect("lock responses");
             let selected = if idx < guard.len() {
@@ -1274,6 +1349,85 @@ mod tests {
         .expect("timed out waiting for offline auto-detected host to be pruned");
 
         assert!(handle.transport_for("ephemeral").is_none());
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn set_selected_pane_wakes_only_selected_host_with_deep_scrollback() {
+        let config = Config {
+            auto_detect_ssh: false,
+            preview_scrollback_lines: 1500,
+            ..Config::default()
+        };
+
+        let host_a = Arc::new(MockTransport::new(
+            "host-a",
+            vec![Ok(claude_done_probe("host-a"))],
+        ));
+        let host_b = Arc::new(MockTransport::new(
+            "host-b",
+            vec![Ok(claude_done_probe("host-b"))],
+        ));
+
+        let mut handle = Supervisor::spawn_with_transports(
+            config,
+            vec![
+                InitialHost {
+                    transport: Arc::clone(&host_a) as Arc<dyn HostTransport>,
+                    ssh_target: Some("host-a".to_string()),
+                    auto_detected: false,
+                    poll_interval: Duration::from_secs(60),
+                },
+                InitialHost {
+                    transport: Arc::clone(&host_b) as Arc<dyn HostTransport>,
+                    ssh_target: Some("host-b".to_string()),
+                    auto_detected: false,
+                    poll_interval: Duration::from_secs(60),
+                },
+            ],
+        );
+
+        // Wait for initial probes on both hosts.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if host_a.calls.load(Ordering::SeqCst) >= 1
+                    && host_b.calls.load(Ordering::SeqCst) >= 1
+                {
+                    break;
+                }
+                let _ = handle.snapshot_rx.changed().await;
+            }
+        })
+        .await
+        .expect("initial probes");
+
+        let b_calls_before = host_b.calls.load(Ordering::SeqCst);
+
+        // Select pane on host-a -> host-a wakes immediately with deep capture (1500), host-b stays asleep.
+        handle.set_selected_pane(Some(PaneKey::new("host-a", "%1")));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if host_a
+                    .recorded_deep_captures()
+                    .contains(&Some(("%1".to_string(), 1500)))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("host-a should immediately deep-capture %1");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            host_b.calls.load(Ordering::SeqCst),
+            b_calls_before,
+            "unselected host-b must not be woken when host-a selection changes"
+        );
+        assert!(host_b.recorded_deep_captures().iter().all(Option::is_none));
+
         handle.shutdown();
     }
 }

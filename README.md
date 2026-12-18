@@ -126,6 +126,7 @@ poll_interval_ms = 1000
 remote_poll_interval_ms = 1500
 working_hysteresis_ms = 2500
 hook_stale_secs = 900
+preview_scrollback_lines = 2000
 auto_detect_ssh = true
 ssh_ignore_hosts = ["github.com", "gitlab.com"]
 
@@ -160,6 +161,7 @@ working_patterns = ["Thinking\\.\\.\\.", "Executing"]
 | `remote_poll_interval_ms` | `1500` | Default poll interval in milliseconds for remote SSH hosts (minimum effective value: `100`). |
 | `working_hysteresis_ms` | `2500` | Quiet period in milliseconds before a heuristic `Working -> Idle` transition settles to `Done`. |
 | `hook_stale_secs` | `900` | Age in seconds after which `@atm_state` hook options expire. |
+| `preview_scrollback_lines` | `2000` | Scrollback lines captured for the selected preview pane (`0` captures full `tmux` pane history with `-S -`). Background panes capture 120 lines (`-S -120`). |
 | `auto_detect_ssh` | `true` | Enables active SSH host auto-detection. |
 | `ssh_ignore_hosts` | `["github.com", "gitlab.com"]` | Hostnames or targets excluded from active SSH auto-detection. |
 

@@ -218,6 +218,7 @@ fn probe_script_quotes_socket_and_binary_safely() {
             tmux_bin: Some("/opt/homebrew/bin/tmux"),
             tmux_socket: Some("atm_sock"),
             known_pane_ids: &["%0".to_string(), "%1".to_string()],
+            ..ProbeOptions::default()
         },
     );
     assert!(script_named.contains("'/opt/homebrew/bin/tmux' -L 'atm_sock' \"$@\""));
@@ -228,6 +229,7 @@ fn probe_script_quotes_socket_and_binary_safely() {
             tmux_bin: None,
             tmux_socket: Some("/tmp/custom tmux.sock"),
             known_pane_ids: &[],
+            ..ProbeOptions::default()
         },
     );
     assert!(script_path.contains("'tmux' -S '/tmp/custom tmux.sock' \"$@\""));
@@ -250,4 +252,53 @@ fn rejects_empty_stdout_without_sentinel() {
         ws_err.to_string().contains("sentinel"),
         "unexpected error: {ws_err}"
     );
+}
+
+#[test]
+fn probe_script_uses_deep_scrollback_only_for_selected_pane() {
+    let script_2000 = build_probe_script(
+        "__SENTINEL__",
+        &ProbeOptions {
+            tmux_bin: None,
+            tmux_socket: None,
+            known_pane_ids: &["%1".to_string()],
+            deep_capture_pane: Some("%7"),
+            deep_capture_lines: 2000,
+        },
+    );
+    assert!(script_2000.contains("KNOWN_PANES=' %1 %7 '"));
+    assert!(script_2000.contains("DEEP_PANE_ID='%7'"));
+    assert!(script_2000.contains("DEEP_START='-2000'"));
+    assert!(script_2000
+        .contains("if [ -n \"$DEEP_PANE_ID\" ] && [ \"$PANE_ID\" = \"$DEEP_PANE_ID\" ]; then"));
+    assert!(script_2000.contains("capture-pane -e -p -J -t \"$PANE_ID\" -S \"$DEEP_START\""));
+    assert!(script_2000.contains("capture-pane -e -p -J -t \"$PANE_ID\" -S -120"));
+
+    let script_full = build_probe_script(
+        "__SENTINEL__",
+        &ProbeOptions {
+            tmux_bin: None,
+            tmux_socket: None,
+            known_pane_ids: &[],
+            deep_capture_pane: Some("%3"),
+            deep_capture_lines: 0,
+        },
+    );
+    assert!(script_full.contains("KNOWN_PANES=' %3 '"));
+    assert!(script_full.contains("DEEP_PANE_ID='%3'"));
+    assert!(script_full.contains("DEEP_START='-'"));
+    assert!(script_full.contains("capture-pane -e -p -J -t \"$PANE_ID\" -S -120"));
+
+    let script_none = build_probe_script(
+        "__SENTINEL__",
+        &ProbeOptions {
+            tmux_bin: None,
+            tmux_socket: None,
+            known_pane_ids: &["%1".to_string()],
+            deep_capture_pane: None,
+            deep_capture_lines: 2000,
+        },
+    );
+    assert!(script_none.contains("DEEP_PANE_ID=''"));
+    assert!(script_none.contains("capture-pane -e -p -J -t \"$PANE_ID\" -S -120"));
 }

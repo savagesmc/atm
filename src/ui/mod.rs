@@ -175,6 +175,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
 
     let mut app = AppState::new();
     app.update_snapshot(supervisor.snapshot_rx.borrow().clone());
+    supervisor.set_selected_pane(app.selected_key.clone());
 
     let stop_input = Arc::new(AtomicBool::new(false));
     let (mut input_rx, input_thread) = spawn_input_reader(Arc::clone(&stop_input));
@@ -228,25 +229,29 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         ) {
                             break;
                         }
+                        supervisor.set_selected_pane(app.selected_key.clone());
                         needs_redraw = true;
                     }
-                    Event::Mouse(mouse) => match map_mouse_event(&mut app, mouse) {
-                        MouseAction::None => {}
-                        MouseAction::Redraw => {
-                            needs_redraw = true;
+                    Event::Mouse(mouse) => {
+                        match map_mouse_event(&mut app, mouse) {
+                            MouseAction::None => {}
+                            MouseAction::Redraw => {
+                                needs_redraw = true;
+                            }
+                            MouseAction::AcknowledgeAndRedraw(key) => {
+                                supervisor.acknowledge(&key);
+                                needs_redraw = true;
+                            }
+                            MouseAction::CopyText(text) => {
+                                spawn_copy_selection(text, action_tx.clone());
+                                needs_redraw = true;
+                            }
+                            MouseAction::PasteFromClipboard => {
+                                spawn_clipboard_paste(paste_tx.clone());
+                            }
                         }
-                        MouseAction::AcknowledgeAndRedraw(key) => {
-                            supervisor.acknowledge(&key);
-                            needs_redraw = true;
-                        }
-                        MouseAction::CopyText(text) => {
-                            spawn_copy_selection(text, action_tx.clone());
-                            needs_redraw = true;
-                        }
-                        MouseAction::PasteFromClipboard => {
-                            spawn_clipboard_paste(paste_tx.clone());
-                        }
-                    },
+                        supervisor.set_selected_pane(app.selected_key.clone());
+                    }
                     Event::Paste(text) => match app.mode {
                         InputMode::Compose => {
                             app.composer_insert_str(&text);
@@ -277,6 +282,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                 }
                 let snapshot = supervisor.snapshot_rx.borrow_and_update().clone();
                 app.update_snapshot(snapshot);
+                supervisor.set_selected_pane(app.selected_key.clone());
                 needs_redraw = true;
             }
             maybe_sup_event = supervisor.events_rx.recv() => {

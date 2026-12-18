@@ -96,7 +96,7 @@ pub async fn verify_pane_is_agent(
     config: &Config,
 ) -> Result<AgentKind, ActionError> {
     let probe = transport
-        .probe(&[pane_id.to_string()])
+        .probe(&[pane_id.to_string()], None)
         .await
         .map_err(|err| ActionError::Transport(err.to_string()))?;
 

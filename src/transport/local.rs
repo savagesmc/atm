@@ -60,14 +60,24 @@ impl HostTransport for LocalTransport {
         true
     }
 
-    async fn probe(&self, capture_panes: &[String]) -> Result<HostProbeResult> {
+    async fn probe(
+        &self,
+        capture_panes: &[String],
+        deep_capture: Option<(&str, u32)>,
+    ) -> Result<HostProbeResult> {
         let sentinel = generate_sentinel();
+        let (deep_capture_pane, deep_capture_lines) = match deep_capture {
+            Some((pane_id, lines)) => (Some(pane_id), lines),
+            None => (None, 0),
+        };
         let script = build_probe_script(
             &sentinel,
             &ProbeOptions {
                 tmux_bin: self.tmux_bin.as_deref(),
                 tmux_socket: self.tmux_socket.as_deref(),
                 known_pane_ids: capture_panes,
+                deep_capture_pane,
+                deep_capture_lines,
             },
         );
 
