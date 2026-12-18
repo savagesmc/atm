@@ -975,8 +975,26 @@ pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview
                     }
                     continue;
                 }
+                if ch.is_control()
+                    || matches!(
+                        ch,
+                        '\u{00AD}'
+                            | '\u{200B}'
+                            | '\u{200C}'
+                            | '\u{200D}'
+                            | '\u{2060}'
+                            | '\u{FE0E}'
+                            | '\u{FE0F}'
+                            | '\u{FEFF}'
+                    )
+                {
+                    continue;
+                }
                 had_any_char = true;
                 let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if w == 0 && cells.is_empty() {
+                    continue;
+                }
                 push_styled_cell(
                     ch,
                     eff_style,
@@ -1282,11 +1300,137 @@ pub fn wrap_composer_lines(
     }
 }
 
+/// Keeps valid CSI SGR color/style sequences (`\x1b[...m`) while stripping
+/// OSC/DCS/APC/non-SGR escape sequences and raw C0/C1 control characters
+/// (except `\n` and `\t`) so terminal cursor movement or stray escape payloads
+/// can never bleed outside the preview viewport.
+pub fn sanitize_preview_ansi(raw_ansi: &str) -> String {
+    let bytes = raw_ansi.as_bytes();
+    let mut out = String::with_capacity(raw_ansi.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    // CSI sequence: parameters (0x30..=0x3f), intermediates (0x20..=0x2f), final (0x40..=0x7e).
+                    let start = i;
+                    let mut j = i + 2;
+                    while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                        let final_byte = bytes[j];
+                        let params = &raw_ansi[start + 2..j];
+                        j += 1;
+                        if final_byte == b'm' {
+                            if params.bytes().all(|p| p.is_ascii_digit() || p == b';') {
+                                out.push_str(&raw_ansi[start..j]);
+                            } else if let Some(normalized) = normalize_colon_sgr(params) {
+                                out.push_str("\x1b[");
+                                out.push_str(&normalized);
+                                out.push('m');
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                b']' => {
+                    // OSC sequence terminated by BEL (0x07) or ST (\x1b\\).
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                b'P' | b'_' | b'^' | b'X' => {
+                    // DCS / APC / PM / SOS string terminated by ST (\x1b\\).
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                _ => {
+                    // Skip 2-byte ESC sequence.
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        let Some(ch) = raw_ansi[i..].chars().next() else {
+            break;
+        };
+        let len = ch.len_utf8();
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+        i += len;
+    }
+
+    out
+}
+
+fn normalize_colon_sgr(params: &str) -> Option<String> {
+    // Convert ITU T.416 colon-separated truecolor/256-color SGR subparameters
+    // (e.g., `38:2::R:G:B`, `38:2:R:G:B`, `38:5:N`) into semicolon SGR that
+    // `ansi-to-tui` parses cleanly; drop unsupported subparameters (e.g., `4:3`).
+    let mut parts: Vec<String> = Vec::new();
+    for token in params.split(';') {
+        if !token.contains(':') {
+            if token.bytes().all(|b| b.is_ascii_digit()) {
+                parts.push(token.to_string());
+            }
+            continue;
+        }
+        let sub: Vec<&str> = token.split(':').collect();
+        match sub.as_slice() {
+            [code @ ("38" | "48"), "5", idx] if idx.bytes().all(|b| b.is_ascii_digit()) => {
+                parts.push(format!("{code};5;{idx}"));
+            }
+            [code @ ("38" | "48"), "2", _, r, g, b] | [code @ ("38" | "48"), "2", r, g, b]
+                if [r, g, b]
+                    .iter()
+                    .all(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit())) =>
+            {
+                parts.push(format!("{code};2;{r};{g};{b}"));
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(";"))
+    }
+}
+
 fn parse_ansi_preview(raw_ansi: &str) -> Text<'static> {
-    match raw_ansi.into_text() {
+    let cleaned = sanitize_preview_ansi(raw_ansi);
+    match cleaned.into_text() {
         Ok(text) => text,
         Err(_) => {
-            let lines: Vec<Line<'static>> = strip_ansi_lines(raw_ansi)
+            let lines: Vec<Line<'static>> = strip_ansi_lines(&cleaned)
                 .into_iter()
                 .map(Line::from)
                 .collect();

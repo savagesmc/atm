@@ -1762,3 +1762,63 @@ fn render_smoke_test_wrapped_preview_wrapped_composer_and_image_chips() {
     assert_eq!(removed.filename, "screenshot.png");
     assert!(app.composer_attachments.is_empty());
 }
+
+#[test]
+fn sanitize_preview_ansi_strips_non_sgr_escapes_control_bytes_and_variation_selectors() {
+    let raw = "\x1b[32mOK\x1b[0m \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \x1b[20C\r\x07\u{26A0}\u{FE0F} Gemini 4 Neon · high";
+    let cleaned = render::sanitize_preview_ansi(raw);
+
+    assert!(cleaned.contains("\x1b[32mOK\x1b[0m"));
+    assert!(cleaned.contains("link"));
+    assert!(cleaned.contains("Gemini 4 Neon · high"));
+    assert!(!cleaned.contains("https://example.com"));
+    assert!(!cleaned.contains("\x1b]"));
+    assert!(!cleaned.contains("\x1b[20C"));
+    assert!(!cleaned.contains('\r'));
+    assert!(!cleaned.contains('\x07'));
+
+    let colon_cleaned = render::sanitize_preview_ansi(
+        "\x1b[4:3m\x1b[38:2::140:150:160mstatus\x1b[0m \x1b[48:5:236mbg\x1b[0m",
+    );
+    assert_eq!(
+        colon_cleaned,
+        "\x1b[38;2;140;150;160mstatus\x1b[0m \x1b[48;5;236mbg\x1b[0m"
+    );
+
+    // Also verify colon-separated SGR sequences and variation selectors never leak raw
+    // control bytes or overflow preview cells when drawn in a TestBackend.
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(format!(
+        "{raw}\n\x1b[4:3m\x1b[38:2::140:150:160mstatus \u{2699}\u{FE0F} Gemini 4 Neon · high\x1b[0m"
+    ));
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render sanitized preview");
+
+    for line in &app.preview_plain_lines {
+        assert!(
+            !line.chars().any(|c| c.is_control() || c == '\u{FE0F}'),
+            "found control or variation selector in rendered preview line: {line:?}"
+        );
+        assert!(
+            !line.contains("4:3m") && !line.contains("38:2"),
+            "leaked raw colon SGR into preview line: {line:?}"
+        );
+    }
+
+    // Confirm no cell in the left Agents pane (x == 0) was overwritten with preview text.
+    let buf = terminal.backend().buffer();
+    for y in app.layout.roster_area.y..app.layout.roster_area.bottom() {
+        let sym = buf[(0, y)].symbol();
+        assert!(
+            matches!(sym, "┌" | "│" | "└"),
+            "unexpected symbol at left border (0, {y}): {sym:?}"
+        );
+    }
+}

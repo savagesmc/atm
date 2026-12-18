@@ -448,6 +448,7 @@ fn handle_command(
             false
         }
         UiCommand::ForceRefresh => {
+            let _ = terminal.clear();
             supervisor.refresh_now();
             app.set_toast("Refreshing all hosts...", false, Instant::now());
             false
