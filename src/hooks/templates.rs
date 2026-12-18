@@ -9,6 +9,7 @@ pub const HOOK_COMMAND_MARKER: &str = "# atm-hook";
 pub const STANDALONE_FILE_MARKER: &str = "// atm-managed-hook";
 pub const HERMES_BEGIN_MARKER: &str = "# BEGIN atm-managed-hooks";
 pub const HERMES_END_MARKER: &str = "# END atm-managed-hooks";
+pub const AGY_HOOK_NAME: &str = "atm-status";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[error("unknown agent '{0}' (expected one of: claude, codex, opencode, pi, hermes, agy)")]
@@ -112,6 +113,12 @@ pub fn hook_command(agent: HookAgent, state: &str, detail: &str) -> String {
     let escaped_agent = escape_double_quoted_shell(agent.as_str());
     let escaped_state = escape_double_quoted_shell(state);
     let escaped_detail = escape_double_quoted_shell(detail);
+
+    if agent == HookAgent::Agy {
+        return format!(
+            r#"([ -n "${{TMUX_PANE:-}}" ] && tmux set-option -p -t "$TMUX_PANE" @atm_agent "{escaped_agent}" \; set-option -p -t "$TMUX_PANE" @atm_state "{escaped_state}" \; set-option -p -t "$TMUX_PANE" @atm_ts "$(date +%s)" \; set-option -p -t "$TMUX_PANE" @atm_detail "{escaped_detail}" 2>/dev/null || true); printf '{{}}\n' {HOOK_COMMAND_MARKER}"#
+        );
+    }
 
     format!(
         r#"[ -n "${{TMUX_PANE:-}}" ] && tmux set-option -p -t "$TMUX_PANE" @atm_agent "{escaped_agent}" \; set-option -p -t "$TMUX_PANE" @atm_state "{escaped_state}" \; set-option -p -t "$TMUX_PANE" @atm_ts "$(date +%s)" \; set-option -p -t "$TMUX_PANE" @atm_detail "{escaped_detail}" 2>/dev/null || true {HOOK_COMMAND_MARKER}"#
@@ -441,45 +448,77 @@ pub fn merge_json_hooks(
         .as_object_mut()
         .expect("root JSON value verified as object");
 
-    let removed_any_in_hooks = strip_atm_json_hooks(root_map, agent)?;
+    if agent == HookAgent::Agy {
+        // Strip both the named Agy hook entry and any legacy Claude-style `hooks` block.
+        let removed_named = strip_atm_agy_named_hooks(root_map);
+        let removed_legacy = strip_atm_json_hooks(root_map, agent)?;
+        if removed_legacy
+            && root_map
+                .get("hooks")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+        {
+            root_map.remove("hooks");
+        }
 
-    if !uninstall {
-        let hooks_entry = root_map
-            .entry("hooks".to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        let hooks_map = hooks_entry.as_object_mut().with_context(|| {
-            format!(
-                "expected 'hooks' to be a JSON object in {} config",
-                agent.as_str()
-            )
-        })?;
+        if !uninstall {
+            let mut hook_spec = Map::new();
+            for (event_name, command) in desired_events {
+                hook_spec.insert(
+                    event_name.to_string(),
+                    json!([
+                        {
+                            "type": "command",
+                            "command": command,
+                        }
+                    ]),
+                );
+            }
+            root_map.insert(AGY_HOOK_NAME.to_string(), Value::Object(hook_spec));
+        } else if !removed_named && !removed_legacy {
+            return Ok(None);
+        }
+    } else {
+        let removed_any_in_hooks = strip_atm_json_hooks(root_map, agent)?;
 
-        for (event_name, command) in desired_events {
-            let event_entry = hooks_map
-                .entry(event_name.to_string())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            let event_array = event_entry.as_array_mut().with_context(|| {
+        if !uninstall {
+            let hooks_entry = root_map
+                .entry("hooks".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let hooks_map = hooks_entry.as_object_mut().with_context(|| {
                 format!(
-                    "expected 'hooks.{event_name}' to be a JSON array in {} config",
+                    "expected 'hooks' to be a JSON object in {} config",
                     agent.as_str()
                 )
             })?;
-            event_array.push(json!({
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": command,
-                    }
-                ]
-            }));
-        }
-    } else if removed_any_in_hooks {
-        let hooks_is_empty = root_map
-            .get("hooks")
-            .and_then(Value::as_object)
-            .is_some_and(Map::is_empty);
-        if hooks_is_empty {
-            root_map.remove("hooks");
+
+            for (event_name, command) in desired_events {
+                let event_entry = hooks_map
+                    .entry(event_name.to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                let event_array = event_entry.as_array_mut().with_context(|| {
+                    format!(
+                        "expected 'hooks.{event_name}' to be a JSON array in {} config",
+                        agent.as_str()
+                    )
+                })?;
+                event_array.push(json!({
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": command,
+                        }
+                    ]
+                }));
+            }
+        } else if removed_any_in_hooks {
+            let hooks_is_empty = root_map
+                .get("hooks")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty);
+            if hooks_is_empty {
+                root_map.remove("hooks");
+            }
         }
     }
 
@@ -687,6 +726,52 @@ fn hermes_hook_events() -> Vec<(&'static str, String)> {
         ),
         ("on_session_end", clear_hook_command()),
     ]
+}
+
+fn strip_atm_agy_named_hooks(root_map: &mut Map<String, Value>) -> bool {
+    let mut removed_any = false;
+    let mut emptied_groups: Vec<String> = Vec::new();
+
+    for (group_name, group_val) in root_map.iter_mut() {
+        let Some(group_map) = group_val.as_object_mut() else {
+            continue;
+        };
+
+        let mut removed_in_group = false;
+        let mut emptied_events: Vec<String> = Vec::new();
+
+        for (event_name, event_val) in group_map.iter_mut() {
+            let Some(entries) = event_val.as_array_mut() else {
+                continue;
+            };
+
+            let before = entries.len();
+            entries.retain(|entry| !is_direct_atm_hook_object(entry));
+            if entries.len() < before {
+                removed_in_group = true;
+                if entries.is_empty() {
+                    emptied_events.push(event_name.clone());
+                }
+            }
+        }
+
+        for event_name in emptied_events {
+            group_map.remove(&event_name);
+        }
+
+        if removed_in_group {
+            removed_any = true;
+            if group_map.is_empty() {
+                emptied_groups.push(group_name.clone());
+            }
+        }
+    }
+
+    for group_name in emptied_groups {
+        root_map.remove(&group_name);
+    }
+
+    removed_any
 }
 
 fn strip_atm_json_hooks(root_map: &mut Map<String, Value>, agent: HookAgent) -> Result<bool> {

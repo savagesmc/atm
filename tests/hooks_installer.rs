@@ -91,7 +91,6 @@ fn claude_codex_agy_json_round_trip_merge_idempotent_and_uninstall() {
                 "SessionEnd",
             ],
         ),
-        (HookAgent::Agy, vec!["PreInvocation", "Stop"]),
     ];
 
     for (agent, expected_events) in cases {
@@ -212,6 +211,75 @@ fn claude_codex_agy_json_round_trip_merge_idempotent_and_uninstall() {
             "{agent}: second uninstall must be Unchanged"
         );
     }
+
+    // Agy uses top-level named hooks with flat handler arrays for PreInvocation/Stop.
+    let existing_agy = serde_json::json!({
+        "user-reminder": {
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": "./scripts/reminder.sh"
+                }
+            ]
+        },
+        "hooks": {
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "echo legacy # atm-hook"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    let existing_agy_str = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&existing_agy).expect("serialize agy")
+    );
+    let merged_agy = merge_json_hooks(Some(&existing_agy_str), HookAgent::Agy, false)
+        .expect("merge agy")
+        .expect("merged agy output");
+    let merged_agy_json: Value = serde_json::from_str(&merged_agy).expect("valid agy json");
+
+    assert_eq!(
+        merged_agy_json["user-reminder"]["PreInvocation"][0]["command"], "./scripts/reminder.sh",
+        "existing named agy hook must be preserved"
+    );
+    assert!(
+        merged_agy_json.get("hooks").is_none(),
+        "legacy Claude-style 'hooks' wrapper must be migrated away"
+    );
+    let atm_hook = merged_agy_json["atm-status"]
+        .as_object()
+        .expect("atm-status named hook object");
+    assert_eq!(atm_hook["PreInvocation"][0]["type"], "command");
+    assert!(atm_hook["PreInvocation"][0]["command"]
+        .as_str()
+        .expect("agy cmd")
+        .contains("printf '{}\\n'"));
+    assert_eq!(atm_hook["Stop"][0]["type"], "command");
+
+    // Idempotent re-install
+    assert!(
+        merge_json_hooks(Some(&merged_agy), HookAgent::Agy, false)
+            .expect("second agy install")
+            .is_none(),
+        "agy re-install must be unchanged"
+    );
+
+    // Uninstall removes atm-status and preserves user-reminder
+    let uninstalled_agy = merge_json_hooks(Some(&merged_agy), HookAgent::Agy, true)
+        .expect("agy uninstall")
+        .expect("uninstalled agy output");
+    let restored_agy: Value = serde_json::from_str(&uninstalled_agy).expect("valid restored agy");
+    assert!(restored_agy.get("atm-status").is_none());
+    assert_eq!(
+        restored_agy["user-reminder"]["PreInvocation"][0]["command"],
+        "./scripts/reminder.sh"
+    );
 }
 
 #[test]
@@ -220,7 +288,9 @@ fn agy_hooks_explicitly_omit_pre_tool_use() {
         .expect("agy hooks")
         .expect("agy output");
     let parsed: Value = serde_json::from_str(&rendered).expect("valid json");
-    let hooks = parsed["hooks"].as_object().expect("hooks object");
+    let hooks = parsed["atm-status"]
+        .as_object()
+        .expect("atm-status named hook object");
 
     assert!(hooks.contains_key("PreInvocation"));
     assert!(hooks.contains_key("Stop"));
