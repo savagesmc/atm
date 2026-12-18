@@ -1506,6 +1506,54 @@ fn wrap_composer_lines_wraps_unicode_and_tracks_cursor_across_wrapped_rows() {
         (w_cjk_end.cursor_visual_row, w_cjk_end.cursor_visual_col),
         (1, 3)
     );
+
+    // Space right at the right edge must not yank the preceding word to row 1
+    // or leave a stray leading space on row 1, and cursor must advance to (1, 0).
+    let exact_edge = vec!["hello test".to_string()];
+    let w_edge = render::wrap_composer_lines(&exact_edge, 10, 0, 10);
+    assert_eq!(w_edge.visual_lines, vec!["hello test", ""]);
+    assert_eq!((w_edge.cursor_visual_row, w_edge.cursor_visual_col), (1, 0));
+
+    let edge_space = vec!["hello test ".to_string()];
+    let w_space = render::wrap_composer_lines(&edge_space, 10, 0, 11);
+    assert_eq!(w_space.visual_lines, vec!["hello test", ""]);
+    assert_eq!(
+        (w_space.cursor_visual_row, w_space.cursor_visual_col),
+        (1, 0)
+    );
+
+    let edge_next = vec!["hello test x".to_string()];
+    let w_next = render::wrap_composer_lines(&edge_next, 10, 0, 12);
+    assert_eq!(w_next.visual_lines, vec!["hello test", "x"]);
+    assert_eq!((w_next.cursor_visual_row, w_next.cursor_visual_col), (1, 1));
+
+    // Long word after a short prefix wraps cleanly at the earlier space instead of chopping mid-word.
+    let long_word = vec!["hi supercalifragilistic".to_string()];
+    let w_long = render::wrap_composer_lines(&long_word, 20, 0, 23);
+    assert_eq!(w_long.visual_lines, vec!["hi ", "supercalifragilistic", ""]);
+    assert_eq!((w_long.cursor_visual_row, w_long.cursor_visual_col), (2, 0));
+}
+
+#[test]
+fn wrap_styled_text_reflows_displayed_user_prompts_with_hanging_indent() {
+    use ratatui::text::{Line, Text};
+
+    let prompt_block = Text::from(vec![
+        Line::from(
+            "❯ Can you commit this boxed table fix and also check why the user prompt display in the session preview wraps oddly",
+        ),
+        Line::from("  when the prompt is longer than the preview width?"),
+    ]);
+    let wrapped = render::wrap_styled_text(prompt_block, 70);
+    assert!(wrapped.plain_lines.len() >= 3);
+    assert!(wrapped.plain_lines[0].starts_with("❯ "));
+    for row in &wrapped.plain_lines[1..] {
+        assert!(
+            row.starts_with("  "),
+            "expected 2-space hanging indent: {row:?}"
+        );
+    }
+    assert!(wrapped.soft_wrapped[1..].iter().all(|&s| s));
 }
 
 #[test]

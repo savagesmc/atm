@@ -1243,7 +1243,14 @@ fn wrap_non_table_lines(prepared: Vec<PreparedLine>, max_width: usize, out: &mut
         }
 
         let hanging_indent = if max_width >= 12 {
-            let raw_indent = line.bullet_hanging_indent.unwrap_or(line.leading_spaces);
+            let trimmed = line.plain.trim_start_matches(' ');
+            let raw_indent = line.bullet_hanging_indent.unwrap_or_else(|| {
+                if trimmed.starts_with("│ ") && !trimmed.ends_with('│') {
+                    line.leading_spaces + 2
+                } else {
+                    line.leading_spaces
+                }
+            });
             let capped = raw_indent.min(max_width / 3);
             if capped < max_width.saturating_sub(4) {
                 capped
@@ -1367,7 +1374,7 @@ fn prepare_line(logical_line: Line<'static>) -> PreparedLine {
 }
 
 fn detect_bullet_hanging_indent(leading_spaces: usize, trimmed: &str) -> Option<usize> {
-    for marker in ["- ", "* ", "• ", "◦ ", "▪ "] {
+    for marker in ["- ", "* ", "• ", "◦ ", "▪ ", "❯ ", "> "] {
         if let Some(rest) = trimmed.strip_prefix(marker) {
             if !rest.is_empty() {
                 return Some(leading_spaces + marker.width());
@@ -1551,15 +1558,13 @@ fn is_reflowable_common(line: &PreparedLine) -> bool {
         return false;
     }
 
-    // Diff headers, headings, code fences, blockquotes, comments, shell prompts
+    // Diff headers, headings, code fences, comments, shell prompts
     if is_diff_header(trimmed)
         || is_markdown_heading(trimmed)
         || trimmed.starts_with("```")
         || trimmed.starts_with("~~~")
         || trimmed.starts_with("$ ")
         || trimmed.starts_with("% ")
-        || trimmed.starts_with("❯ ")
-        || trimmed.starts_with("> ")
         || trimmed.starts_with("//")
         || trimmed.starts_with("/*")
     {
@@ -1949,9 +1954,22 @@ pub fn wrap_composer_lines(
                 continue;
             }
 
-            if let Some(split_idx) =
-                find_word_wrap_split(&buf, (max_width / 2).max(1), |g| g.is_space, |g| g.width)
-            {
+            // A space right at the right margin completes the current row
+            // without yanking the preceding word onto the next row or leaving
+            // a stray leading space at column 0 of the continuation row.
+            if glyph.is_space {
+                buf.push(ComposerGlyph {
+                    text: String::new(),
+                    width: 0,
+                    char_idx: glyph.char_idx,
+                    is_space: true,
+                });
+                segments.push(std::mem::take(&mut buf));
+                cur_width = 0;
+                continue;
+            }
+
+            if let Some(split_idx) = find_word_wrap_split(&buf, 1, |g| g.is_space, |g| g.width) {
                 let remainder = buf.split_off(split_idx);
                 segments.push(std::mem::take(&mut buf));
                 buf = remainder;
@@ -1986,6 +2004,7 @@ pub fn wrap_composer_lines(
             let clamped_col = cursor_col.min(char_count);
             for (seg_idx, seg) in segments.iter().enumerate() {
                 let seg_end = seg.last().map(|g| g.char_idx + 1).unwrap_or(0);
+                let seg_width: usize = seg.iter().map(|g| g.width).sum();
                 if clamped_col < seg_end {
                     cursor_visual_row = base_visual_row + seg_idx;
                     cursor_visual_col = seg
@@ -1996,8 +2015,16 @@ pub fn wrap_composer_lines(
                     break;
                 }
                 if seg_idx + 1 == segments.len() {
-                    cursor_visual_row = base_visual_row + seg_idx;
-                    cursor_visual_col = seg.iter().map(|g| g.width).sum();
+                    if seg_width >= max_width
+                        || seg.last().is_some_and(|g| g.is_space && g.width == 0)
+                    {
+                        visual_lines.push(String::new());
+                        cursor_visual_row = base_visual_row + segments.len();
+                        cursor_visual_col = 0;
+                    } else {
+                        cursor_visual_row = base_visual_row + seg_idx;
+                        cursor_visual_col = seg_width;
+                    }
                     break;
                 }
             }
