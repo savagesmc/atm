@@ -32,6 +32,20 @@ const COLOR_MODAL_BG: Color = Color::Rgb(22, 27, 37);
 const COLOR_PREVIEW_SEL_BG: Color = Color::Rgb(58, 92, 148);
 const COLOR_PREVIEW_SEL_FG: Color = Color::Rgb(248, 250, 252);
 
+#[derive(Debug, Clone)]
+pub struct WrappedPreview {
+    pub lines: Vec<Line<'static>>,
+    pub plain_lines: Vec<String>,
+    pub soft_wrapped: Vec<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedComposer {
+    pub visual_lines: Vec<String>,
+    pub cursor_visual_row: usize,
+    pub cursor_visual_col: usize,
+}
+
 pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
     let area = frame.area();
     if area.width < 4 || area.height < 4 {
@@ -39,7 +53,17 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
     }
 
     let bottom_height = if state.mode == InputMode::Compose {
-        5
+        let inner_width = area.width.saturating_sub(2) as usize;
+        let wrapped = wrap_composer_lines(
+            &state.composer_lines,
+            inner_width,
+            state.composer_row,
+            state.composer_col,
+        );
+        let text_rows = wrapped.visual_lines.len().clamp(3, 7) as u16;
+        let desired_outer = text_rows + 2;
+        let max_composer_outer = area.height.saturating_sub(2 + 5).max(3);
+        desired_outer.min(max_composer_outer)
     } else {
         1
     };
@@ -450,6 +474,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
         state.layout.preview_inner = block.inner(area);
         state.layout.preview_scroll_y = 0;
         state.preview_plain_lines.clear();
+        state.preview_soft_wrapped.clear();
         let empty = Paragraph::new(Line::from(Span::styled(
             "Select an agent pane to view live terminal output.",
             Style::default().fg(COLOR_MUTED),
@@ -536,7 +561,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
     }
 
     let inner = block.inner(area);
-    let mut preview_text = match pane.raw.captured_ansi.as_deref() {
+    let raw_preview_text = match pane.raw.captured_ansi.as_deref() {
         Some(raw_ansi) if !raw_ansi.is_empty() => parse_ansi_preview(raw_ansi),
         _ => Text::from(Line::from(Span::styled(
             "(waiting for pane capture...)",
@@ -544,17 +569,10 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
         ))),
     };
 
-    state.preview_plain_lines = preview_text
-        .lines
-        .iter()
-        .map(|line| {
-            let mut plain = String::new();
-            for span in &line.spans {
-                plain.push_str(&span.content);
-            }
-            plain
-        })
-        .collect();
+    let wrapped = wrap_styled_text(raw_preview_text, inner.width as usize);
+    state.preview_plain_lines = wrapped.plain_lines;
+    state.preview_soft_wrapped = wrapped.soft_wrapped;
+    let mut preview_text = Text::from(wrapped.lines);
 
     let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner.height);
@@ -628,6 +646,7 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
     let title = format!(
         " Send prompt to {target_label} - Enter/Ctrl+S send, Alt+Enter newline, Esc cancel "
     );
+
     let block = Block::default()
         .title(Span::styled(
             title,
@@ -639,49 +658,43 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
         .border_style(Style::default().fg(COLOR_ACCENT));
 
     let inner = block.inner(area);
-    let visible_rows = inner.height.max(1) as usize;
-    let row_scroll = if state.composer_row >= visible_rows {
-        state.composer_row - visible_rows + 1
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let text_area = inner;
+
+    let wrapped = wrap_composer_lines(
+        &state.composer_lines,
+        text_area.width as usize,
+        state.composer_row,
+        state.composer_col,
+    );
+
+    let visible_rows = text_area.height.max(1) as usize;
+    let row_scroll = if wrapped.cursor_visual_row >= visible_rows {
+        wrapped.cursor_visual_row - visible_rows + 1
     } else {
         0
     };
 
-    let current_line = state
-        .composer_lines
-        .get(state.composer_row)
-        .map(String::as_str)
-        .unwrap_or("");
-    let prefix: String = current_line.chars().take(state.composer_col).collect();
-    let prefix_width = prefix.width();
-    let visible_cols = inner.width.max(1) as usize;
-    let col_scroll = if prefix_width >= visible_cols {
-        prefix_width - visible_cols + 1
-    } else {
-        0
-    };
-    let col_scroll_u16 = col_scroll.min(u16::MAX as usize) as u16;
-
-    let lines: Vec<Line<'_>> = state
-        .composer_lines
+    let lines: Vec<Line<'_>> = wrapped
+        .visual_lines
         .iter()
         .skip(row_scroll)
         .take(visible_rows)
         .map(|line| Line::from(Span::styled(line.as_str(), Style::default().fg(COLOR_TEXT))))
         .collect();
 
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .scroll((0, col_scroll_u16)),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines), text_area);
 
-    if inner.width > 0 && inner.height > 0 {
-        let cursor_col =
-            (prefix_width.saturating_sub(col_scroll) as u16).min(inner.width.saturating_sub(1));
-        let cursor_row = (state.composer_row.saturating_sub(row_scroll) as u16)
-            .min(inner.height.saturating_sub(1));
-        frame.set_cursor_position((inner.x + cursor_col, inner.y + cursor_row));
+    if text_area.width > 0 && text_area.height > 0 {
+        let cursor_col = (wrapped.cursor_visual_col as u16).min(text_area.width.saturating_sub(1));
+        let cursor_row = (wrapped.cursor_visual_row.saturating_sub(row_scroll) as u16)
+            .min(text_area.height.saturating_sub(1));
+        frame.set_cursor_position((text_area.x + cursor_col, text_area.y + cursor_row));
     }
 }
 
@@ -800,7 +813,6 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
             "Select & auto-copy text (y re-copy, Esc clear)",
         ),
         help_row("m", "Toggle mouse capture on/off (native terminal select)"),
-        help_row("Cmd+V / Right-click", "Paste clipboard into composer"),
         Line::from(""),
         Line::from(Span::styled(
             "Safe Pane Actions",
@@ -863,6 +875,360 @@ fn centered_rect(max_width: u16, max_height: u16, area: Rect) -> Rect {
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect::new(x, y, width, height)
+}
+
+/// Wraps ANSI-styled preview `Text` to `max_width` visual cells while preserving exact
+/// span styles, expanding tabs to spaces, and recording soft-wrap continuations so text
+/// selection rejoins wrapped lines cleanly.
+pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview {
+    if max_width == 0 {
+        let plain_lines: Vec<String> = text.lines.iter().map(plain_text_of_line).collect();
+        let soft_wrapped = vec![false; text.lines.len()];
+        return WrappedPreview {
+            lines: text.lines,
+            plain_lines,
+            soft_wrapped,
+        };
+    }
+
+    let mut out_lines: Vec<Line<'static>> = Vec::with_capacity(text.lines.len());
+    let mut out_plain: Vec<String> = Vec::with_capacity(text.lines.len());
+    let mut out_soft: Vec<bool> = Vec::with_capacity(text.lines.len());
+
+    for logical_line in text.lines {
+        let line_style = logical_line.style;
+        let mut cells: Vec<(char, Style, usize)> = Vec::new();
+        let mut cur_width = 0usize;
+        let mut is_continuation = false;
+        let mut had_any_char = false;
+
+        for span in logical_line.spans {
+            let eff_style = line_style.patch(span.style);
+            for ch in span.content.chars() {
+                if ch == '\t' {
+                    had_any_char = true;
+                    let spaces = 8 - (cur_width % 8);
+                    for _ in 0..spaces {
+                        push_styled_cell(
+                            ' ',
+                            eff_style,
+                            1,
+                            max_width,
+                            &mut cells,
+                            &mut cur_width,
+                            &mut is_continuation,
+                            &mut out_lines,
+                            &mut out_plain,
+                            &mut out_soft,
+                        );
+                    }
+                    continue;
+                }
+                had_any_char = true;
+                let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+                push_styled_cell(
+                    ch,
+                    eff_style,
+                    w,
+                    max_width,
+                    &mut cells,
+                    &mut cur_width,
+                    &mut is_continuation,
+                    &mut out_lines,
+                    &mut out_plain,
+                    &mut out_soft,
+                );
+            }
+        }
+
+        if !had_any_char {
+            out_lines.push(Line::default().style(line_style));
+            out_plain.push(String::new());
+            out_soft.push(false);
+        } else if !cells.is_empty() {
+            let (vis_line, plain) = build_styled_line(&cells);
+            out_lines.push(vis_line);
+            out_plain.push(plain);
+            out_soft.push(is_continuation);
+        }
+    }
+
+    WrappedPreview {
+        lines: out_lines,
+        plain_lines: out_plain,
+        soft_wrapped: out_soft,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_styled_cell(
+    ch: char,
+    style: Style,
+    ch_width: usize,
+    max_width: usize,
+    cells: &mut Vec<(char, Style, usize)>,
+    cur_width: &mut usize,
+    is_continuation: &mut bool,
+    out_lines: &mut Vec<Line<'static>>,
+    out_plain: &mut Vec<String>,
+    out_soft: &mut Vec<bool>,
+) {
+    if ch_width == 0 {
+        cells.push((ch, style, 0));
+        return;
+    }
+
+    if *cur_width + ch_width <= max_width || cells.is_empty() {
+        cells.push((ch, style, ch_width));
+        *cur_width += ch_width;
+        return;
+    }
+
+    if let Some(split_idx) = find_word_wrap_split(cells, max_width, |c| c.0 == ' ', |c| c.2) {
+        let remainder = cells.split_off(split_idx);
+        let (vis_line, plain) = build_styled_line(cells);
+        out_lines.push(vis_line);
+        out_plain.push(plain);
+        out_soft.push(*is_continuation);
+        *is_continuation = true;
+
+        *cells = remainder;
+        *cur_width = cells.iter().map(|c| c.2).sum();
+
+        if !cells.is_empty() && *cur_width + ch_width > max_width {
+            let (vis_line, plain) = build_styled_line(cells);
+            out_lines.push(vis_line);
+            out_plain.push(plain);
+            out_soft.push(*is_continuation);
+            cells.clear();
+            *cur_width = 0;
+        }
+    } else {
+        let (vis_line, plain) = build_styled_line(cells);
+        out_lines.push(vis_line);
+        out_plain.push(plain);
+        out_soft.push(*is_continuation);
+        *is_continuation = true;
+        cells.clear();
+        *cur_width = 0;
+    }
+
+    cells.push((ch, style, ch_width));
+    *cur_width += ch_width;
+}
+
+fn find_word_wrap_split<T, FSpace, FWidth>(
+    items: &[T],
+    max_width: usize,
+    is_space: FSpace,
+    width_of: FWidth,
+) -> Option<usize>
+where
+    FSpace: Fn(&T) -> bool,
+    FWidth: Fn(&T) -> usize,
+{
+    if items.last().is_some_and(&is_space) {
+        return None;
+    }
+
+    let min_prefix = (max_width / 2).max(1);
+    let mut prefix_width = 0usize;
+    let mut best_split: Option<usize> = None;
+
+    for (idx, item) in items.iter().enumerate() {
+        prefix_width += width_of(item);
+        if is_space(item) && idx + 1 < items.len() && prefix_width >= min_prefix {
+            let mut split = idx + 1;
+            while split < items.len() && width_of(&items[split]) == 0 {
+                split += 1;
+            }
+            if split < items.len() {
+                best_split = Some(split);
+            }
+        }
+    }
+
+    best_split
+}
+
+fn build_styled_line(cells: &[(char, Style, usize)]) -> (Line<'static>, String) {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut plain = String::with_capacity(cells.len());
+    let mut buf = String::new();
+    let mut active_style: Option<Style> = None;
+
+    for &(ch, style, _) in cells {
+        plain.push(ch);
+        if let Some(prev_style) = active_style {
+            if prev_style != style && !buf.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut buf), prev_style));
+            }
+        }
+        active_style = Some(style);
+        buf.push(ch);
+    }
+
+    if !buf.is_empty() {
+        spans.push(Span::styled(buf, active_style.unwrap_or_default()));
+    }
+
+    (Line::from(spans), plain)
+}
+
+fn plain_text_of_line(line: &Line<'_>) -> String {
+    let mut plain = String::new();
+    for span in &line.spans {
+        plain.push_str(&span.content);
+    }
+    plain
+}
+
+#[derive(Debug, Clone)]
+struct ComposerGlyph {
+    text: String,
+    width: usize,
+    char_idx: usize,
+    is_space: bool,
+}
+
+/// Wraps logical composer lines at `max_width` display columns and maps the logical
+/// `(cursor_row, cursor_col)` char position to `(cursor_visual_row, cursor_visual_col)`.
+pub fn wrap_composer_lines(
+    lines: &[String],
+    max_width: usize,
+    cursor_row: usize,
+    cursor_col: usize,
+) -> WrappedComposer {
+    if lines.is_empty() {
+        return WrappedComposer {
+            visual_lines: vec![String::new()],
+            cursor_visual_row: 0,
+            cursor_visual_col: 0,
+        };
+    }
+
+    let target_row = cursor_row.min(lines.len() - 1);
+
+    if max_width == 0 {
+        let visual_lines: Vec<String> = lines.iter().map(|l| l.replace('\t', "    ")).collect();
+        let cursor_visual_col = lines[target_row]
+            .chars()
+            .take(cursor_col)
+            .map(|ch| {
+                if ch == '\t' {
+                    4
+                } else {
+                    UnicodeWidthChar::width(ch).unwrap_or(0)
+                }
+            })
+            .sum();
+        return WrappedComposer {
+            visual_lines,
+            cursor_visual_row: target_row,
+            cursor_visual_col,
+        };
+    }
+
+    let tab_spaces = 4.min(max_width).max(1);
+    let mut visual_lines = Vec::with_capacity(lines.len());
+    let mut cursor_visual_row = 0usize;
+    let mut cursor_visual_col = 0usize;
+
+    for (row_idx, logical_line) in lines.iter().enumerate() {
+        let mut segments: Vec<Vec<ComposerGlyph>> = Vec::new();
+        let mut buf: Vec<ComposerGlyph> = Vec::new();
+        let mut cur_width = 0usize;
+        let mut char_count = 0usize;
+
+        for (char_idx, ch) in logical_line.chars().enumerate() {
+            char_count = char_idx + 1;
+            let glyph = if ch == '\t' {
+                ComposerGlyph {
+                    text: " ".repeat(tab_spaces),
+                    width: tab_spaces,
+                    char_idx,
+                    is_space: true,
+                }
+            } else {
+                ComposerGlyph {
+                    text: ch.to_string(),
+                    width: UnicodeWidthChar::width(ch).unwrap_or(0),
+                    char_idx,
+                    is_space: ch == ' ',
+                }
+            };
+
+            if glyph.width == 0 {
+                buf.push(glyph);
+                continue;
+            }
+
+            if cur_width + glyph.width <= max_width || buf.is_empty() {
+                cur_width += glyph.width;
+                buf.push(glyph);
+                continue;
+            }
+
+            if let Some(split_idx) =
+                find_word_wrap_split(&buf, max_width, |g| g.is_space, |g| g.width)
+            {
+                let remainder = buf.split_off(split_idx);
+                segments.push(std::mem::take(&mut buf));
+                buf = remainder;
+                cur_width = buf.iter().map(|g| g.width).sum();
+                if !buf.is_empty() && cur_width + glyph.width > max_width {
+                    segments.push(std::mem::take(&mut buf));
+                    cur_width = 0;
+                }
+            } else {
+                segments.push(std::mem::take(&mut buf));
+                cur_width = 0;
+            }
+
+            cur_width += glyph.width;
+            buf.push(glyph);
+        }
+
+        if segments.is_empty() || !buf.is_empty() {
+            segments.push(buf);
+        }
+
+        let base_visual_row = visual_lines.len();
+        for seg in &segments {
+            let mut rendered = String::new();
+            for g in seg {
+                rendered.push_str(&g.text);
+            }
+            visual_lines.push(rendered);
+        }
+
+        if row_idx == target_row {
+            let clamped_col = cursor_col.min(char_count);
+            for (seg_idx, seg) in segments.iter().enumerate() {
+                let seg_end = seg.last().map(|g| g.char_idx + 1).unwrap_or(0);
+                if clamped_col < seg_end {
+                    cursor_visual_row = base_visual_row + seg_idx;
+                    cursor_visual_col = seg
+                        .iter()
+                        .take_while(|g| g.char_idx < clamped_col)
+                        .map(|g| g.width)
+                        .sum();
+                    break;
+                }
+                if seg_idx + 1 == segments.len() {
+                    cursor_visual_row = base_visual_row + seg_idx;
+                    cursor_visual_col = seg.iter().map(|g| g.width).sum();
+                    break;
+                }
+            }
+        }
+    }
+
+    WrappedComposer {
+        visual_lines,
+        cursor_visual_row,
+        cursor_visual_col,
+    }
 }
 
 fn parse_ansi_preview(raw_ansi: &str) -> Text<'static> {

@@ -1120,6 +1120,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             TextPos { line: 0, col: 6 },
             TextPos { line: 0, col: 9 }
         ),
@@ -1129,6 +1130,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             TextPos { line: 0, col: 6 },
             TextPos { line: 0, col: 11 }
         ),
@@ -1137,6 +1139,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             TextPos { line: 0, col: 6 },
             TextPos { line: 0, col: 20 }
         ),
@@ -1147,6 +1150,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             TextPos { line: 1, col: 1 },
             TextPos { line: 1, col: 6 }
         ),
@@ -1155,6 +1159,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             TextPos { line: 1, col: 2 },
             TextPos { line: 1, col: 7 }
         ),
@@ -1165,6 +1170,7 @@ fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
     assert_eq!(
         extract_selected_text(
             &lines,
+            &[],
             TextPos { line: 2, col: 3 },
             TextPos { line: 0, col: 6 }
         ),
@@ -1357,4 +1363,108 @@ fn composer_insert_str_normalizes_newlines_unicode_and_strips_control_chars() {
         "start café\n[201~line2\n日本語\tok end"
     );
     assert_eq!((app.composer_row, app.composer_col), (2, 7));
+}
+
+#[test]
+fn wrap_styled_text_preserves_styles_marks_soft_wraps_and_rejoins_selection() {
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::{Line, Span, Text};
+
+    let green = Style::default().fg(Color::Green);
+    let bold_red = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
+
+    let text = Text::from(vec![
+        Line::from(vec![
+            Span::styled("hello ", green),
+            Span::styled("world from rust", bold_red),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled("second line", green)),
+    ]);
+
+    let wrapped = render::wrap_styled_text(text, 12);
+    assert_eq!(
+        wrapped.plain_lines,
+        vec!["hello world ", "from rust", "", "second line"]
+    );
+    assert_eq!(wrapped.soft_wrapped, vec![false, true, false, false]);
+
+    // Verify styles survived wrapping across lines.
+    assert_eq!(wrapped.lines[0].spans[0].content, "hello ");
+    assert_eq!(wrapped.lines[0].spans[0].style, green);
+    assert_eq!(wrapped.lines[0].spans[1].content, "world ");
+    assert_eq!(wrapped.lines[0].spans[1].style, bold_red);
+    assert_eq!(wrapped.lines[1].spans[0].content, "from rust");
+    assert_eq!(wrapped.lines[1].spans[0].style, bold_red);
+
+    // Selecting across the soft-wrapped line rejoins without inserting a fake newline,
+    // while preserving the real empty line and real newline before "second line".
+    let selected = extract_selected_text(
+        &wrapped.plain_lines,
+        &wrapped.soft_wrapped,
+        TextPos { line: 0, col: 0 },
+        TextPos { line: 3, col: 10 },
+    );
+    assert_eq!(selected, "hello world from rust\n\nsecond line");
+
+    // Hard character-wrap for long contiguous URLs/paths also rejoins losslessly.
+    let url_text = Text::from(Line::from("https://example.com/very/long/path"));
+    let wrapped_url = render::wrap_styled_text(url_text, 10);
+    assert!(wrapped_url.plain_lines.len() >= 4);
+    assert!(!wrapped_url.soft_wrapped[0]);
+    assert!(wrapped_url.soft_wrapped[1..].iter().all(|&s| s));
+    let rejoined_url = extract_selected_text(
+        &wrapped_url.plain_lines,
+        &wrapped_url.soft_wrapped,
+        TextPos { line: 0, col: 0 },
+        TextPos {
+            line: wrapped_url.plain_lines.len() - 1,
+            col: 20,
+        },
+    );
+    assert_eq!(rejoined_url, "https://example.com/very/long/path");
+
+    // Tab expansion aligns columns and max_width=0 passes through unchanged.
+    let tab_text = Text::from(Line::from("a\tb"));
+    let wrapped_tab = render::wrap_styled_text(tab_text, 20);
+    assert_eq!(wrapped_tab.plain_lines, vec!["a       b"]);
+    assert_eq!(wrapped_tab.soft_wrapped, vec![false]);
+}
+
+#[test]
+fn wrap_composer_lines_wraps_unicode_and_tracks_cursor_across_wrapped_rows() {
+    let lines = vec!["hello world".to_string(), "a日本語z".to_string()];
+
+    // Word-wrap line 0 at width 8: ["hello ", "world"], line 1 at width 8: ["a日本語z"] (width 8).
+    let w1 = render::wrap_composer_lines(&lines, 8, 0, 5);
+    assert_eq!(w1.visual_lines, vec!["hello ", "world", "a日本語z"]);
+    assert_eq!((w1.cursor_visual_row, w1.cursor_visual_col), (0, 5));
+
+    // Cursor right at the start of the wrapped continuation segment ('w', char_idx 6).
+    let w2 = render::wrap_composer_lines(&lines, 8, 0, 6);
+    assert_eq!((w2.cursor_visual_row, w2.cursor_visual_col), (1, 0));
+
+    // Cursor at end of line 0 ('d' + 1 = char_idx 11).
+    let w3 = render::wrap_composer_lines(&lines, 8, 0, 11);
+    assert_eq!((w3.cursor_visual_row, w3.cursor_visual_col), (1, 5));
+
+    // Narrow width 5 wraps CJK wide chars cleanly: "a日本" (width 5), "語z" (width 3).
+    let w_cjk_mid = render::wrap_composer_lines(&lines[1..], 5, 0, 2);
+    assert_eq!(w_cjk_mid.visual_lines, vec!["a日本", "語z"]);
+    assert_eq!(
+        (w_cjk_mid.cursor_visual_row, w_cjk_mid.cursor_visual_col),
+        (0, 3)
+    );
+
+    let w_cjk_wrap = render::wrap_composer_lines(&lines[1..], 5, 0, 3);
+    assert_eq!(
+        (w_cjk_wrap.cursor_visual_row, w_cjk_wrap.cursor_visual_col),
+        (1, 0)
+    );
+
+    let w_cjk_end = render::wrap_composer_lines(&lines[1..], 5, 0, 5);
+    assert_eq!(
+        (w_cjk_end.cursor_visual_row, w_cjk_end.cursor_visual_col),
+        (1, 3)
+    );
 }

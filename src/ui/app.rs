@@ -132,6 +132,7 @@ pub struct AppState {
     pub preview_selection: Option<PreviewSelection>,
     pub layout: UiLayoutGeometry,
     pub preview_plain_lines: Vec<String>,
+    pub preview_soft_wrapped: Vec<bool>,
 }
 
 impl Default for AppState {
@@ -161,6 +162,7 @@ impl AppState {
             preview_selection: None,
             layout: UiLayoutGeometry::default(),
             preview_plain_lines: Vec::new(),
+            preview_soft_wrapped: Vec::new(),
         }
     }
 
@@ -487,7 +489,12 @@ impl AppState {
             return None;
         }
         let (start, end) = sel.normalized_range();
-        let extracted = extract_selected_text(&self.preview_plain_lines, start, end);
+        let extracted = extract_selected_text(
+            &self.preview_plain_lines,
+            &self.preview_soft_wrapped,
+            start,
+            end,
+        );
         if extracted.is_empty() {
             self.preview_selection = None;
             return None;
@@ -501,7 +508,12 @@ impl AppState {
             return None;
         }
         let (start, end) = sel.normalized_range();
-        let extracted = extract_selected_text(&self.preview_plain_lines, start, end);
+        let extracted = extract_selected_text(
+            &self.preview_plain_lines,
+            &self.preview_soft_wrapped,
+            start,
+            end,
+        );
         if extracted.is_empty() {
             None
         } else {
@@ -823,7 +835,12 @@ pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
     col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
 }
 
-pub fn extract_selected_text(lines: &[String], start: TextPos, end: TextPos) -> String {
+pub fn extract_selected_text(
+    lines: &[String],
+    soft_wrapped: &[bool],
+    start: TextPos,
+    end: TextPos,
+) -> String {
     if lines.is_empty() {
         return String::new();
     }
@@ -839,34 +856,50 @@ pub fn extract_selected_text(lines: &[String], start: TextPos, end: TextPos) -> 
     if start.line == end.line {
         let (mut slice, line_width) =
             slice_line_by_visual_cols(&lines[start.line], start.col, Some(end.col));
-        if end.col >= line_width {
+        let next_is_soft = soft_wrapped.get(start.line + 1).copied().unwrap_or(false);
+        if end.col >= line_width && !next_is_soft {
             slice = slice.trim_end().to_string();
         }
         return slice;
     }
 
     let last_line = end.line.min(lines.len() - 1);
-    let mut parts = Vec::with_capacity(last_line - start.line + 1);
+    let mut out = String::new();
 
-    let (first_slice, _) = slice_line_by_visual_cols(&lines[start.line], start.col, None);
-    parts.push(first_slice.trim_end().to_string());
+    for idx in start.line..=last_line {
+        let next_is_soft = idx < last_line && soft_wrapped.get(idx + 1).copied().unwrap_or(false);
+        let segment = if idx == start.line {
+            let (slice, _) = slice_line_by_visual_cols(&lines[idx], start.col, None);
+            if next_is_soft {
+                slice
+            } else {
+                slice.trim_end().to_string()
+            }
+        } else if idx < last_line {
+            if next_is_soft {
+                lines[idx].clone()
+            } else {
+                lines[idx].trim_end().to_string()
+            }
+        } else if end.line >= lines.len() {
+            lines[last_line].trim_end().to_string()
+        } else {
+            let (mut last_slice, line_width) =
+                slice_line_by_visual_cols(&lines[last_line], 0, Some(end.col));
+            let trailing_soft = soft_wrapped.get(last_line + 1).copied().unwrap_or(false);
+            if end.col.saturating_add(1) >= line_width && !trailing_soft {
+                last_slice = last_slice.trim_end().to_string();
+            }
+            last_slice
+        };
 
-    for line in &lines[start.line + 1..last_line] {
-        parts.push(line.trim_end().to_string());
-    }
-
-    if end.line >= lines.len() {
-        parts.push(lines[last_line].trim_end().to_string());
-    } else {
-        let (mut last_slice, line_width) =
-            slice_line_by_visual_cols(&lines[last_line], 0, Some(end.col));
-        if end.col.saturating_add(1) >= line_width {
-            last_slice = last_slice.trim_end().to_string();
+        if idx > start.line && !soft_wrapped.get(idx).copied().unwrap_or(false) {
+            out.push('\n');
         }
-        parts.push(last_slice);
+        out.push_str(&segment);
     }
 
-    parts.join("\n")
+    out
 }
 
 fn slice_line_by_visual_cols(

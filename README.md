@@ -285,12 +285,18 @@ The composer normalizes `CRLF` and `CR` line endings to `LF` and strips control 
 | `Left-drag` | Split border (Browse, Compose) | Resize the roster and preview panes horizontally (15%-75%). |
 | `Scroll wheel` | Roster (Browse) | Move pane selection up or down (acknowledges an unacknowledged `DONE` pane). |
 | `Scroll wheel` | Preview (Browse, Compose) | Scroll live preview up or down by 3 lines per tick. |
-| `Left-drag` | Preview (Browse) | Select preview text and auto-copy to the clipboard on release (OSC 52 fallback). Dragging past the top or bottom border auto-scrolls by 2 lines. |
+| `Left-drag` | Preview (Browse) | Select preview text and auto-copy to the clipboard on release (OSC 52 fallback). Soft-wrapped lines rejoin without artificial newlines. Dragging past the top or bottom border auto-scrolls by 2 lines. |
 | `Right-click` | Preview (Browse) | Re-copy the active preview text selection to the clipboard (OSC 52 fallback). |
 | `Right-click` / `Middle-click` | Anywhere (Compose) | Paste text from the system clipboard into the Prompt Composer. |
 | `Left-click` | Anywhere (Help) | Close the Help modal. |
 
 For native terminal selection, press `m` in Browse mode to toggle mouse capture off. The header displays `[mouse:off]` while capture is disabled. You can also hold `Shift` or `Option` while dragging to bypass terminal mouse capture temporarily.
+
+### Soft Wrapping
+
+- **Live preview**: Preview lines soft-wrap to the pane inner width while preserving ANSI styles and Unicode display widths. Tabs expand to 8-column stops. Wrapping breaks after a space in the second half of the line when possible, or at the exact cell width otherwise.
+- **Soft-wrap-aware selection copy**: Copying a preview mouse selection rejoins soft-wrapped continuation lines without inserting newlines and preserves spaces across wrap boundaries. Hard line breaks remain newlines and trim trailing padding spaces.
+- **Prompt Composer**: Composer lines soft-wrap to the input width using the same word-boundary rule and expand tabs to 4 spaces. The input area expands from 3 to 7 visual text rows and scrolls vertically with the cursor.
 
 ## Optional Hook Installation
 
