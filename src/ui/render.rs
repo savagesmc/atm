@@ -8,12 +8,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::detector::parsers::strip_ansi_lines;
 use crate::model::{AgentState, DetectionSource, HostHealth, TrackedPane};
 use crate::supervisor::HostInfo;
-use crate::ui::app::{AppState, FilterMode, InputMode};
+use crate::ui::app::{AppState, DragState, FilterMode, InputMode, TextPos};
 
 // Intentional high-contrast terminal palette.
 const COLOR_WAIT: Color = Color::Rgb(245, 178, 66);
@@ -29,6 +29,8 @@ const COLOR_BORDER_FOCUS: Color = Color::Rgb(86, 182, 242);
 const COLOR_SELECTED_BG: Color = Color::Rgb(34, 42, 56);
 const COLOR_HEADER_BG: Color = Color::Rgb(20, 25, 34);
 const COLOR_MODAL_BG: Color = Color::Rgb(22, 27, 37);
+const COLOR_PREVIEW_SEL_BG: Color = Color::Rgb(58, 92, 148);
+const COLOR_PREVIEW_SEL_FG: Color = Color::Rgb(248, 250, 252);
 
 pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
     let area = frame.area();
@@ -159,12 +161,34 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect) {
         Span::styled(counts.idle.to_string(), Style::default().fg(COLOR_MUTED)),
     ];
 
-    let right_text = format!(
+    let filter_sort_text = format!(
         "filter: {} | sort: {} ",
         state.filter.label(),
         state.sort.label()
     );
-    let right_width = right_text.width() as u16;
+    let mut right_spans = Vec::new();
+    let mut right_width = filter_sort_text.width();
+    if !state.mouse_capture_enabled {
+        let mouse_badge = "[mouse:off]";
+        let sep = " | ";
+        right_width += mouse_badge.width() + sep.width();
+        right_spans.push(Span::styled(
+            mouse_badge,
+            Style::default()
+                .fg(COLOR_WAIT)
+                .bg(COLOR_HEADER_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+        right_spans.push(Span::styled(
+            sep,
+            Style::default().fg(COLOR_MUTED).bg(COLOR_HEADER_BG),
+        ));
+    }
+    right_spans.push(Span::styled(
+        filter_sort_text,
+        Style::default().fg(COLOR_MUTED).bg(COLOR_HEADER_BG),
+    ));
+    let right_width = right_width.min(u16::MAX as usize) as u16;
 
     let line2_chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -179,12 +203,9 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect) {
         line2_chunks[0],
     );
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            right_text,
-            Style::default().fg(COLOR_MUTED).bg(COLOR_HEADER_BG),
-        )))
-        .alignment(Alignment::Right)
-        .style(bg_style),
+        Paragraph::new(Line::from(right_spans))
+            .alignment(Alignment::Right)
+            .style(bg_style),
         line2_chunks[1],
     );
 }
@@ -230,23 +251,26 @@ fn host_pill_spans(host: &HostInfo) -> Vec<Span<'static>> {
 }
 
 fn render_main_split(frame: &mut Frame, state: &mut AppState, area: Rect) {
-    let left_width = if area.width <= 46 {
-        area.width / 2
-    } else {
-        let target = ((area.width as u32) * 38 / 100) as u16;
-        target.max(34).min(area.width.saturating_sub(20))
-    };
+    let min_left = 18.min(area.width / 2);
+    let max_left = area.width.saturating_sub(20).max(min_left);
+    let target = ((area.width as u32) * (state.split_percent as u32) / 100) as u16;
+    let left_width = target.clamp(min_left, max_left);
 
     let split = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(left_width), Constraint::Min(10)])
+        .constraints([Constraint::Length(left_width), Constraint::Min(1)])
         .split(area);
+
+    state.layout.main_area = area;
+    state.layout.roster_area = split[0];
+    state.layout.preview_area = split[1];
+    state.layout.split_divider_x = split[1].x;
 
     render_roster(frame, state, split[0]);
     render_preview(frame, state, split[1]);
 }
 
-fn render_roster(frame: &mut Frame, state: &AppState, area: Rect) {
+fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect) {
     let visible = state.visible_panes();
     let total = state.snapshot.panes.len();
     let title = if state.filter == FilterMode::All {
@@ -255,7 +279,9 @@ fn render_roster(frame: &mut Frame, state: &AppState, area: Rect) {
         format!(" Agents ({}/{}) ", visible.len(), total)
     };
 
-    let border_color = if state.mode == InputMode::Browse {
+    let border_color = if state.drag_state == DragState::ResizingSplit {
+        COLOR_ACCENT
+    } else if state.mode == InputMode::Browse {
         COLOR_BORDER_FOCUS
     } else {
         COLOR_BORDER
@@ -268,6 +294,8 @@ fn render_roster(frame: &mut Frame, state: &AppState, area: Rect) {
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
+
+    let roster_inner = block.inner(area);
 
     if visible.is_empty() {
         let empty_text = if total > 0 {
@@ -319,6 +347,8 @@ fn render_roster(frame: &mut Frame, state: &AppState, area: Rect) {
             .block(block)
             .wrap(Wrap { trim: false });
         frame.render_widget(paragraph, area);
+        state.layout.roster_inner = roster_inner;
+        state.layout.roster_scroll_offset = 0;
         return;
     }
 
@@ -339,6 +369,8 @@ fn render_roster(frame: &mut Frame, state: &AppState, area: Rect) {
     list_state.select(selected_idx);
 
     frame.render_stateful_widget(list, area, &mut list_state);
+    state.layout.roster_inner = roster_inner;
+    state.layout.roster_scroll_offset = list_state.offset();
 }
 
 fn build_roster_item(pane: &TrackedPane, selected: bool, now: DateTime<Utc>) -> ListItem<'_> {
@@ -403,13 +435,21 @@ fn build_roster_item(pane: &TrackedPane, selected: bool, now: DateTime<Utc>) -> 
 
 fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
     let selected = state.selected_pane().cloned();
+    let border_color = if state.drag_state == DragState::ResizingSplit {
+        COLOR_ACCENT
+    } else {
+        COLOR_BORDER
+    };
 
     let Some(pane) = selected else {
-        state.last_preview_max_scroll = 0;
         let block = Block::default()
             .title(" Preview ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(COLOR_BORDER));
+            .border_style(Style::default().fg(border_color));
+        state.last_preview_max_scroll = 0;
+        state.layout.preview_inner = block.inner(area);
+        state.layout.preview_scroll_y = 0;
+        state.preview_plain_lines.clear();
         let empty = Paragraph::new(Line::from(Span::styled(
             "Select an agent pane to view live terminal output.",
             Style::default().fg(COLOR_MUTED),
@@ -445,26 +485,76 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
             Style::default().fg(COLOR_TEXT).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(COLOR_BORDER));
+        .border_style(Style::default().fg(border_color));
 
-    if state.preview_scroll.is_some() {
+    let has_selection = state.preview_selection.is_some_and(|s| s.is_non_empty());
+    let is_scrolled = state.preview_scroll.is_some();
+    let sel_badge = " [SELECTED - y to copy / Esc clear] ";
+    let scroll_badge = " [SCROLLED - press G / scroll down] ";
+
+    if has_selection
+        && is_scrolled
+        && (area.width.saturating_sub(2) as usize) < sel_badge.len() + scroll_badge.len()
+    {
         block = block.title_bottom(
-            Line::from(Span::styled(
-                " [SCROLLED - press G for bottom] ",
-                Style::default().fg(COLOR_WAIT).add_modifier(Modifier::BOLD),
-            ))
+            Line::from(vec![
+                Span::styled(
+                    " [SELECTED: y/Esc ",
+                    Style::default()
+                        .fg(COLOR_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "| SCROLLED: G] ",
+                    Style::default().fg(COLOR_WAIT).add_modifier(Modifier::BOLD),
+                ),
+            ])
             .alignment(Alignment::Right),
         );
+    } else {
+        if has_selection {
+            block = block.title_bottom(
+                Line::from(Span::styled(
+                    sel_badge,
+                    Style::default()
+                        .fg(COLOR_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Left),
+            );
+        }
+
+        if is_scrolled {
+            block = block.title_bottom(
+                Line::from(Span::styled(
+                    scroll_badge,
+                    Style::default().fg(COLOR_WAIT).add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Right),
+            );
+        }
     }
 
     let inner = block.inner(area);
-    let preview_text = match pane.raw.captured_ansi.as_deref() {
+    let mut preview_text = match pane.raw.captured_ansi.as_deref() {
         Some(raw_ansi) if !raw_ansi.is_empty() => parse_ansi_preview(raw_ansi),
         _ => Text::from(Line::from(Span::styled(
             "(waiting for pane capture...)",
             Style::default().fg(COLOR_MUTED),
         ))),
     };
+
+    state.preview_plain_lines = preview_text
+        .lines
+        .iter()
+        .map(|line| {
+            let mut plain = String::new();
+            for span in &line.spans {
+                plain.push_str(&span.content);
+            }
+            plain
+        })
+        .collect();
 
     let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner.height);
@@ -475,6 +565,19 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
         None => max_scroll,
     };
 
+    state.layout.preview_inner = inner;
+    state.layout.preview_scroll_y = scroll_y;
+
+    if let Some(sel) = state.preview_selection {
+        if sel.is_non_empty() {
+            let (start, end) = sel.normalized_range();
+            let sel_style = Style::default()
+                .bg(COLOR_PREVIEW_SEL_BG)
+                .fg(COLOR_PREVIEW_SEL_FG);
+            apply_selection_highlight(&mut preview_text, start, end, sel_style);
+        }
+    }
+
     let paragraph = Paragraph::new(preview_text)
         .block(block)
         .scroll((scroll_y, 0));
@@ -483,7 +586,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
 
 fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant) {
     let bg = Style::default().bg(COLOR_HEADER_BG).fg(COLOR_MUTED);
-    let hints = " j/k nav  Tab next  a act  i prompt  g jump  c copy  f filter  s sort  r refresh  ? help  q quit";
+    let hints = " j/k nav  Tab next  a act  i prompt  [/] split  m mouse  c copy  f filter  s sort  ? help  q quit";
 
     if let Some((toast_msg, is_error)) = state.active_toast(now) {
         let toast_display = format!(" {toast_msg} ");
@@ -653,7 +756,7 @@ fn render_quick_action_modal(frame: &mut Frame, state: &AppState, area: Rect) {
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect) {
-    let popup = centered_rect(82, 24, area);
+    let popup = centered_rect(86, 30, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -680,6 +783,24 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         help_row("J / K / PgDn / PgUp", "Scroll live preview down / up"),
         help_row("G", "Snap live preview back to bottom"),
         help_row("f / s / r", "Cycle filter / toggle sort / force refresh"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Mouse & Selection",
+            Style::default()
+                .fg(COLOR_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )),
+        help_row(
+            "Click / Wheel",
+            "Select roster pane / scroll preview or roster",
+        ),
+        help_row("Drag split / [ ]", "Resize roster and preview split width"),
+        help_row(
+            "Drag preview",
+            "Select & auto-copy text (y re-copy, Esc clear)",
+        ),
+        help_row("m", "Toggle mouse capture on/off (native terminal select)"),
+        help_row("Cmd+V / Right-click", "Paste clipboard into composer"),
         Line::from(""),
         Line::from(Span::styled(
             "Safe Pane Actions",
@@ -755,6 +876,89 @@ fn parse_ansi_preview(raw_ansi: &str) -> Text<'static> {
             Text::from(lines)
         }
     }
+}
+
+fn apply_selection_highlight(
+    text: &mut Text<'static>,
+    start: TextPos,
+    end: TextPos,
+    sel_style: Style,
+) {
+    if text.lines.is_empty() || start.line >= text.lines.len() {
+        return;
+    }
+    let last_line = end.line.min(text.lines.len() - 1);
+    for (line_idx, line) in text
+        .lines
+        .iter_mut()
+        .enumerate()
+        .take(last_line + 1)
+        .skip(start.line)
+    {
+        let (col_start, col_end_inclusive) = if start.line == end.line {
+            (start.col, Some(end.col))
+        } else if line_idx == start.line {
+            (start.col, None)
+        } else if line_idx == end.line {
+            (0, Some(end.col))
+        } else {
+            (0, None)
+        };
+        highlight_line_columns(line, col_start, col_end_inclusive, sel_style);
+    }
+}
+
+fn highlight_line_columns(
+    line: &mut Line<'static>,
+    col_start: usize,
+    col_end_inclusive: Option<usize>,
+    sel_style: Style,
+) {
+    let old_spans = std::mem::take(&mut line.spans);
+    let mut new_spans: Vec<Span<'static>> = Vec::with_capacity(old_spans.len() + 2);
+    let mut cur_col = 0usize;
+    let mut last_selected = false;
+
+    for span in old_spans {
+        let orig_style = span.style;
+        let mut buf = String::new();
+        let mut buf_selected: Option<bool> = None;
+
+        for ch in span.content.chars() {
+            let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let is_selected = if width == 0 {
+                last_selected
+            } else {
+                cur_col + width > col_start
+                    && col_end_inclusive.map_or(true, |end_col| cur_col <= end_col)
+            };
+
+            if let Some(prev) = buf_selected {
+                if prev != is_selected && !buf.is_empty() {
+                    let style = if prev { sel_style } else { orig_style };
+                    new_spans.push(Span::styled(std::mem::take(&mut buf), style));
+                }
+            }
+            buf_selected = Some(is_selected);
+            buf.push(ch);
+
+            if width > 0 {
+                last_selected = is_selected;
+                cur_col += width;
+            }
+        }
+
+        if !buf.is_empty() {
+            let style = if buf_selected.unwrap_or(false) {
+                sel_style
+            } else {
+                orig_style
+            };
+            new_spans.push(Span::styled(buf, style));
+        }
+    }
+
+    line.spans = new_spans;
 }
 
 fn state_badge(state: &AgentState) -> (&'static str, Color) {

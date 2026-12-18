@@ -1,5 +1,6 @@
 pub mod app;
 pub mod keymap;
+pub mod mouse;
 pub mod render;
 
 use std::fs::{self, OpenOptions};
@@ -9,7 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, Event};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -22,7 +26,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
     copy_to_clipboard, format_pane_locator, jump_to_local_pane, osc52_clipboard_sequence,
-    send_prompt, send_quick_key, QuickKey,
+    read_from_clipboard, send_prompt, send_quick_key, QuickKey,
 };
 use crate::config::{log_path, Config};
 use crate::model::TrackedPane;
@@ -30,6 +34,7 @@ use crate::state::{Notifier, TerminalAlert};
 use crate::supervisor::{Supervisor, SupervisorHandle};
 use crate::ui::app::{AppState, InputMode};
 use crate::ui::keymap::{map_key_event, UiCommand};
+use crate::ui::mouse::{map_mouse_event, MouseAction};
 
 const UI_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -48,7 +53,13 @@ impl TerminalGuard {
         enable_raw_mode().context("failed to enable terminal raw mode")?;
         let guard = Self;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )
+        .context("failed to enter alternate screen and enable mouse/paste capture")?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend).context("failed to initialize ratatui terminal")?;
         Ok((terminal, guard))
@@ -62,10 +73,16 @@ impl Drop for TerminalGuard {
 }
 
 fn restore_terminal() {
-    let _ = disable_raw_mode();
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = execute!(
+        stdout,
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
     let _ = stdout.flush();
+    let _ = disable_raw_mode();
 }
 
 fn install_panic_hook() {
@@ -162,6 +179,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let stop_input = Arc::new(AtomicBool::new(false));
     let (mut input_rx, input_thread) = spawn_input_reader(Arc::clone(&stop_input));
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionFeedback>();
+    let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<Result<String, String>>();
     let mut ui_tick = tokio::time::interval(UI_TICK_INTERVAL);
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -203,6 +221,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         if handle_command(
                             cmd,
                             &mut app,
+                            &mut terminal,
                             &supervisor,
                             &config,
                             &action_tx,
@@ -211,6 +230,41 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         }
                         needs_redraw = true;
                     }
+                    Event::Mouse(mouse) => match map_mouse_event(&mut app, mouse) {
+                        MouseAction::None => {}
+                        MouseAction::Redraw => {
+                            needs_redraw = true;
+                        }
+                        MouseAction::AcknowledgeAndRedraw(key) => {
+                            supervisor.acknowledge(&key);
+                            needs_redraw = true;
+                        }
+                        MouseAction::CopyText(text) => {
+                            spawn_copy_selection(text, action_tx.clone());
+                            needs_redraw = true;
+                        }
+                        MouseAction::PasteFromClipboard => {
+                            spawn_clipboard_paste(paste_tx.clone());
+                        }
+                    },
+                    Event::Paste(text) => match app.mode {
+                        InputMode::Compose => {
+                            app.composer_insert_str(&text);
+                            needs_redraw = true;
+                        }
+                        InputMode::Browse => {
+                            if app.enter_compose() {
+                                app.composer_insert_str(&text);
+                                app.set_toast(
+                                    "Pasted into composer (Enter to send, Esc to cancel)",
+                                    false,
+                                    Instant::now(),
+                                );
+                                needs_redraw = true;
+                            }
+                        }
+                        InputMode::QuickAction | InputMode::Help => {}
+                    },
                     Event::Resize(_, _) => {
                         needs_redraw = true;
                     }
@@ -244,6 +298,22 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                     needs_redraw = true;
                 }
             }
+            maybe_paste = paste_rx.recv() => {
+                if let Some(paste_res) = maybe_paste {
+                    match paste_res {
+                        Ok(text) => {
+                            if app.mode == InputMode::Compose {
+                                app.composer_insert_str(&text);
+                                needs_redraw = true;
+                            }
+                        }
+                        Err(msg) => {
+                            app.set_toast(msg, true, Instant::now());
+                            needs_redraw = true;
+                        }
+                    }
+                }
+            }
             _ = ui_tick.tick() => {
                 needs_redraw = true;
             }
@@ -260,6 +330,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
 fn handle_command(
     cmd: UiCommand,
     app: &mut AppState,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     supervisor: &SupervisorHandle,
     config: &Arc<Config>,
     action_tx: &mpsc::UnboundedSender<ActionFeedback>,
@@ -368,6 +439,49 @@ fn handle_command(
             };
             let ssh_target = app.ssh_target_for(&pane.key.host).map(ToString::to_string);
             spawn_copy_locator(pane, ssh_target, action_tx.clone());
+            false
+        }
+        UiCommand::ResizeSplitLeft => {
+            app.adjust_split_percent(-3);
+            false
+        }
+        UiCommand::ResizeSplitRight => {
+            app.adjust_split_percent(3);
+            false
+        }
+        UiCommand::ToggleMouseCapture => {
+            app.mouse_capture_enabled = !app.mouse_capture_enabled;
+            let result = if app.mouse_capture_enabled {
+                execute!(terminal.backend_mut(), EnableMouseCapture)
+            } else {
+                execute!(terminal.backend_mut(), DisableMouseCapture)
+            };
+            if let Err(err) = result {
+                app.mouse_capture_enabled = !app.mouse_capture_enabled;
+                app.set_toast(
+                    format!("Failed to toggle mouse capture: {err}"),
+                    true,
+                    Instant::now(),
+                );
+            } else if app.mouse_capture_enabled {
+                app.set_toast("Mouse capture ON", false, Instant::now());
+            } else {
+                app.set_toast(
+                    "Mouse capture OFF (native terminal selection)",
+                    false,
+                    Instant::now(),
+                );
+            }
+            false
+        }
+        UiCommand::CopyPreviewSelection => {
+            if let Some(text) = app.selected_preview_text() {
+                spawn_copy_selection(text, action_tx.clone());
+            }
+            false
+        }
+        UiCommand::ClearPreviewSelection => {
+            app.clear_preview_selection();
             false
         }
         UiCommand::SendQuickKey(quick_key) => {
@@ -593,6 +707,50 @@ fn spawn_copy_locator(
                     trigger_refresh: false,
                     terminal_alert: Some(TerminalAlert::Osc52(osc52)),
                 });
+            }
+        }
+    });
+}
+
+fn spawn_copy_selection(text: String, action_tx: mpsc::UnboundedSender<ActionFeedback>) {
+    tokio::spawn(async move {
+        let char_count = text.chars().count();
+        let line_count = text.lines().count().max(1);
+        let summary = if line_count > 1 {
+            format!("Copied {char_count} chars ({line_count} lines)")
+        } else {
+            format!("Copied {char_count} chars")
+        };
+        match copy_to_clipboard(&text).await {
+            Ok(()) => {
+                let _ = action_tx.send(ActionFeedback {
+                    message: summary,
+                    is_error: false,
+                    trigger_refresh: false,
+                    terminal_alert: None,
+                });
+            }
+            Err(_) => {
+                let osc52 = osc52_clipboard_sequence(&text);
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("{summary} (OSC 52)"),
+                    is_error: false,
+                    trigger_refresh: false,
+                    terminal_alert: Some(TerminalAlert::Osc52(osc52)),
+                });
+            }
+        }
+    });
+}
+
+fn spawn_clipboard_paste(paste_tx: mpsc::UnboundedSender<Result<String, String>>) {
+    tokio::spawn(async move {
+        match read_from_clipboard().await {
+            Ok(text) => {
+                let _ = paste_tx.send(Ok(text));
+            }
+            Err(err) => {
+                let _ = paste_tx.send(Err(format!("Paste failed: {err}")));
             }
         }
     });

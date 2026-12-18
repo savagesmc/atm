@@ -13,6 +13,7 @@ use crate::transport::probe_script::shell_quote;
 use crate::transport::HostTransport;
 
 const PASTE_ENTER_DELAY: Duration = Duration::from_millis(50);
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum ActionError {
@@ -32,7 +33,7 @@ pub enum ActionError {
     },
     #[error("cannot jump to local pane: $TMUX is not set (run atm inside local tmux)")]
     NotInsideTmux,
-    #[error("clipboard copy unavailable: {0}")]
+    #[error("clipboard unavailable: {0}")]
     ClipboardUnavailable(String),
     #[error("tmux action failed: {0}")]
     Transport(String),
@@ -275,6 +276,35 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), ActionError> {
     ))
 }
 
+/// Reads UTF-8 text from the system clipboard using platform utilities
+/// (`pbpaste`, `wl-paste`, `xclip`, or `xsel`).
+pub async fn read_from_clipboard() -> Result<String, ActionError> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(text) = read_from_command("pbpaste", &[]).await {
+            return Ok(text);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-o", "-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ];
+        for (bin, args) in candidates {
+            if let Ok(text) = read_from_command(bin, args).await {
+                return Ok(text);
+            }
+        }
+    }
+
+    Err(ActionError::ClipboardUnavailable(
+        "no clipboard reader succeeded (pbpaste/wl-paste/xclip/xsel)".to_string(),
+    ))
+}
+
 /// Encodes `text` as an OSC 52 clipboard escape sequence for terminal fallback.
 pub fn osc52_clipboard_sequence(text: &str) -> String {
     let encoded = base64_encode(text.as_bytes());
@@ -319,29 +349,62 @@ async fn pipe_to_command(bin: &str, args: &[&str], data: &[u8]) -> Result<(), Ac
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin}: {err}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(data)
-            .await
-            .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin} stdin: {err}")))?;
-        let _ = stdin.shutdown().await;
-    }
+    let io_future = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(data)
+                .await
+                .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin} stdin: {err}")))?;
+            let _ = stdin.shutdown().await;
+        }
 
-    let status = child
-        .wait()
+        let status = child
+            .wait()
+            .await
+            .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin} wait: {err}")))?;
+
+        if !status.success() {
+            return Err(ActionError::ClipboardUnavailable(format!(
+                "{bin} exited with {status}"
+            )));
+        }
+
+        Ok(())
+    };
+
+    tokio::time::timeout(CLIPBOARD_CMD_TIMEOUT, io_future)
         .await
+        .map_err(|_| ActionError::ClipboardUnavailable(format!("{bin} timed out")))?
+}
+
+async fn read_from_command(bin: &str, args: &[&str]) -> Result<String, ActionError> {
+    let child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin}: {err}")))?;
+
+    let output = tokio::time::timeout(CLIPBOARD_CMD_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| ActionError::ClipboardUnavailable(format!("{bin} timed out")))?
         .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin} wait: {err}")))?;
 
-    if !status.success() {
+    if !output.status.success() {
         return Err(ActionError::ClipboardUnavailable(format!(
-            "{bin} exited with {status}"
+            "{bin} exited with {}",
+            output.status
         )));
     }
 
-    Ok(())
+    String::from_utf8(output.stdout)
+        .map_err(|err| ActionError::ClipboardUnavailable(format!("{bin} invalid utf-8: {err}")))
 }
 
 fn base64_encode(bytes: &[u8]) -> String {

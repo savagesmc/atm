@@ -18,7 +18,7 @@
 - Rust toolchain `1.84.1` or newer
 - `tmux` installed locally and on monitored remote hosts
 - OpenSSH (`ssh`) configured for non-interactive key or agent authentication (`BatchMode=yes`) when monitoring remote hosts
-- Optional clipboard tool for copying pane locators: `pbcopy` (macOS) or `wl-copy`, `xclip`, or `xsel` (Linux); falls back to OSC 52
+- Optional clipboard tools for copy and mouse paste: `pbcopy`/`pbpaste` (macOS) or `wl-copy`/`wl-paste`, `xclip`, or `xsel` (Linux); copy falls back to OSC 52
 - Optional notification tool for `backend = "auto"`: `osascript` (macOS) or `notify-send` (Linux)
 
 ## Installation
@@ -211,7 +211,7 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 
 ## TUI Keybindings
 
-`Ctrl+h`, `Ctrl+j`, `Ctrl+k`, and `Ctrl+l` are intentionally unbound in every mode. `tmux` and Vim/Neovim pane navigation pass through undisturbed.
+`Ctrl+h`, `Ctrl+j`, `Ctrl+k`, and `Ctrl+l` remain unbound in every mode. `tmux` and Vim/Neovim pane navigation pass through undisturbed.
 
 ### Browse Mode
 
@@ -223,6 +223,10 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 | `J` / `K` | Scroll live preview down or up by 3 lines. |
 | `PageDown` / `PageUp` | Scroll live preview down or up by 12 lines. |
 | `G` | Snap live preview back to the bottom. |
+| `[` / `]` | Narrow or widen the roster pane by 3% (clamped to 15%-75%). |
+| `m` | Toggle mouse capture on or off (displays `[mouse:off]` in the header when disabled). |
+| `y` | Re-copy the active preview text selection to the clipboard (OSC 52 fallback). |
+| `Esc` | Clear the active preview text selection. |
 | `a` | Open the Quick-Action modal for the selected pane. |
 | `i` | Open the Prompt Composer for the selected pane. |
 | `g` | Jump the local `tmux` client to the selected local pane (requires `$TMUX`). |
@@ -232,6 +236,8 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 | `r` | Force an immediate refresh across all hosts. |
 | `?` | Toggle the Help modal. |
 | `q` / `Ctrl+c` | Quit `atm`. |
+
+Terminal bracketed paste in Browse mode opens the Prompt Composer for the selected pane and inserts the pasted text.
 
 ### Quick-Action Modal (`a`)
 
@@ -254,14 +260,35 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 | `Left` / `Right` / `Up` / `Down` | Move the cursor. |
 | `Home` / `End` | Move to the start or end of the current line. |
 | `Backspace` / `Delete` | Delete the previous or current character. |
+| Terminal paste (`Cmd+V` / `Ctrl+Shift+V`) | Insert multi-line text via bracketed paste at the cursor. |
+| `Right-click` / `Middle-click` | Paste text from the system clipboard at the cursor. |
 | `Esc` / `Ctrl+c` | Cancel and clear the composer. |
+
+The composer normalizes `CRLF` and `CR` line endings to `LF` and strips control characters except newlines and tabs.
 
 ### Help Modal (`?`)
 
 | Key | Action |
 |-----|--------|
-| `Esc` / `?` / `q` / `Enter` | Close the Help modal. |
+| `Esc` / `?` / `q` / `Enter` / `Left-click` | Close the Help modal. |
 | `Ctrl+c` | Quit `atm`. |
+
+### Mouse Support
+
+`atm` enables terminal mouse capture and bracketed paste on startup.
+
+| Action | Area / Mode | Behavior |
+|--------|-------------|----------|
+| `Left-click` | Roster (Browse) | Select the clicked pane (acknowledges an unacknowledged `DONE` pane). |
+| `Left-drag` | Split border (Browse, Compose) | Resize the roster and preview panes horizontally (15%-75%). |
+| `Scroll wheel` | Roster (Browse) | Move pane selection up or down (acknowledges an unacknowledged `DONE` pane). |
+| `Scroll wheel` | Preview (Browse, Compose) | Scroll live preview up or down by 3 lines per tick. |
+| `Left-drag` | Preview (Browse) | Select preview text and auto-copy to the clipboard on release (OSC 52 fallback). Dragging past the top or bottom border auto-scrolls by 2 lines. |
+| `Right-click` | Preview (Browse) | Re-copy the active preview text selection to the clipboard (OSC 52 fallback). |
+| `Right-click` / `Middle-click` | Anywhere (Compose) | Paste text from the system clipboard into the Prompt Composer. |
+| `Left-click` | Anywhere (Help) | Close the Help modal. |
+
+For native terminal selection, press `m` in Browse mode to toggle mouse capture off. The header displays `[mouse:off]` while capture is disabled. You can also hold `Shift` or `Option` while dragging to bypass terminal mouse capture temporarily.
 
 ## Optional Hook Installation
 

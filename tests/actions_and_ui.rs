@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
@@ -20,8 +20,12 @@ use atm::model::{
 use atm::state::sanitize_osc_text;
 use atm::supervisor::{DashboardSnapshot, HostInfo};
 use atm::transport::HostTransport;
-use atm::ui::app::{AppState, FilterMode, InputMode, SortMode};
+use atm::ui::app::{
+    extract_selected_text, AppState, DragState, FilterMode, InputMode, PreviewSelection, SortMode,
+    TextPos, MAX_SPLIT_PERCENT, MIN_SPLIT_PERCENT,
+};
 use atm::ui::keymap::{map_key_event, UiCommand};
+use atm::ui::mouse::{map_mouse_event, MouseAction};
 use atm::ui::render;
 
 #[derive(Debug, Clone)]
@@ -806,4 +810,543 @@ fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
         out.push('\n');
     }
     out
+}
+
+fn mouse_ev(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn split_resizing_via_mouse_drag_and_keyboard_clamps_to_bounds() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    let now = Instant::now();
+
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("initial render");
+
+    let divider_x = app.layout.split_divider_x;
+    let divider_y = app.layout.main_area.y + 2;
+    assert!(app.is_on_split_divider(divider_x, divider_y));
+    assert!(app.is_on_split_divider(divider_x.saturating_sub(1), divider_y));
+    assert!(app.is_on_split_divider(divider_x.saturating_add(1), divider_y));
+    assert!(!app.is_on_split_divider(divider_x.saturating_add(3), divider_y));
+
+    // Drag divider right to 60%
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                divider_x,
+                divider_y
+            )
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.drag_state, DragState::ResizingSplit);
+
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(MouseEventKind::Drag(MouseButton::Left), 60, divider_y)
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.split_percent, 60);
+
+    // Drag past right clamp -> clamped to MAX_SPLIT_PERCENT (75)
+    map_mouse_event(
+        &mut app,
+        mouse_ev(MouseEventKind::Drag(MouseButton::Left), 98, divider_y),
+    );
+    assert_eq!(app.split_percent, MAX_SPLIT_PERCENT);
+
+    // Drag past left clamp -> clamped to MIN_SPLIT_PERCENT (15)
+    map_mouse_event(
+        &mut app,
+        mouse_ev(MouseEventKind::Drag(MouseButton::Left), 2, divider_y),
+    );
+    assert_eq!(app.split_percent, MIN_SPLIT_PERCENT);
+
+    // Release drag
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(MouseEventKind::Up(MouseButton::Left), 2, divider_y)
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.drag_state, DragState::None);
+
+    // Keyboard [ and ] map cleanly and adjust split with clamping
+    assert_eq!(
+        map_key_event(
+            InputMode::Browse,
+            key(KeyCode::Char('['), KeyModifiers::NONE)
+        ),
+        UiCommand::ResizeSplitLeft
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Browse,
+            key(KeyCode::Char(']'), KeyModifiers::NONE)
+        ),
+        UiCommand::ResizeSplitRight
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Browse,
+            key(KeyCode::Char('m'), KeyModifiers::NONE)
+        ),
+        UiCommand::ToggleMouseCapture
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Browse,
+            key(KeyCode::Char('y'), KeyModifiers::NONE)
+        ),
+        UiCommand::CopyPreviewSelection
+    );
+    assert_eq!(
+        map_key_event(InputMode::Browse, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::ClearPreviewSelection
+    );
+
+    app.adjust_split_percent(-10);
+    assert_eq!(app.split_percent, MIN_SPLIT_PERCENT);
+    app.adjust_split_percent(200);
+    assert_eq!(app.split_percent, MAX_SPLIT_PERCENT);
+
+    // Resizing split also works while in Compose mode
+    assert!(app.enter_compose());
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render compose");
+    let compose_div = app.layout.split_divider_x;
+    let compose_y = app.layout.main_area.y + 1;
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                compose_div,
+                compose_y
+            )
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.drag_state, DragState::ResizingSplit);
+    map_mouse_event(
+        &mut app,
+        mouse_ev(MouseEventKind::Drag(MouseButton::Left), 45, compose_y),
+    );
+    assert_eq!(app.split_percent, 45);
+    map_mouse_event(
+        &mut app,
+        mouse_ev(MouseEventKind::Up(MouseButton::Left), 45, compose_y),
+    );
+    assert_eq!(app.drag_state, DragState::None);
+}
+
+#[test]
+fn mouse_roster_click_with_scroll_offset_and_preview_wheel_scroll() {
+    let mut snap = make_sample_snapshot();
+    // Add enough panes to force roster scrolling in a short terminal
+    for i in 10..20 {
+        snap.panes.push(make_tracked_pane(
+            "local",
+            &format!("%{i}"),
+            &format!("sess-{i}"),
+            AgentKind::Claude,
+            AgentState::Idle,
+            false,
+        ));
+    }
+    // Give the selected pane long preview output so it scrolls
+    let long_output: String = (0..40)
+        .map(|i| format!("output line {i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for pane in &mut snap.panes {
+        pane.raw.captured_ansi = Some(long_output.clone());
+    }
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    let now = Instant::now();
+
+    let backend = TestBackend::new(100, 14);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("initial render");
+
+    // Click second roster item (row index 1 -> unacked Done local:%2)
+    let roster_x = app.layout.roster_inner.x + 1;
+    let second_item_y = app.layout.roster_inner.y + 2;
+    let action = map_mouse_event(
+        &mut app,
+        mouse_ev(
+            MouseEventKind::Down(MouseButton::Left),
+            roster_x,
+            second_item_y,
+        ),
+    );
+    assert_eq!(
+        action,
+        MouseAction::AcknowledgeAndRedraw(PaneKey::new("local", "%2"))
+    );
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%2")));
+
+    // Move near the end so roster_scroll_offset > 0
+    for _ in 0..10 {
+        app.select_next();
+    }
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("scrolled roster render");
+    assert!(
+        app.layout.roster_scroll_offset > 0,
+        "expected non-zero roster_scroll_offset, got {}",
+        app.layout.roster_scroll_offset
+    );
+
+    let offset = app.layout.roster_scroll_offset;
+    let expected_key = app.visible_panes()[offset + 1].key.clone();
+    let click_y = app.layout.roster_inner.y + 2;
+    map_mouse_event(
+        &mut app,
+        mouse_ev(MouseEventKind::Down(MouseButton::Left), roster_x, click_y),
+    );
+    assert_eq!(app.selected_key, Some(expected_key));
+
+    // Wheel scroll up/down over preview area
+    let preview_x = app.layout.preview_inner.x + 2;
+    let preview_y = app.layout.preview_inner.y + 1;
+    let max_scroll = app.last_preview_max_scroll;
+    assert!(max_scroll >= 6);
+    assert_eq!(app.preview_scroll, None);
+
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(MouseEventKind::ScrollUp, preview_x, preview_y)
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.preview_scroll, Some(max_scroll - 3));
+
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(MouseEventKind::ScrollDown, preview_x, preview_y)
+        ),
+        MouseAction::Redraw
+    );
+    // Snaps back to bottom (None)
+    assert_eq!(app.preview_scroll, None);
+
+    // Wheel scroll over preview also works while composing, and right-click pastes
+    assert!(app.enter_compose());
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(MouseEventKind::ScrollUp, preview_x, preview_y)
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.preview_scroll, Some(max_scroll - 3));
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Right),
+                preview_x,
+                preview_y
+            )
+        ),
+        MouseAction::PasteFromClipboard
+    );
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Middle),
+                preview_x,
+                preview_y
+            )
+        ),
+        MouseAction::PasteFromClipboard
+    );
+
+    // Help modal closes on left click
+    app.mode = InputMode::Help;
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(MouseEventKind::Down(MouseButton::Left), 5, 5)
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.mode, InputMode::Browse);
+}
+
+#[test]
+fn preview_selection_extracts_unicode_reverse_drag_and_edge_autoscrolls() {
+    let lines = vec![
+        "alpha beta   ".to_string(),
+        "a日本語z   ".to_string(),
+        "tail line   ".to_string(),
+    ];
+
+    // Single-line ASCII slice (inclusive end column)
+    assert_eq!(
+        extract_selected_text(
+            &lines,
+            TextPos { line: 0, col: 6 },
+            TextPos { line: 0, col: 9 }
+        ),
+        "beta"
+    );
+    // Single-line trailing spaces kept when end col is within line width, trimmed past end
+    assert_eq!(
+        extract_selected_text(
+            &lines,
+            TextPos { line: 0, col: 6 },
+            TextPos { line: 0, col: 11 }
+        ),
+        "beta  "
+    );
+    assert_eq!(
+        extract_selected_text(
+            &lines,
+            TextPos { line: 0, col: 6 },
+            TextPos { line: 0, col: 20 }
+        ),
+        "beta"
+    );
+
+    // Single-line Unicode wide chars: 'a'(0), '日'(1..3), '本'(3..5), '語'(5..7), 'z'(7)
+    assert_eq!(
+        extract_selected_text(
+            &lines,
+            TextPos { line: 1, col: 1 },
+            TextPos { line: 1, col: 6 }
+        ),
+        "日本語"
+    );
+    assert_eq!(
+        extract_selected_text(
+            &lines,
+            TextPos { line: 1, col: 2 },
+            TextPos { line: 1, col: 7 }
+        ),
+        "日本語z"
+    );
+
+    // Multi-line reverse drag (bottom-to-top)
+    assert_eq!(
+        extract_selected_text(
+            &lines,
+            TextPos { line: 2, col: 3 },
+            TextPos { line: 0, col: 6 }
+        ),
+        "beta\na日本語z\ntail"
+    );
+
+    // Full mouse drag + edge auto-scroll test
+    let mut snap = make_sample_snapshot();
+    let long_output: String = (0..30)
+        .map(|i| format!("line-{i:02} hello world"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    snap.panes[1].raw.captured_ansi = Some(long_output);
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    let now = Instant::now();
+
+    let backend = TestBackend::new(124, 14);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render");
+
+    let inner = app.layout.preview_inner;
+    let initial_scroll_y = app.layout.preview_scroll_y;
+    assert!(initial_scroll_y >= 4);
+
+    // Start selection on row 1, col 8 ("hello")
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                inner.x + 8,
+                inner.y + 1
+            )
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.drag_state, DragState::SelectingPreview);
+
+    // Drag above top edge -> auto-scrolls preview UP by 2 lines
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Drag(MouseButton::Left),
+                inner.x + 4,
+                inner.y.saturating_sub(1)
+            )
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.preview_scroll, Some(initial_scroll_y - 2));
+    assert_eq!(app.layout.preview_scroll_y, initial_scroll_y - 2);
+    assert_eq!(
+        app.preview_selection.unwrap().cursor.line,
+        (initial_scroll_y - 2) as usize
+    );
+
+    // Drag below bottom edge -> auto-scrolls preview DOWN by 2 lines
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Drag(MouseButton::Left),
+                inner.x + 12,
+                inner.bottom() + 1
+            )
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(app.preview_scroll, None);
+    assert_eq!(app.layout.preview_scroll_y, initial_scroll_y);
+
+    // Finish drag -> emits CopyText with non-empty multi-line selection
+    let finish = map_mouse_event(
+        &mut app,
+        mouse_ev(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x + 12,
+            inner.bottom(),
+        ),
+    );
+    match finish {
+        MouseAction::CopyText(copied) => {
+            assert!(copied.contains("hello world"));
+            assert!(copied.contains('\n'));
+        }
+        other => panic!("expected CopyText, got {other:?}"),
+    }
+    assert_eq!(app.drag_state, DragState::None);
+
+    // Render with active selection + ANSI + mouse_capture_enabled=false without panicking
+    app.mouse_capture_enabled = false;
+    app.preview_scroll = Some(initial_scroll_y - 2);
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render selection highlight");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains("[mouse:off]"));
+    assert!(rendered.contains("[SELECTED - y to copy / Esc clear]"));
+    assert!(rendered.contains("[SCROLLED - press G / scroll down]"));
+
+    // Plain click without drag clears selection and returns Redraw (no copy)
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                inner.x + 2,
+                inner.y + 1
+            )
+        ),
+        MouseAction::Redraw
+    );
+    assert_eq!(
+        map_mouse_event(
+            &mut app,
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                inner.x + 2,
+                inner.y + 1
+            )
+        ),
+        MouseAction::Redraw
+    );
+    assert!(app.preview_selection.is_none());
+}
+
+#[test]
+fn preview_selection_highlight_renders_ansi_and_unicode_cleanly() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(
+        "\x1b[32mGreen\x1b[0m \x1b[31m日本語\x1b[0m tail\n\x1b[1;34mSecond\x1b[0m line".to_string(),
+    );
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    app.preview_selection = Some(PreviewSelection {
+        anchor: TextPos { line: 0, col: 3 },
+        cursor: TextPos { line: 1, col: 4 },
+        active: false,
+    });
+
+    let backend = TestBackend::new(100, 20);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render ansi + unicode selection");
+    let buf = terminal.backend().buffer();
+    let out = buffer_to_string(buf);
+    assert!(out.contains("Green"));
+    assert!(out.contains('日') && out.contains('本') && out.contains('語'));
+    assert!(out.contains("Second"));
+
+    // Verify selected cells received the selection highlight background color
+    let sel_bg = ratatui::style::Color::Rgb(58, 92, 148);
+    let inner = app.layout.preview_inner;
+    assert_ne!(buf[(inner.x + 2, inner.y)].bg, sel_bg);
+    assert_eq!(buf[(inner.x + 3, inner.y)].bg, sel_bg);
+    assert_eq!(buf[(inner.x + 4, inner.y + 1)].bg, sel_bg);
+    assert_ne!(buf[(inner.x + 5, inner.y + 1)].bg, sel_bg);
+}
+
+#[test]
+fn composer_insert_str_normalizes_newlines_unicode_and_strips_control_chars() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    assert!(app.enter_compose());
+
+    // Start with prefix + suffix and insert in the middle
+    app.composer_insert_str("start end");
+    assert_eq!(app.composer_text(), "start end");
+    assert_eq!((app.composer_row, app.composer_col), (0, 9));
+
+    app.composer_col = 6; // right before "end"
+    app.composer_insert_str("café\r\n\x1b[201~line2\0\r日本語\tok ");
+    assert_eq!(
+        app.composer_text(),
+        "start café\n[201~line2\n日本語\tok end"
+    );
+    assert_eq!(app.composer_row, 2);
+    assert_eq!(app.composer_col, 7); // "日本語\tok " = 7 chars
+
+    // Control-only paste is a no-op
+    app.composer_insert_str("\x1b\0\u{0007}");
+    assert_eq!(
+        app.composer_text(),
+        "start café\n[201~line2\n日本語\tok end"
+    );
+    assert_eq!((app.composer_row, app.composer_col), (2, 7));
 }

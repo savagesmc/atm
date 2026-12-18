@@ -1,10 +1,17 @@
 use std::time::{Duration, Instant};
 
+use ratatui::layout::Rect;
+use unicode_width::UnicodeWidthChar;
+
 use crate::model::{PaneKey, TrackedPane};
 use crate::supervisor::DashboardSnapshot;
 
 const TOAST_INFO_DURATION: Duration = Duration::from_secs(4);
 const TOAST_ERROR_DURATION: Duration = Duration::from_secs(6);
+pub const DEFAULT_SPLIT_PERCENT: u16 = 38;
+pub const MIN_SPLIT_PERCENT: u16 = 15;
+pub const MAX_SPLIT_PERCENT: u16 = 75;
+const EDGE_AUTOSCROLL_LINES: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InputMode {
@@ -58,6 +65,53 @@ pub struct StateCounts {
     pub idle: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiLayoutGeometry {
+    pub main_area: Rect,
+    pub roster_area: Rect,
+    pub roster_inner: Rect,
+    pub roster_scroll_offset: usize,
+    pub preview_area: Rect,
+    pub preview_inner: Rect,
+    pub preview_scroll_y: u16,
+    pub split_divider_x: u16,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TextPos {
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewSelection {
+    pub anchor: TextPos,
+    pub cursor: TextPos,
+    pub active: bool,
+}
+
+impl PreviewSelection {
+    pub fn normalized_range(&self) -> (TextPos, TextPos) {
+        if self.anchor <= self.cursor {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+
+    pub fn is_non_empty(&self) -> bool {
+        self.anchor != self.cursor
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DragState {
+    #[default]
+    None,
+    ResizingSplit,
+    SelectingPreview,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub snapshot: DashboardSnapshot,
@@ -72,6 +126,12 @@ pub struct AppState {
     pub composer_row: usize,
     pub composer_col: usize,
     pub status_toast: Option<(String, Instant, bool)>,
+    pub split_percent: u16,
+    pub mouse_capture_enabled: bool,
+    pub drag_state: DragState,
+    pub preview_selection: Option<PreviewSelection>,
+    pub layout: UiLayoutGeometry,
+    pub preview_plain_lines: Vec<String>,
 }
 
 impl Default for AppState {
@@ -95,6 +155,12 @@ impl AppState {
             composer_row: 0,
             composer_col: 0,
             status_toast: None,
+            split_percent: DEFAULT_SPLIT_PERCENT,
+            mouse_capture_enabled: true,
+            drag_state: DragState::None,
+            preview_selection: None,
+            layout: UiLayoutGeometry::default(),
+            preview_plain_lines: Vec::new(),
         }
     }
 
@@ -294,6 +360,162 @@ impl AppState {
         self.preview_scroll = None;
     }
 
+    pub fn set_split_percent(&mut self, percent: u16) {
+        self.split_percent = percent.clamp(MIN_SPLIT_PERCENT, MAX_SPLIT_PERCENT);
+    }
+
+    pub fn adjust_split_percent(&mut self, delta: i16) {
+        let next = (self.split_percent as i16 + delta)
+            .clamp(MIN_SPLIT_PERCENT as i16, MAX_SPLIT_PERCENT as i16) as u16;
+        self.split_percent = next;
+    }
+
+    pub fn resize_split_to_column(&mut self, col: u16) {
+        let width = self.layout.main_area.width as u32;
+        if width == 0 {
+            return;
+        }
+        let rel = col.saturating_sub(self.layout.main_area.x) as u32;
+        let percent = ((rel * 100 + width / 2) / width) as u16;
+        self.set_split_percent(percent);
+    }
+
+    pub fn select_visible_index(&mut self, idx: usize) -> Option<PaneKey> {
+        let key = self.visible_panes().get(idx).map(|p| p.key.clone())?;
+        self.set_selected(key.clone());
+        self.clear_preview_selection();
+        Some(key)
+    }
+
+    pub fn clear_preview_selection(&mut self) {
+        self.preview_selection = None;
+    }
+
+    pub fn is_on_split_divider(&self, col: u16, row: u16) -> bool {
+        if self.layout.main_area.height == 0 || self.layout.main_area.width == 0 {
+            return false;
+        }
+        let in_y = row >= self.layout.main_area.y && row < self.layout.main_area.bottom();
+        let in_x = col >= self.layout.split_divider_x.saturating_sub(1)
+            && col <= self.layout.split_divider_x.saturating_add(1);
+        in_y && in_x
+    }
+
+    pub fn preview_pos_from_screen(&self, col: u16, row: u16) -> Option<TextPos> {
+        let inner = self.layout.preview_inner;
+        if inner.width == 0 || inner.height == 0 {
+            return None;
+        }
+        let clamped_col = col.clamp(inner.x, inner.right().saturating_sub(1));
+        let clamped_row = row.clamp(inner.y, inner.bottom().saturating_sub(1));
+        let rel_col = (clamped_col - inner.x) as usize;
+        let rel_row = (clamped_row - inner.y) as usize;
+        Some(TextPos {
+            line: self.layout.preview_scroll_y as usize + rel_row,
+            col: rel_col,
+        })
+    }
+
+    pub fn start_preview_selection(&mut self, col: u16, row: u16) -> bool {
+        if !rect_contains(self.layout.preview_inner, col, row) {
+            return false;
+        }
+        let Some(pos) = self.preview_pos_from_screen(col, row) else {
+            return false;
+        };
+        self.preview_selection = Some(PreviewSelection {
+            anchor: pos,
+            cursor: pos,
+            active: true,
+        });
+        true
+    }
+
+    pub fn update_preview_selection_drag(&mut self, col: u16, row: u16) {
+        let inner = self.layout.preview_inner;
+        if inner.width == 0 || inner.height == 0 || self.preview_selection.is_none() {
+            return;
+        }
+
+        if row < inner.y {
+            if self.preview_scroll.unwrap_or(self.last_preview_max_scroll) > 0 {
+                self.scroll_preview_up(EDGE_AUTOSCROLL_LINES);
+                self.layout.preview_scroll_y = self.effective_preview_scroll_y();
+            }
+            let rel_col = col
+                .clamp(inner.x, inner.right().saturating_sub(1))
+                .saturating_sub(inner.x) as usize;
+            if let Some(sel) = &mut self.preview_selection {
+                sel.cursor = TextPos {
+                    line: self.layout.preview_scroll_y as usize,
+                    col: rel_col,
+                };
+            }
+            return;
+        }
+
+        if row >= inner.bottom() {
+            if self.preview_scroll.is_some() {
+                self.scroll_preview_down(EDGE_AUTOSCROLL_LINES);
+                self.layout.preview_scroll_y = self.effective_preview_scroll_y();
+            }
+            let rel_col = col
+                .clamp(inner.x, inner.right().saturating_sub(1))
+                .saturating_sub(inner.x) as usize;
+            let bottom_rel_row = inner.height.saturating_sub(1) as usize;
+            if let Some(sel) = &mut self.preview_selection {
+                sel.cursor = TextPos {
+                    line: self.layout.preview_scroll_y as usize + bottom_rel_row,
+                    col: rel_col,
+                };
+            }
+            return;
+        }
+
+        if let Some(pos) = self.preview_pos_from_screen(col, row) {
+            if let Some(sel) = &mut self.preview_selection {
+                sel.cursor = pos;
+            }
+        }
+    }
+
+    pub fn finish_preview_selection(&mut self) -> Option<String> {
+        let sel = self.preview_selection.as_mut()?;
+        sel.active = false;
+        if !sel.is_non_empty() {
+            self.preview_selection = None;
+            return None;
+        }
+        let (start, end) = sel.normalized_range();
+        let extracted = extract_selected_text(&self.preview_plain_lines, start, end);
+        if extracted.is_empty() {
+            self.preview_selection = None;
+            return None;
+        }
+        Some(extracted)
+    }
+
+    pub fn selected_preview_text(&self) -> Option<String> {
+        let sel = self.preview_selection?;
+        if !sel.is_non_empty() {
+            return None;
+        }
+        let (start, end) = sel.normalized_range();
+        let extracted = extract_selected_text(&self.preview_plain_lines, start, end);
+        if extracted.is_empty() {
+            None
+        } else {
+            Some(extracted)
+        }
+    }
+
+    fn effective_preview_scroll_y(&self) -> u16 {
+        match self.preview_scroll {
+            Some(offset) => offset.min(self.last_preview_max_scroll),
+            None => self.last_preview_max_scroll,
+        }
+    }
+
     pub fn enter_compose(&mut self) -> bool {
         let Some(key) = self.selected_pane().map(|p| p.key.clone()) else {
             return false;
@@ -338,6 +560,49 @@ impl AppState {
         let byte_idx = char_to_byte_idx(line, self.composer_col);
         line.insert(byte_idx, ch);
         self.composer_col += 1;
+    }
+
+    pub fn composer_insert_str(&mut self, text: &str) {
+        self.ensure_composer_invariant();
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let sanitized: String = normalized
+            .chars()
+            .filter(|&ch| ch == '\n' || ch == '\t' || !ch.is_control())
+            .collect();
+        if sanitized.is_empty() {
+            return;
+        }
+
+        let mut segments = sanitized.split('\n');
+        let first = segments.next().unwrap_or("");
+        let rest: Vec<&str> = segments.collect();
+
+        let line = &mut self.composer_lines[self.composer_row];
+        let byte_idx = char_to_byte_idx(line, self.composer_col);
+
+        if rest.is_empty() {
+            line.insert_str(byte_idx, first);
+            self.composer_col += first.chars().count();
+            return;
+        }
+
+        let tail = line.split_off(byte_idx);
+        line.push_str(first);
+
+        let last_idx = rest.len() - 1;
+        for (i, seg) in rest.into_iter().enumerate() {
+            self.composer_row += 1;
+            if i == last_idx {
+                let mut new_line = String::with_capacity(seg.len() + tail.len());
+                new_line.push_str(seg);
+                new_line.push_str(&tail);
+                self.composer_col = seg.chars().count();
+                self.composer_lines.insert(self.composer_row, new_line);
+            } else {
+                self.composer_lines
+                    .insert(self.composer_row, seg.to_string());
+            }
+        }
     }
 
     pub fn composer_insert_newline(&mut self) {
@@ -490,6 +755,7 @@ impl AppState {
         if self.selected_key.as_ref() != Some(&key) {
             self.selected_key = Some(key);
             self.preview_scroll = None;
+            self.preview_selection = None;
         }
     }
 
@@ -508,6 +774,7 @@ impl AppState {
 
         self.selected_key = visible_keys.into_iter().next();
         self.preview_scroll = None;
+        self.preview_selection = None;
     }
 
     fn reconcile_modal_target(&mut self) {
@@ -550,6 +817,85 @@ impl AppState {
 
 pub fn pane_needs_attention(pane: &TrackedPane) -> bool {
     pane.state.is_waiting() || pane.state.is_error() || (pane.state.is_done() && pane.unacked_done)
+}
+
+pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
+}
+
+pub fn extract_selected_text(lines: &[String], start: TextPos, end: TextPos) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    if start.line >= lines.len() {
+        return String::new();
+    }
+
+    if start.line == end.line {
+        let (mut slice, line_width) =
+            slice_line_by_visual_cols(&lines[start.line], start.col, Some(end.col));
+        if end.col >= line_width {
+            slice = slice.trim_end().to_string();
+        }
+        return slice;
+    }
+
+    let last_line = end.line.min(lines.len() - 1);
+    let mut parts = Vec::with_capacity(last_line - start.line + 1);
+
+    let (first_slice, _) = slice_line_by_visual_cols(&lines[start.line], start.col, None);
+    parts.push(first_slice.trim_end().to_string());
+
+    for line in &lines[start.line + 1..last_line] {
+        parts.push(line.trim_end().to_string());
+    }
+
+    if end.line >= lines.len() {
+        parts.push(lines[last_line].trim_end().to_string());
+    } else {
+        let (mut last_slice, line_width) =
+            slice_line_by_visual_cols(&lines[last_line], 0, Some(end.col));
+        if end.col.saturating_add(1) >= line_width {
+            last_slice = last_slice.trim_end().to_string();
+        }
+        parts.push(last_slice);
+    }
+
+    parts.join("\n")
+}
+
+fn slice_line_by_visual_cols(
+    line: &str,
+    col_start: usize,
+    col_end_inclusive: Option<usize>,
+) -> (String, usize) {
+    let mut out = String::new();
+    let mut cur_col = 0usize;
+    let mut last_included = false;
+
+    for ch in line.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width == 0 {
+            if last_included {
+                out.push(ch);
+            }
+            continue;
+        }
+        let included = cur_col + width > col_start
+            && col_end_inclusive.map_or(true, |end_col| cur_col <= end_col);
+        if included {
+            out.push(ch);
+        }
+        last_included = included;
+        cur_col += width;
+    }
+
+    (out, cur_col)
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
