@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::actions::{ImageAttachment, MAX_COMPOSER_ATTACHMENTS};
 use crate::model::{PaneKey, TrackedPane};
 use crate::supervisor::DashboardSnapshot;
+use crate::ui::theme::{PreviewColorMode, ThemeName};
 
 const TOAST_INFO_DURATION: Duration = Duration::from_secs(4);
 const TOAST_ERROR_DURATION: Duration = Duration::from_secs(6);
@@ -121,6 +122,8 @@ pub struct AppState {
     pub mode: InputMode,
     pub sort: SortMode,
     pub filter: FilterMode,
+    pub theme_name: ThemeName,
+    pub preview_colors: PreviewColorMode,
     pub preview_scroll: Option<u16>,
     pub last_preview_max_scroll: u16,
     pub composer_lines: Vec<String>,
@@ -152,6 +155,8 @@ impl AppState {
             mode: InputMode::Browse,
             sort: SortMode::Urgency,
             filter: FilterMode::All,
+            theme_name: ThemeName::default(),
+            preview_colors: PreviewColorMode::default(),
             preview_scroll: None,
             last_preview_max_scroll: 0,
             composer_lines: vec![String::new()],
@@ -342,6 +347,11 @@ impl AppState {
             SortMode::Urgency => SortMode::HostAndSession,
             SortMode::HostAndSession => SortMode::Urgency,
         };
+    }
+
+    pub fn cycle_theme(&mut self) -> ThemeName {
+        self.theme_name = self.theme_name.next();
+        self.theme_name
     }
 
     pub fn scroll_preview_up(&mut self, lines: u16) {

@@ -34,12 +34,22 @@ fn map_help_mouse(app: &mut AppState, mouse: MouseEvent) -> MouseAction {
 }
 
 fn map_quick_action_mouse(app: &mut AppState, mouse: MouseEvent) -> MouseAction {
-    if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))
-        && app.drag_state != DragState::None
-    {
-        app.drag_state = DragState::None;
+    let (col, row) = (mouse.column, mouse.row);
+    match mouse.kind {
+        MouseEventKind::Up(MouseButton::Left) if app.drag_state != DragState::None => {
+            app.drag_state = DragState::None;
+            MouseAction::Redraw
+        }
+        MouseEventKind::ScrollUp if rect_contains(app.layout.preview_area, col, row) => {
+            app.scroll_preview_up(MOUSE_PREVIEW_SCROLL_STEP);
+            MouseAction::Redraw
+        }
+        MouseEventKind::ScrollDown if rect_contains(app.layout.preview_area, col, row) => {
+            app.scroll_preview_down(MOUSE_PREVIEW_SCROLL_STEP);
+            MouseAction::Redraw
+        }
+        _ => MouseAction::None,
     }
-    MouseAction::None
 }
 
 fn map_compose_mouse(app: &mut AppState, mouse: MouseEvent) -> MouseAction {

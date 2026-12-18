@@ -2,6 +2,7 @@ pub mod app;
 pub mod keymap;
 pub mod mouse;
 pub mod render;
+pub mod theme;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Stdout, Write};
@@ -181,6 +182,8 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let mut notifier = Notifier::new(config.notifications.clone());
 
     let mut app = AppState::new();
+    app.theme_name = config.theme;
+    app.preview_colors = config.preview_colors;
     app.update_snapshot(supervisor.snapshot_rx.borrow().clone());
     supervisor.set_selected_pane(app.selected_key.clone());
 
@@ -447,6 +450,11 @@ fn handle_command(
             app.toggle_sort();
             false
         }
+        UiCommand::CycleTheme => {
+            let next = app.cycle_theme();
+            app.set_toast(format!("Theme: {}", next.as_str()), false, Instant::now());
+            false
+        }
         UiCommand::ForceRefresh => {
             let _ = terminal.clear();
             supervisor.refresh_now();
@@ -530,7 +538,9 @@ fn handle_command(
                 app.set_toast("Target pane closed; action cancelled", true, Instant::now());
                 return false;
             };
-            app.cancel_modal();
+            if !quick_key.keeps_modal_open() {
+                app.cancel_modal();
+            }
             spawn_send_quick_key(
                 pane,
                 quick_key,
@@ -645,6 +655,10 @@ fn spawn_send_quick_key(
         match send_quick_key(transport.as_ref(), &pane.key.pane_id, quick_key, &config).await {
             Ok(_) => {
                 debug!(target = %target, key = %label, "sent quick key");
+                if quick_key.keeps_modal_open() {
+                    // Brief pause so the remote TUI updates its button highlight before refresh.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
                 let _ = action_tx.send(ActionFeedback {
                     message: format!("Sent '{label}' to {target}"),
                     is_error: false,

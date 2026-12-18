@@ -14,23 +14,7 @@ use crate::detector::parsers::strip_ansi_lines;
 use crate::model::{AgentState, DetectionSource, HostHealth, TrackedPane};
 use crate::supervisor::HostInfo;
 use crate::ui::app::{AppState, DragState, FilterMode, InputMode, TextPos};
-
-// Intentional high-contrast terminal palette.
-const COLOR_WAIT: Color = Color::Rgb(245, 178, 66);
-const COLOR_ERR: Color = Color::Rgb(235, 87, 87);
-const COLOR_DONE: Color = Color::Rgb(78, 201, 134);
-const COLOR_WORK: Color = Color::Rgb(86, 182, 242);
-const COLOR_IDLE: Color = Color::Rgb(140, 150, 168);
-const COLOR_MUTED: Color = Color::Rgb(118, 128, 146);
-const COLOR_TEXT: Color = Color::Rgb(226, 232, 240);
-const COLOR_ACCENT: Color = Color::Rgb(245, 178, 66);
-const COLOR_BORDER: Color = Color::Rgb(68, 78, 96);
-const COLOR_BORDER_FOCUS: Color = Color::Rgb(86, 182, 242);
-const COLOR_SELECTED_BG: Color = Color::Rgb(34, 42, 56);
-const COLOR_HEADER_BG: Color = Color::Rgb(20, 25, 34);
-const COLOR_MODAL_BG: Color = Color::Rgb(22, 27, 37);
-const COLOR_PREVIEW_SEL_BG: Color = Color::Rgb(58, 92, 148);
-const COLOR_PREVIEW_SEL_FG: Color = Color::Rgb(248, 250, 252);
+use crate::ui::theme::{adapt_preview_colors, Theme};
 
 #[derive(Debug, Clone)]
 pub struct WrappedPreview {
@@ -52,6 +36,14 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         return;
     }
 
+    let theme = Theme::from_name(state.theme_name);
+    if theme.bg != Color::Reset {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme.bg).fg(theme.text)),
+            area,
+        );
+    }
+
     let bottom_height = if state.mode == InputMode::Compose {
         let inner_width = area.width.saturating_sub(2) as usize;
         let wrapped = wrap_composer_lines(
@@ -65,6 +57,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         let desired_outer = text_rows + attachment_rows + 2;
         let max_composer_outer = area.height.saturating_sub(2 + 5).max(3);
         desired_outer.min(max_composer_outer)
+    } else if state.mode == InputMode::QuickAction {
+        4.min(area.height.saturating_sub(5).max(3))
     } else {
         1
     };
@@ -78,24 +72,24 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         ])
         .split(area);
 
-    render_top_bar(frame, state, chunks[0]);
-    render_main_split(frame, state, chunks[1]);
-
-    if state.mode == InputMode::Compose {
-        render_composer(frame, state, chunks[2]);
-    } else {
-        render_bottom_bar(frame, state, chunks[2], now);
-    }
+    render_top_bar(frame, state, chunks[0], &theme);
+    render_main_split(frame, state, chunks[1], &theme);
 
     match state.mode {
-        InputMode::QuickAction => render_quick_action_modal(frame, state, area),
-        InputMode::Help => render_help_modal(frame, area),
-        InputMode::Browse | InputMode::Compose => {}
+        InputMode::Compose => render_composer(frame, state, chunks[2], &theme),
+        InputMode::QuickAction => render_quick_action_bar(frame, state, chunks[2], now, &theme),
+        InputMode::Browse | InputMode::Help => {
+            render_bottom_bar(frame, state, chunks[2], now, &theme)
+        }
+    }
+
+    if state.mode == InputMode::Help {
+        render_help_modal(frame, area, &theme);
     }
 }
 
-fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect) {
-    let bg_style = Style::default().bg(COLOR_HEADER_BG).fg(COLOR_TEXT);
+fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let bg_style = Style::default().bg(theme.header_bg).fg(theme.text);
     frame.render_widget(Block::default().style(bg_style), area);
 
     let rows = Layout::default()
@@ -108,8 +102,8 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect) {
         Span::styled(
             " atm ",
             Style::default()
-                .bg(COLOR_ACCENT)
-                .fg(Color::Rgb(16, 20, 28))
+                .bg(theme.accent)
+                .fg(theme.badge_fg)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(" ", bg_style),
@@ -118,14 +112,14 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect) {
     if state.snapshot.hosts.is_empty() {
         host_spans.push(Span::styled(
             "connecting...",
-            Style::default().fg(COLOR_MUTED).bg(COLOR_HEADER_BG),
+            Style::default().fg(theme.muted).bg(theme.header_bg),
         ));
     } else {
         for (idx, host) in state.snapshot.hosts.iter().enumerate() {
             if idx > 0 {
                 host_spans.push(Span::styled("  ", bg_style));
             }
-            host_spans.extend(host_pill_spans(host));
+            host_spans.extend(host_pill_spans(host, theme));
         }
     }
 
@@ -134,60 +128,61 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect) {
         rows[0],
     );
 
-    // Line 2: Attention counts + filter/sort indicator.
+    // Line 2: Attention counts + theme/filter/sort indicator.
     let counts = state.state_counts();
     let left_spans = vec![
         Span::styled(
             " WAIT: ",
-            Style::default().fg(COLOR_WAIT).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             counts.waiting.to_string(),
             Style::default().fg(if counts.waiting > 0 {
-                COLOR_WAIT
+                theme.wait
             } else {
-                COLOR_MUTED
+                theme.muted
             }),
         ),
         Span::styled(
             "  ERR: ",
-            Style::default().fg(COLOR_ERR).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             counts.error.to_string(),
             Style::default().fg(if counts.error > 0 {
-                COLOR_ERR
+                theme.err
             } else {
-                COLOR_MUTED
+                theme.muted
             }),
         ),
         Span::styled(
             "  DONE: ",
-            Style::default().fg(COLOR_DONE).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             counts.done.to_string(),
             Style::default().fg(if counts.done > 0 {
-                COLOR_DONE
+                theme.done
             } else {
-                COLOR_MUTED
+                theme.muted
             }),
         ),
-        Span::styled("  WORK: ", Style::default().fg(COLOR_WORK)),
+        Span::styled("  WORK: ", Style::default().fg(theme.work)),
         Span::styled(
             counts.working.to_string(),
             Style::default().fg(if counts.working > 0 {
-                COLOR_WORK
+                theme.work
             } else {
-                COLOR_MUTED
+                theme.muted
             }),
         ),
-        Span::styled("  IDLE: ", Style::default().fg(COLOR_IDLE)),
-        Span::styled(counts.idle.to_string(), Style::default().fg(COLOR_MUTED)),
+        Span::styled("  IDLE: ", Style::default().fg(theme.idle)),
+        Span::styled(counts.idle.to_string(), Style::default().fg(theme.muted)),
     ];
 
     let filter_sort_text = format!(
-        "filter: {} | sort: {} ",
+        "theme: {} | filter: {} | sort: {} ",
+        state.theme_name.as_str(),
         state.filter.label(),
         state.sort.label()
     );
@@ -200,18 +195,18 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect) {
         right_spans.push(Span::styled(
             mouse_badge,
             Style::default()
-                .fg(COLOR_WAIT)
-                .bg(COLOR_HEADER_BG)
+                .fg(theme.wait)
+                .bg(theme.header_bg)
                 .add_modifier(Modifier::BOLD),
         ));
         right_spans.push(Span::styled(
             sep,
-            Style::default().fg(COLOR_MUTED).bg(COLOR_HEADER_BG),
+            Style::default().fg(theme.muted).bg(theme.header_bg),
         ));
     }
     right_spans.push(Span::styled(
         filter_sort_text,
-        Style::default().fg(COLOR_MUTED).bg(COLOR_HEADER_BG),
+        Style::default().fg(theme.muted).bg(theme.header_bg),
     ));
     let right_width = right_width.min(u16::MAX as usize) as u16;
 
@@ -235,47 +230,47 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect) {
     );
 }
 
-fn host_pill_spans(host: &HostInfo) -> Vec<Span<'static>> {
-    let bg = COLOR_HEADER_BG;
+fn host_pill_spans(host: &HostInfo, theme: &Theme) -> Vec<Span<'static>> {
+    let bg = theme.header_bg;
     let auto_suffix = if host.auto_detected { " [auto]" } else { "" };
 
     match &host.health {
         HostHealth::Connected => vec![
-            Span::styled("● ", Style::default().fg(COLOR_DONE).bg(bg)),
+            Span::styled("● ", Style::default().fg(theme.done).bg(bg)),
             Span::styled(
                 format!("{}{auto_suffix}", host.name),
-                Style::default().fg(COLOR_TEXT).bg(bg),
+                Style::default().fg(theme.text).bg(bg),
             ),
             Span::styled(
                 format!(" ({})", host.agent_count),
-                Style::default().fg(COLOR_MUTED).bg(bg),
+                Style::default().fg(theme.muted).bg(bg),
             ),
         ],
         HostHealth::Connecting => vec![
-            Span::styled("◌ ", Style::default().fg(COLOR_WORK).bg(bg)),
+            Span::styled("◌ ", Style::default().fg(theme.work).bg(bg)),
             Span::styled(
                 format!("{}{auto_suffix} [connecting]", host.name),
-                Style::default().fg(COLOR_MUTED).bg(bg),
+                Style::default().fg(theme.muted).bg(bg),
             ),
         ],
         HostHealth::Degraded(_) => vec![
-            Span::styled("◆ ", Style::default().fg(COLOR_WAIT).bg(bg)),
+            Span::styled("◆ ", Style::default().fg(theme.wait).bg(bg)),
             Span::styled(
                 format!("{}{auto_suffix} [degraded]", host.name),
-                Style::default().fg(COLOR_WAIT).bg(bg),
+                Style::default().fg(theme.wait).bg(bg),
             ),
         ],
         HostHealth::Offline(_) => vec![
-            Span::styled("✕ ", Style::default().fg(COLOR_ERR).bg(bg)),
+            Span::styled("✕ ", Style::default().fg(theme.err).bg(bg)),
             Span::styled(
                 format!("{}{auto_suffix} [offline]", host.name),
-                Style::default().fg(COLOR_ERR).bg(bg),
+                Style::default().fg(theme.err).bg(bg),
             ),
         ],
     }
 }
 
-fn render_main_split(frame: &mut Frame, state: &mut AppState, area: Rect) {
+fn render_main_split(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
     let min_left = 18.min(area.width / 2);
     let max_left = area.width.saturating_sub(20).max(min_left);
     let target = ((area.width as u32) * (state.split_percent as u32) / 100) as u16;
@@ -291,11 +286,11 @@ fn render_main_split(frame: &mut Frame, state: &mut AppState, area: Rect) {
     state.layout.preview_area = split[1];
     state.layout.split_divider_x = split[1].x;
 
-    render_roster(frame, state, split[0]);
-    render_preview(frame, state, split[1]);
+    render_roster(frame, state, split[0], theme);
+    render_preview(frame, state, split[1], theme);
 }
 
-fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect) {
+fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
     let visible = state.visible_panes();
     let total = state.snapshot.panes.len();
     let title = if state.filter == FilterMode::All {
@@ -305,17 +300,17 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect) {
     };
 
     let border_color = if state.drag_state == DragState::ResizingSplit {
-        COLOR_ACCENT
+        theme.accent
     } else if state.mode == InputMode::Browse {
-        COLOR_BORDER_FOCUS
+        theme.border_focus
     } else {
-        COLOR_BORDER
+        theme.border
     };
 
     let block = Block::default()
         .title(Span::styled(
             title,
-            Style::default().fg(COLOR_TEXT).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
@@ -328,12 +323,12 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect) {
                 Line::from(""),
                 Line::from(Span::styled(
                     "No panes match the active filter.",
-                    Style::default().fg(COLOR_WAIT),
+                    Style::default().fg(theme.wait),
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
                     "Press [f] to cycle filter.",
-                    Style::default().fg(COLOR_MUTED),
+                    Style::default().fg(theme.muted),
                 )),
             ])
         } else {
@@ -341,29 +336,29 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect) {
                 Line::from(""),
                 Line::from(Span::styled(
                     "No coding agents detected in tmux.",
-                    Style::default().fg(COLOR_TEXT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
                     "Start an agent in any tmux pane:",
-                    Style::default().fg(COLOR_MUTED),
+                    Style::default().fg(theme.muted),
                 )),
                 Line::from(Span::styled(
                     "  claude, codex, opencode, pi, hermes, agy",
-                    Style::default().fg(COLOR_WORK),
+                    Style::default().fg(theme.work),
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
                     "Add remote hosts:",
-                    Style::default().fg(COLOR_MUTED),
+                    Style::default().fg(theme.muted),
                 )),
                 Line::from(Span::styled(
                     "  atm --host <ssh-target>",
-                    Style::default().fg(COLOR_DONE),
+                    Style::default().fg(theme.done),
                 )),
                 Line::from(Span::styled(
                     "  atm init  (~/.config/atm/config.toml)",
-                    Style::default().fg(COLOR_DONE),
+                    Style::default().fg(theme.done),
                 )),
             ])
         };
@@ -383,12 +378,12 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect) {
     let items: Vec<ListItem<'_>> = visible
         .iter()
         .enumerate()
-        .map(|(idx, pane)| build_roster_item(pane, Some(idx) == selected_idx, now))
+        .map(|(idx, pane)| build_roster_item(pane, Some(idx) == selected_idx, now, theme))
         .collect();
 
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::default().bg(COLOR_SELECTED_BG));
+        .highlight_style(Style::default().bg(theme.selected_bg));
 
     let mut list_state = ListState::default();
     list_state.select(selected_idx);
@@ -398,8 +393,13 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect) {
     state.layout.roster_scroll_offset = list_state.offset();
 }
 
-fn build_roster_item(pane: &TrackedPane, selected: bool, now: DateTime<Utc>) -> ListItem<'_> {
-    let (badge, badge_color) = state_badge(&pane.state);
+fn build_roster_item<'a>(
+    pane: &'a TrackedPane,
+    selected: bool,
+    now: DateTime<Utc>,
+    theme: &Theme,
+) -> ListItem<'a> {
+    let (badge, badge_color) = state_badge(&pane.state, theme);
     let marker = if selected { "▸ " } else { "  " };
     let loc = format!(
         "{} / {}:{}.{}",
@@ -410,7 +410,7 @@ fn build_roster_item(pane: &TrackedPane, selected: bool, now: DateTime<Utc>) -> 
         Span::styled(
             marker,
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -422,28 +422,28 @@ fn build_roster_item(pane: &TrackedPane, selected: bool, now: DateTime<Utc>) -> 
         Span::raw(" "),
         Span::styled(
             format!("{:<8}", pane.agent.as_str()),
-            Style::default().fg(COLOR_TEXT).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(loc, Style::default().fg(COLOR_TEXT)),
+        Span::styled(loc, Style::default().fg(theme.text)),
     ]);
 
     let cwd_base = path_basename(&pane.raw.pane_current_path);
     let elapsed = format_elapsed(pane.state_since, now);
-    let (tier_tag, tier_color) = source_badge(pane.source);
+    let (tier_tag, tier_color) = source_badge(pane.source, theme);
     let detail = pane.state.detail().unwrap_or("");
 
     let mut line2_spans = vec![
         Span::raw("    "),
-        Span::styled(cwd_base, Style::default().fg(COLOR_MUTED)),
-        Span::styled("  ", Style::default().fg(COLOR_MUTED)),
-        Span::styled(elapsed, Style::default().fg(COLOR_IDLE)),
-        Span::styled("  ", Style::default().fg(COLOR_MUTED)),
+        Span::styled(cwd_base, Style::default().fg(theme.muted)),
+        Span::styled("  ", Style::default().fg(theme.muted)),
+        Span::styled(elapsed, Style::default().fg(theme.idle)),
+        Span::styled("  ", Style::default().fg(theme.muted)),
         Span::styled(tier_tag, Style::default().fg(tier_color)),
     ];
 
     if !detail.is_empty() {
-        line2_spans.push(Span::styled("  ", Style::default().fg(COLOR_MUTED)));
+        line2_spans.push(Span::styled("  ", Style::default().fg(theme.muted)));
         line2_spans.push(Span::styled(
             truncate_chars(detail, 28),
             Style::default().fg(badge_color),
@@ -452,36 +452,42 @@ fn build_roster_item(pane: &TrackedPane, selected: bool, now: DateTime<Utc>) -> 
 
     let item = ListItem::new(vec![line1, Line::from(line2_spans)]);
     if selected {
-        item.style(Style::default().bg(COLOR_SELECTED_BG))
+        item.style(Style::default().bg(theme.selected_bg))
     } else {
         item
     }
 }
 
-fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
+fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
     let selected = state.selected_pane().cloned();
     let border_color = if state.drag_state == DragState::ResizingSplit {
-        COLOR_ACCENT
+        theme.accent
     } else {
-        COLOR_BORDER
+        theme.border
     };
 
     let Some(pane) = selected else {
-        let block = Block::default()
+        let mut block = Block::default()
             .title(" Preview ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color));
+        if theme.preview_bg != Color::Reset {
+            block = block.style(Style::default().bg(theme.preview_bg));
+        }
         state.last_preview_max_scroll = 0;
         state.layout.preview_inner = block.inner(area);
         state.layout.preview_scroll_y = 0;
         state.preview_plain_lines.clear();
         state.preview_soft_wrapped.clear();
-        let empty = Paragraph::new(Line::from(Span::styled(
+        let mut empty = Paragraph::new(Line::from(Span::styled(
             "Select an agent pane to view live terminal output.",
-            Style::default().fg(COLOR_MUTED),
+            Style::default().fg(theme.muted),
         )))
         .block(block)
         .alignment(Alignment::Center);
+        if theme.preview_bg != Color::Reset {
+            empty = empty.style(Style::default().bg(theme.preview_bg));
+        }
         frame.render_widget(empty, area);
         return;
     };
@@ -508,10 +514,13 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
     let mut block = Block::default()
         .title(Span::styled(
             title,
-            Style::default().fg(COLOR_TEXT).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
+    if theme.preview_bg != Color::Reset {
+        block = block.style(Style::default().bg(theme.preview_bg));
+    }
 
     let has_selection = state.preview_selection.is_some_and(|s| s.is_non_empty());
     let is_scrolled = state.preview_scroll.is_some();
@@ -527,12 +536,12 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
                 Span::styled(
                     " [SELECTED: y/Esc ",
                     Style::default()
-                        .fg(COLOR_ACCENT)
+                        .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     "| SCROLLED: G] ",
-                    Style::default().fg(COLOR_WAIT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
                 ),
             ])
             .alignment(Alignment::Right),
@@ -543,7 +552,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
                 Line::from(Span::styled(
                     sel_badge,
                     Style::default()
-                        .fg(COLOR_ACCENT)
+                        .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ))
                 .alignment(Alignment::Left),
@@ -554,7 +563,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
             block = block.title_bottom(
                 Line::from(Span::styled(
                     scroll_badge,
-                    Style::default().fg(COLOR_WAIT).add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
                 ))
                 .alignment(Alignment::Right),
             );
@@ -563,10 +572,14 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
 
     let inner = block.inner(area);
     let raw_preview_text = match pane.raw.captured_ansi.as_deref() {
-        Some(raw_ansi) if !raw_ansi.is_empty() => parse_ansi_preview(raw_ansi),
+        Some(raw_ansi) if !raw_ansi.is_empty() => {
+            let mut parsed = parse_ansi_preview(raw_ansi);
+            adapt_preview_colors(&mut parsed, theme, state.preview_colors);
+            parsed
+        }
         _ => Text::from(Line::from(Span::styled(
             "(waiting for pane capture...)",
-            Style::default().fg(COLOR_MUTED),
+            Style::default().fg(theme.muted),
         ))),
     };
 
@@ -591,21 +604,24 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect) {
         if sel.is_non_empty() {
             let (start, end) = sel.normalized_range();
             let sel_style = Style::default()
-                .bg(COLOR_PREVIEW_SEL_BG)
-                .fg(COLOR_PREVIEW_SEL_FG);
+                .bg(theme.preview_sel_bg)
+                .fg(theme.preview_sel_fg);
             apply_selection_highlight(&mut preview_text, start, end, sel_style);
         }
     }
 
-    let paragraph = Paragraph::new(preview_text)
+    let mut paragraph = Paragraph::new(preview_text)
         .block(block)
         .scroll((scroll_y, 0));
+    if theme.preview_bg != Color::Reset {
+        paragraph = paragraph.style(Style::default().bg(theme.preview_bg));
+    }
     frame.render_widget(paragraph, area);
 }
 
-fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant) {
-    let bg = Style::default().bg(COLOR_HEADER_BG).fg(COLOR_MUTED);
-    let hints = " j/k nav  Tab next  a act  i prompt  [/] split  m mouse  c copy  f filter  s sort  ? help  q quit";
+fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant, theme: &Theme) {
+    let bg = Style::default().bg(theme.header_bg).fg(theme.muted);
+    let hints = " j/k nav  Tab next  a act  i prompt  [/] split  m mouse  c copy  f filter  s sort  t theme  ? help  q quit";
 
     if let Some((toast_msg, is_error)) = state.active_toast(now) {
         let toast_display = format!(" {toast_msg} ");
@@ -618,13 +634,13 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
         frame.render_widget(Paragraph::new(hints).style(bg), chunks[0]);
         let toast_style = if is_error {
             Style::default()
-                .bg(COLOR_ERR)
-                .fg(Color::Rgb(20, 20, 24))
+                .bg(theme.err)
+                .fg(theme.badge_fg)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
-                .bg(COLOR_DONE)
-                .fg(Color::Rgb(16, 22, 20))
+                .bg(theme.done)
+                .fg(theme.badge_fg)
                 .add_modifier(Modifier::BOLD)
         };
         frame.render_widget(
@@ -638,7 +654,7 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
     }
 }
 
-fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
+fn render_composer(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
     let target_label = state
         .modal_target_pane()
         .map(|p| format!("{}:{} ({})", p.key.host, p.key.pane_id, p.agent))
@@ -654,11 +670,11 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
         .title(Span::styled(
             title,
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(COLOR_ACCENT));
+        .border_style(Style::default().fg(theme.accent));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -676,7 +692,7 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
         let mut spans = vec![Span::styled(
             " Images: ",
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )];
         for (idx, att) in state.composer_attachments.iter().enumerate() {
@@ -697,14 +713,14 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
             spans.push(Span::styled(
                 chip,
                 Style::default()
-                    .bg(COLOR_SELECTED_BG)
-                    .fg(COLOR_TEXT)
+                    .bg(theme.selected_bg)
+                    .fg(theme.text)
                     .add_modifier(Modifier::BOLD),
             ));
         }
         spans.push(Span::styled(
             "  (Ctrl+X remove)",
-            Style::default().fg(COLOR_MUTED),
+            Style::default().fg(theme.muted),
         ));
 
         frame.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
@@ -732,7 +748,7 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
         .iter()
         .skip(row_scroll)
         .take(visible_rows)
-        .map(|line| Line::from(Span::styled(line.as_str(), Style::default().fg(COLOR_TEXT))))
+        .map(|line| Line::from(Span::styled(line.as_str(), Style::default().fg(theme.text))))
         .collect();
 
     frame.render_widget(Paragraph::new(lines), text_area);
@@ -745,10 +761,13 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect) {
     }
 }
 
-fn render_quick_action_modal(frame: &mut Frame, state: &AppState, area: Rect) {
-    let popup = centered_rect(64, 9, area);
-    frame.render_widget(Clear, popup);
-
+fn render_quick_action_bar(
+    frame: &mut Frame,
+    state: &AppState,
+    area: Rect,
+    now: Instant,
+    theme: &Theme,
+) {
     let target = state
         .modal_target_pane()
         .map(|p| {
@@ -764,58 +783,62 @@ fn render_quick_action_modal(frame: &mut Frame, state: &AppState, area: Rect) {
         })
         .unwrap_or_else(|| "No pane selected".to_string());
 
-    let block = Block::default()
+    let mut block = Block::default()
         .title(Span::styled(
-            " Quick Action ",
+            format!(" Quick Action -> {target} "),
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(COLOR_ACCENT))
-        .style(Style::default().bg(COLOR_MODAL_BG));
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg));
+
+    if let Some((toast_msg, is_error)) = state.active_toast(now) {
+        let color = if is_error { theme.err } else { theme.done };
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                format!(" {toast_msg} "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("Target: ", Style::default().fg(COLOR_MUTED)),
+            key_span(" [Arrows / Tab / Shift+Tab / Space / Backspace]", theme),
             Span::styled(
-                target,
-                Style::default().fg(COLOR_TEXT).add_modifier(Modifier::BOLD),
+                " Navigate & toggle (stays open)   ",
+                Style::default().fg(theme.text),
+            ),
+            key_span("[Enter]", theme),
+            Span::styled(
+                " Confirm",
+                Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
             ),
         ]),
-        Line::from(""),
         Line::from(vec![
-            key_span("[y]"),
-            Span::styled(" Yes    ", Style::default().fg(COLOR_TEXT)),
-            key_span("[n]"),
-            Span::styled(" No    ", Style::default().fg(COLOR_TEXT)),
-            key_span("[1-9]"),
-            Span::styled(" Choice", Style::default().fg(COLOR_TEXT)),
+            key_span(" [y]", theme),
+            Span::styled(" Yes   ", Style::default().fg(theme.text)),
+            key_span("[n]", theme),
+            Span::styled(" No   ", Style::default().fg(theme.text)),
+            key_span("[1-9]", theme),
+            Span::styled(" Choice   ", Style::default().fg(theme.text)),
+            key_span("[e]", theme),
+            Span::styled(" Send Esc   ", Style::default().fg(theme.text)),
+            key_span("[c]", theme),
+            Span::styled(" Ctrl+C   ", Style::default().fg(theme.err)),
+            key_span("[Esc / q]", theme),
+            Span::styled(" Close", Style::default().fg(theme.muted)),
         ]),
-        Line::from(vec![
-            key_span("[Enter]"),
-            Span::styled(" Return    ", Style::default().fg(COLOR_TEXT)),
-            key_span("[e]"),
-            Span::styled(" Esc    ", Style::default().fg(COLOR_TEXT)),
-            key_span("[c]"),
-            Span::styled(" Ctrl+C    ", Style::default().fg(COLOR_ERR)),
-            key_span("[Esc]"),
-            Span::styled(" Cancel", Style::default().fg(COLOR_MUTED)),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Pre-flight check verifies the pane still runs an agent before sending.",
-            Style::default().fg(COLOR_MUTED),
-        )),
     ];
 
-    let paragraph = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, popup);
+    let paragraph = Paragraph::new(lines).block(block);
+    frame.render_widget(paragraph, area);
 }
 
-fn render_help_modal(frame: &mut Frame, area: Rect) {
+fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
     let popup = centered_rect(86, 30, area);
     frame.render_widget(Clear, popup);
 
@@ -823,73 +846,110 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
         .title(Span::styled(
             " atm Keybindings & Detection Legend ",
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(COLOR_ACCENT))
-        .style(Style::default().bg(COLOR_MODAL_BG));
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg));
 
     let lines = vec![
         Line::from(Span::styled(
             "Navigation & Inspection",
-            Style::default().fg(COLOR_WORK).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
         )),
         help_row(
             "j / k / Up / Down",
             "Move selection (acknowledges DONE pane)",
+            theme,
         ),
-        help_row("Tab / n", "Jump to next pane needing attention"),
-        help_row("J / K / PgDn / PgUp", "Scroll live preview down / up"),
-        help_row("G", "Snap live preview back to bottom"),
-        help_row("f / s / r", "Cycle filter / toggle sort / force refresh"),
+        help_row("Tab / n", "Jump to next pane needing attention", theme),
+        help_row(
+            "J / K / PgDn / PgUp",
+            "Scroll live preview down / up",
+            theme,
+        ),
+        help_row("G", "Snap live preview back to bottom", theme),
+        help_row(
+            "f / s / t / r",
+            "Cycle filter / toggle sort / cycle theme / refresh",
+            theme,
+        ),
         Line::from(""),
         Line::from(Span::styled(
             "Mouse & Selection",
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )),
         help_row(
             "Click / Wheel",
             "Select roster pane / scroll preview or roster",
+            theme,
         ),
-        help_row("Drag split / [ ]", "Resize roster and preview split width"),
+        help_row(
+            "Drag split / [ ]",
+            "Resize roster and preview split width",
+            theme,
+        ),
         help_row(
             "Drag preview",
             "Select & auto-copy text (y re-copy, Esc clear)",
+            theme,
         ),
-        help_row("m", "Toggle mouse capture on/off (native terminal select)"),
+        help_row(
+            "m",
+            "Toggle mouse capture on/off (native terminal select)",
+            theme,
+        ),
         help_row(
             "Ctrl+V / Cmd+V",
             "Paste text or attach clipboard/file image (Ctrl+X drop)",
+            theme,
         ),
         Line::from(""),
         Line::from(Span::styled(
             "Safe Pane Actions",
-            Style::default().fg(COLOR_DONE).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
         )),
-        help_row("a", "Open Quick Action (y, n, 1-9, Enter, Esc, Ctrl+C)"),
+        help_row(
+            "a",
+            "Quick Action (Arrows, Tab, Space, Enter, y/n/1-9, e, c)",
+            theme,
+        ),
         help_row(
             "i",
             "Open Prompt Composer (Enter/Ctrl+S, Alt+Enter newline)",
+            theme,
         ),
-        help_row("g", "Jump local tmux client to selected local pane"),
-        help_row("c", "Copy pane locator / attach command to clipboard"),
-        help_row("? / q / Ctrl+C", "Toggle help / quit cleanly"),
+        help_row("g", "Jump local tmux client to selected local pane", theme),
+        help_row(
+            "c",
+            "Copy pane locator / attach command to clipboard",
+            theme,
+        ),
+        help_row("? / q / Ctrl+C", "Toggle help / quit cleanly", theme),
         Line::from(""),
         Line::from(Span::styled(
             "Detection Tiers",
-            Style::default().fg(COLOR_WAIT).add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
         )),
-        help_row("OSC", "Native tmux OSC 7501 program state"),
-        help_row("HOOK", "Agent lifecycle hook via @atm_* tmux pane options"),
-        help_row("OSC94", "tmux OSC 9;4 progress bar state"),
-        help_row("HEUR", "Screen heuristics with anti-flicker hysteresis"),
+        help_row("OSC", "Native tmux OSC 7501 program state", theme),
+        help_row(
+            "HOOK",
+            "Agent lifecycle hook via @atm_* tmux pane options",
+            theme,
+        ),
+        help_row("OSC94", "tmux OSC 9;4 progress bar state", theme),
+        help_row(
+            "HEUR",
+            "Screen heuristics with anti-flicker hysteresis",
+            theme,
+        ),
         Line::from(""),
         Line::from(Span::styled(
             "Ctrl+h / Ctrl+j / Ctrl+k / Ctrl+l are unbound for tmux/nvim navigation.",
-            Style::default().fg(COLOR_MUTED),
+            Style::default().fg(theme.muted),
         )),
     ];
 
@@ -899,23 +959,23 @@ fn render_help_modal(frame: &mut Frame, area: Rect) {
     frame.render_widget(paragraph, popup);
 }
 
-fn help_row<'a>(keys: &'a str, desc: &'a str) -> Line<'a> {
+fn help_row<'a>(keys: &'a str, desc: &'a str, theme: &Theme) -> Line<'a> {
     Line::from(vec![
         Span::styled(
             format!("  {:<20}", keys),
             Style::default()
-                .fg(COLOR_ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(desc, Style::default().fg(COLOR_TEXT)),
+        Span::styled(desc, Style::default().fg(theme.text)),
     ])
 }
 
-fn key_span(label: &str) -> Span<'_> {
+fn key_span<'a>(label: &'a str, theme: &Theme) -> Span<'a> {
     Span::styled(
         label,
         Style::default()
-            .fg(COLOR_ACCENT)
+            .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     )
 }
@@ -948,30 +1008,17 @@ pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview
 
     for logical_line in text.lines {
         let line_style = logical_line.style;
-        let mut cells: Vec<(char, Style, usize)> = Vec::new();
-        let mut cur_width = 0usize;
-        let mut is_continuation = false;
-        let mut had_any_char = false;
+        let mut raw_cells: Vec<(char, Style, usize)> = Vec::new();
+        let mut logical_col = 0usize;
 
         for span in logical_line.spans {
             let eff_style = line_style.patch(span.style);
             for ch in span.content.chars() {
                 if ch == '\t' {
-                    had_any_char = true;
-                    let spaces = 8 - (cur_width % 8);
+                    let spaces = 8 - (logical_col % 8);
                     for _ in 0..spaces {
-                        push_styled_cell(
-                            ' ',
-                            eff_style,
-                            1,
-                            max_width,
-                            &mut cells,
-                            &mut cur_width,
-                            &mut is_continuation,
-                            &mut out_lines,
-                            &mut out_plain,
-                            &mut out_soft,
-                        );
+                        raw_cells.push((' ', eff_style, 1));
+                        logical_col += 1;
                     }
                     continue;
                 }
@@ -990,31 +1037,67 @@ pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview
                 {
                     continue;
                 }
-                had_any_char = true;
                 let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-                if w == 0 && cells.is_empty() {
+                if w == 0 && raw_cells.is_empty() {
                     continue;
                 }
-                push_styled_cell(
-                    ch,
-                    eff_style,
-                    w,
-                    max_width,
-                    &mut cells,
-                    &mut cur_width,
-                    &mut is_continuation,
-                    &mut out_lines,
-                    &mut out_plain,
-                    &mut out_soft,
-                );
+                raw_cells.push((ch, eff_style, w));
+                logical_col += w;
             }
         }
 
-        if !had_any_char {
+        // Trim trailing viewport-padding spaces (such as full-screen TUI
+        // background fills from a wider remote tmux pane) so empty padding
+        // never wraps onto extra blank/striped visual rows.
+        while raw_cells.last().is_some_and(|c| c.0 == ' ') {
+            raw_cells.pop();
+        }
+
+        if raw_cells.is_empty() {
             out_lines.push(Line::default().style(line_style));
             out_plain.push(String::new());
             out_soft.push(false);
-        } else if !cells.is_empty() {
+            continue;
+        }
+
+        // Keep pure horizontal box-drawing dividers as a single line clamped to
+        // `max_width` rather than wrapping a ragged stub onto a second row.
+        if is_horizontal_rule_line(&raw_cells) {
+            let mut clamped = Vec::with_capacity(raw_cells.len().min(max_width));
+            let mut width = 0usize;
+            for cell in raw_cells {
+                if width + cell.2 > max_width {
+                    break;
+                }
+                width += cell.2;
+                clamped.push(cell);
+            }
+            let (vis_line, plain) = build_styled_line(&clamped);
+            out_lines.push(vis_line);
+            out_plain.push(plain);
+            out_soft.push(false);
+            continue;
+        }
+
+        let mut cells: Vec<(char, Style, usize)> = Vec::new();
+        let mut cur_width = 0usize;
+        let mut is_continuation = false;
+        for (ch, eff_style, w) in raw_cells {
+            push_styled_cell(
+                ch,
+                eff_style,
+                w,
+                max_width,
+                &mut cells,
+                &mut cur_width,
+                &mut is_continuation,
+                &mut out_lines,
+                &mut out_plain,
+                &mut out_soft,
+            );
+        }
+
+        if !cells.is_empty() {
             let (vis_line, plain) = build_styled_line(&cells);
             out_lines.push(vis_line);
             out_plain.push(plain);
@@ -1027,6 +1110,21 @@ pub fn wrap_styled_text(text: Text<'static>, max_width: usize) -> WrappedPreview
         plain_lines: out_plain,
         soft_wrapped: out_soft,
     }
+}
+
+fn is_horizontal_rule_line(cells: &[(char, Style, usize)]) -> bool {
+    let mut has_rule_char = false;
+    for &(ch, _, _) in cells {
+        if matches!(
+            ch,
+            '─' | '━' | '═' | '╌' | '╍' | '┄' | '┅' | '┈' | '┉' | '⎯'
+        ) {
+            has_rule_char = true;
+        } else if ch != ' ' {
+            return false;
+        }
+    }
+    has_rule_char
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1522,22 +1620,22 @@ fn highlight_line_columns(
     line.spans = new_spans;
 }
 
-fn state_badge(state: &AgentState) -> (&'static str, Color) {
+fn state_badge(state: &AgentState, theme: &Theme) -> (&'static str, Color) {
     match state {
-        AgentState::Waiting { .. } => ("[WAIT]", COLOR_WAIT),
-        AgentState::Error { .. } => ("[ERR ]", COLOR_ERR),
-        AgentState::Done { .. } => ("[DONE]", COLOR_DONE),
-        AgentState::Working { .. } => ("[WORK]", COLOR_WORK),
-        AgentState::Idle => ("[IDLE]", COLOR_IDLE),
+        AgentState::Waiting { .. } => ("[WAIT]", theme.wait),
+        AgentState::Error { .. } => ("[ERR ]", theme.err),
+        AgentState::Done { .. } => ("[DONE]", theme.done),
+        AgentState::Working { .. } => ("[WORK]", theme.work),
+        AgentState::Idle => ("[IDLE]", theme.idle),
     }
 }
 
-fn source_badge(source: DetectionSource) -> (&'static str, Color) {
+fn source_badge(source: DetectionSource, theme: &Theme) -> (&'static str, Color) {
     match source {
-        DetectionSource::Osc7501 => ("OSC", COLOR_DONE),
-        DetectionSource::HookOption => ("HOOK", COLOR_WORK),
-        DetectionSource::Osc94 => ("OSC94", COLOR_ACCENT),
-        DetectionSource::Heuristic => ("HEUR", COLOR_MUTED),
+        DetectionSource::Osc7501 => ("OSC", theme.done),
+        DetectionSource::HookOption => ("HOOK", theme.work),
+        DetectionSource::Osc94 => ("OSC94", theme.accent),
+        DetectionSource::Heuristic => ("HEUR", theme.muted),
     }
 }
 

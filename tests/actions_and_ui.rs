@@ -28,6 +28,7 @@ use atm::ui::app::{
 use atm::ui::keymap::{map_key_event, UiCommand};
 use atm::ui::mouse::{map_mouse_event, MouseAction};
 use atm::ui::render;
+use atm::ui::theme::{adapt_preview_colors, PreviewColorMode, Theme, ThemeName};
 
 #[derive(Debug, Clone)]
 struct RecordedCall {
@@ -1347,7 +1348,7 @@ fn preview_selection_highlight_renders_ansi_and_unicode_cleanly() {
     assert!(out.contains("Second"));
 
     // Verify selected cells received the selection highlight background color
-    let sel_bg = ratatui::style::Color::Rgb(58, 92, 148);
+    let sel_bg = Theme::from_name(app.theme_name).preview_sel_bg;
     let inner = app.layout.preview_inner;
     assert_ne!(buf[(inner.x + 2, inner.y)].bg, sel_bg);
     assert_eq!(buf[(inner.x + 3, inner.y)].bg, sel_bg);
@@ -1821,4 +1822,243 @@ fn sanitize_preview_ansi_strips_non_sgr_escapes_control_bytes_and_variation_sele
             "unexpected symbol at left border (0, {y}): {sym:?}"
         );
     }
+}
+
+#[test]
+fn quick_action_supports_navigation_keys_stays_open_and_docks_below_preview() {
+    for (code, expected_key, expected_tmux, stays_open) in [
+        (KeyCode::Up, QuickKey::Up, "Up", true),
+        (KeyCode::Down, QuickKey::Down, "Down", true),
+        (KeyCode::Left, QuickKey::Left, "Left", true),
+        (KeyCode::Right, QuickKey::Right, "Right", true),
+        (KeyCode::Tab, QuickKey::Tab, "Tab", true),
+        (KeyCode::BackTab, QuickKey::BackTab, "BTab", true),
+        (KeyCode::Char(' '), QuickKey::Space, "Space", true),
+        (KeyCode::Backspace, QuickKey::Backspace, "BSpace", true),
+        (KeyCode::Enter, QuickKey::Enter, "Enter", false),
+        (KeyCode::Char('y'), QuickKey::Yes, "y", false),
+    ] {
+        let cmd = map_key_event(InputMode::QuickAction, key(code, KeyModifiers::NONE));
+        assert_eq!(cmd, UiCommand::SendQuickKey(expected_key));
+        assert_eq!(expected_key.to_tmux_key().expect("tmux key"), expected_tmux);
+        assert_eq!(expected_key.keeps_modal_open(), stays_open);
+    }
+
+    // Verify docked Quick-Action bar keeps preview dialog text unobstructed.
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi =
+        Some("Permission required\nAllow once   Allow always   Reject".to_string());
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    assert!(app.enter_quick_action());
+
+    let backend = TestBackend::new(100, 20);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render docked quick action bar");
+
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains("Allow once   Allow always   Reject"));
+    assert!(rendered.contains("Quick Action ->"));
+    assert!(rendered.contains("Navigate & toggle (stays open)"));
+}
+
+#[test]
+fn wrap_styled_text_trims_wide_tui_trailing_padding_and_clamps_horizontal_rules() {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line, Span, Text};
+
+    let bg = Style::default().bg(Color::Rgb(16, 16, 16));
+    let bar_bg = Style::default().bg(Color::Rgb(30, 30, 36));
+    let padded_blank = " ".repeat(160);
+    let padded_border = format!("│{}", " ".repeat(159));
+    let padded_text = format!("  Build · GPT 5.6{}", " ".repeat(140));
+    let wide_rule = "─".repeat(160);
+
+    let text = Text::from(vec![
+        Line::from(Span::styled(padded_blank, bg)),
+        Line::from(Span::styled(padded_border, bar_bg)),
+        Line::from(Span::styled(padded_text, bg)),
+        Line::from(Span::styled(wide_rule, bg)),
+    ]);
+
+    let wrapped = render::wrap_styled_text(text, 60);
+    // Must remain exactly 4 lines — zero extra zebra-striped continuation lines!
+    assert_eq!(wrapped.plain_lines.len(), 4);
+    assert_eq!(wrapped.soft_wrapped, vec![false, false, false, false]);
+    assert_eq!(wrapped.plain_lines[0], "");
+    assert_eq!(wrapped.plain_lines[1], "│");
+    assert_eq!(wrapped.plain_lines[2], "  Build · GPT 5.6");
+    assert_eq!(wrapped.plain_lines[3], "─".repeat(60));
+}
+
+#[test]
+fn adapt_preview_colors_strips_dominant_canvas_bg_and_preserves_button_and_diff_highlights() {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line, Span, Text};
+
+    let canvas_bg = Color::Rgb(10, 10, 10);
+    let card_bg = Color::Rgb(26, 26, 30);
+    let button_bg = Color::Rgb(245, 178, 66);
+    let button_fg = Color::Rgb(16, 16, 16);
+    let diff_add_bg = Color::Rgb(22, 68, 36);
+    let diff_del_bg = Color::Rgb(84, 24, 28);
+    let syntax_fg = Color::Rgb(120, 200, 255);
+
+    let make_doc = || {
+        Text::from(vec![
+            Line::from(Span::styled(" ".repeat(80), Style::default().bg(canvas_bg))),
+            Line::from(vec![
+                Span::styled("  code ", Style::default().fg(syntax_fg).bg(canvas_bg)),
+                Span::styled(
+                    " card header ",
+                    Style::default().fg(Color::White).bg(card_bg),
+                ),
+                Span::styled(" ".repeat(40), Style::default().bg(canvas_bg)),
+            ]),
+            Line::from(vec![
+                Span::styled("  ", Style::default().bg(canvas_bg)),
+                Span::styled(" Allow once ", Style::default().fg(button_fg).bg(button_bg)),
+                Span::styled(
+                    " +added line ",
+                    Style::default().fg(Color::White).bg(diff_add_bg),
+                ),
+                Span::styled(
+                    " -removed ",
+                    Style::default().fg(Color::White).bg(diff_del_bg),
+                ),
+            ]),
+        ])
+    };
+
+    // Under Terminal theme: dominant canvas bg and dark surface card bg become None (transparent),
+    // while syntax fg, amber button highlight, and diff green/red backgrounds remain untouched.
+    let mut terminal_text = make_doc();
+    let terminal_theme = Theme::from_name(ThemeName::Terminal);
+    adapt_preview_colors(&mut terminal_text, &terminal_theme, PreviewColorMode::Adapt);
+
+    assert_eq!(terminal_text.lines[0].spans[0].style.bg, None);
+    assert_eq!(terminal_text.lines[1].spans[0].style.bg, None);
+    assert_eq!(terminal_text.lines[1].spans[0].style.fg, Some(syntax_fg));
+    assert_eq!(terminal_text.lines[1].spans[1].style.bg, None);
+    assert_eq!(terminal_text.lines[2].spans[0].style.bg, None);
+    assert_eq!(terminal_text.lines[2].spans[1].style.bg, Some(button_bg));
+    assert_eq!(terminal_text.lines[2].spans[1].style.fg, Some(button_fg));
+    assert_eq!(terminal_text.lines[2].spans[2].style.bg, Some(diff_add_bg));
+    assert_eq!(terminal_text.lines[2].spans[3].style.bg, Some(diff_del_bg));
+
+    // Under TokyoNight preset: dominant canvas bg remaps to preview_bg, neutral card bg remaps
+    // to surface_bg, and vivid button/diff highlights stay untouched.
+    let mut tokyo_text = make_doc();
+    let tokyo_theme = Theme::from_name(ThemeName::TokyoNight);
+    adapt_preview_colors(&mut tokyo_text, &tokyo_theme, PreviewColorMode::Adapt);
+
+    assert_eq!(
+        tokyo_text.lines[0].spans[0].style.bg,
+        Some(tokyo_theme.preview_bg)
+    );
+    assert_eq!(
+        tokyo_text.lines[1].spans[0].style.bg,
+        Some(tokyo_theme.preview_bg)
+    );
+    assert_eq!(tokyo_text.lines[1].spans[0].style.fg, Some(syntax_fg));
+    assert_eq!(
+        tokyo_text.lines[1].spans[1].style.bg,
+        Some(tokyo_theme.surface_bg)
+    );
+    assert_eq!(tokyo_text.lines[2].spans[1].style.bg, Some(button_bg));
+    assert_eq!(tokyo_text.lines[2].spans[1].style.fg, Some(button_fg));
+    assert_eq!(tokyo_text.lines[2].spans[2].style.bg, Some(diff_add_bg));
+    assert_eq!(tokyo_text.lines[2].spans[3].style.bg, Some(diff_del_bg));
+}
+
+#[test]
+fn adapt_preview_colors_passthrough_and_theme_modes() {
+    use ratatui::style::{Color, Style};
+    use ratatui::text::{Line, Span, Text};
+
+    let canvas_bg = Color::Rgb(12, 12, 14);
+    let button_bg = Color::Rgb(245, 178, 66);
+    let button_fg = Color::Rgb(16, 16, 16);
+    let red_fg = Color::Rgb(240, 60, 60);
+    let green_fg = Color::Rgb(60, 210, 100);
+    let muted_fg = Color::Rgb(110, 114, 120);
+
+    let make_doc = || {
+        Text::from(vec![
+            Line::from(Span::styled(" ".repeat(60), Style::default().bg(canvas_bg))),
+            Line::from(vec![
+                Span::styled("err", Style::default().fg(red_fg).bg(canvas_bg)),
+                Span::styled("ok", Style::default().fg(green_fg).bg(canvas_bg)),
+                Span::styled("dim", Style::default().fg(muted_fg).bg(canvas_bg)),
+                Span::styled(" Allow once ", Style::default().fg(button_fg).bg(button_bg)),
+            ]),
+        ])
+    };
+
+    let nord = Theme::from_name(ThemeName::Nord);
+
+    // Passthrough leaves every foreground and background color untouched.
+    let mut passthrough = make_doc();
+    adapt_preview_colors(&mut passthrough, &nord, PreviewColorMode::Passthrough);
+    assert_eq!(passthrough.lines[0].spans[0].style.bg, Some(canvas_bg));
+    assert_eq!(passthrough.lines[1].spans[0].style.fg, Some(red_fg));
+    assert_eq!(passthrough.lines[1].spans[0].style.bg, Some(canvas_bg));
+    assert_eq!(passthrough.lines[1].spans[3].style.bg, Some(button_bg));
+    assert_eq!(passthrough.lines[1].spans[3].style.fg, Some(button_fg));
+
+    // Theme mode remaps canvas bg and regular foregrounds to Nord semantic colors,
+    // while keeping vivid button bg and fg intact so button contrast is preserved.
+    let mut themed = make_doc();
+    adapt_preview_colors(&mut themed, &nord, PreviewColorMode::Theme);
+    assert_eq!(themed.lines[0].spans[0].style.bg, Some(nord.preview_bg));
+    assert_eq!(themed.lines[1].spans[0].style.bg, Some(nord.preview_bg));
+    assert_eq!(themed.lines[1].spans[0].style.fg, Some(nord.err));
+    assert_eq!(themed.lines[1].spans[1].style.fg, Some(nord.done));
+    assert_eq!(themed.lines[1].spans[2].style.fg, Some(nord.muted));
+    assert_eq!(themed.lines[1].spans[3].style.bg, Some(button_bg));
+    assert_eq!(themed.lines[1].spans[3].style.fg, Some(button_fg));
+}
+
+#[test]
+fn cycle_theme_cycles_all_presets_and_renders_cleanly() {
+    assert_eq!(
+        map_key_event(
+            InputMode::Browse,
+            key(KeyCode::Char('t'), KeyModifiers::NONE)
+        ),
+        UiCommand::CycleTheme
+    );
+
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    assert_eq!(app.theme_name, ThemeName::Terminal);
+
+    let backend = TestBackend::new(120, 34);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let now = Instant::now();
+
+    let mut visited = Vec::new();
+    for _ in 0..ThemeName::all().len() {
+        let current = app.theme_name;
+        visited.push(current);
+
+        terminal
+            .draw(|frame| render::draw(frame, &mut app, now))
+            .expect("render theme preset");
+        let rendered = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            rendered.contains(&format!("theme: {}", current.as_str())),
+            "header should display active theme {}",
+            current.as_str()
+        );
+        assert!(rendered.contains("t theme"));
+
+        let next = app.cycle_theme();
+        assert_eq!(next, current.next());
+    }
+
+    assert_eq!(visited.as_slice(), ThemeName::all());
+    assert_eq!(app.theme_name, ThemeName::Terminal);
 }

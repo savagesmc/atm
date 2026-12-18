@@ -127,6 +127,8 @@ remote_poll_interval_ms = 1500
 working_hysteresis_ms = 2500
 hook_stale_secs = 900
 preview_scrollback_lines = 2000
+theme = "terminal"
+preview_colors = "adapt"
 auto_detect_ssh = true
 ssh_ignore_hosts = ["github.com", "gitlab.com"]
 
@@ -162,6 +164,8 @@ working_patterns = ["Thinking\\.\\.\\.", "Executing"]
 | `working_hysteresis_ms` | `2500` | Quiet period in milliseconds before a heuristic `Working -> Idle` transition settles to `Done`. |
 | `hook_stale_secs` | `900` | Age in seconds after which `@atm_state` hook options expire. |
 | `preview_scrollback_lines` | `2000` | Scrollback lines captured for the selected preview pane (`0` captures full `tmux` history with `-S -`). Background panes capture 120 lines (`-S -120`). |
+| `theme` | `"terminal"` | UI color scheme: `"terminal"`, `"midnight"`, `"tokyo-night"`, `"catppuccin-mocha"`, `"gruvbox-dark"`, `"nord"`, or `"rose-pine"`. `"terminal"` inherits the terminal background and ANSI palette. |
+| `preview_colors` | `"adapt"` | Preview ANSI color mode: `"adapt"` remaps neutral canvas and surface backgrounds to the active theme while keeping syntax and highlight colors; `"theme"` also remaps foreground colors to the active theme palette; `"passthrough"` keeps remote ANSI colors unchanged. |
 | `auto_detect_ssh` | `true` | Enables active SSH host auto-detection. |
 | `ssh_ignore_hosts` | `["github.com", "gitlab.com"]` | Hostnames or targets excluded from active SSH auto-detection. |
 
@@ -235,23 +239,29 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 | `c` | Copy a pane locator command to the clipboard (OSC 52 fallback). |
 | `f` | Cycle filter: `All`, `Attention`, and each monitored host. |
 | `s` | Toggle sort order between `Urgency` and `Host/Session`. |
+| `t` | Cycle through built-in UI themes. |
 | `r` | Force an immediate refresh across all hosts. |
 | `?` | Toggle the Help modal. |
 | `q` / `Ctrl+c` | Quit `atm`. |
 
 Terminal bracketed paste in Browse mode opens the Prompt Composer for the selected pane. It inserts pasted text, attaches a dropped or pasted local image path, or reads the system clipboard on an empty paste.
 
-### Quick-Action Modal (`a`)
+### Quick-Action Bar (`a`)
+
+The Quick-Action bar docks at the bottom of the screen so the live preview stays visible while you navigate interactive prompts. Navigation and toggle keys keep the bar open and trigger a quick preview refresh; confirmation and exit keys close it.
 
 | Key | Action |
 |-----|--------|
-| `y` | Send `y` to the selected agent pane. |
-| `n` | Send `n` to the selected agent pane. |
-| `1` - `9` | Send choice digit `1` through `9`. |
-| `Enter` | Send `Enter`. |
-| `e` | Send `Escape`. |
-| `c` | Send `Ctrl+C` (`C-c`). |
-| `Esc` / `q` / `Ctrl+c` | Cancel and return to Browse mode. |
+| `Up` / `Down` / `Left` / `Right` | Send arrow keys (`Up`, `Down`, `Left`, `Right`); keeps Quick-Action open. |
+| `Tab` / `Shift+Tab` | Send `Tab` / `BTab`; keeps Quick-Action open. |
+| `Space` / `Backspace` | Send `Space` / `BSpace`; keeps Quick-Action open. |
+| `Enter` | Send `Enter` and close Quick-Action. |
+| `y` | Send `y` and close Quick-Action. |
+| `n` | Send `n` and close Quick-Action. |
+| `1` - `9` | Send choice digit `1` through `9` and close Quick-Action. |
+| `e` | Send `Escape` and close Quick-Action. |
+| `c` | Send `Ctrl+C` (`C-c`) and close Quick-Action. |
+| `Esc` / `q` / `Ctrl+c` | Close Quick-Action and return to Browse mode. |
 
 ### Prompt Composer (`i`)
 
@@ -295,7 +305,7 @@ The composer normalizes `CRLF` and `CR` line endings to `LF` and strips control 
 | `Left-click` | Roster (Browse) | Select the clicked pane (acknowledges an unacknowledged `DONE` pane). |
 | `Left-drag` | Split border (Browse, Compose) | Resize the roster and preview panes horizontally (15%-75%). |
 | `Scroll wheel` | Roster (Browse) | Move pane selection up or down (acknowledges an unacknowledged `DONE` pane). |
-| `Scroll wheel` | Preview (Browse, Compose) | Scroll live preview up or down by 3 lines per tick. |
+| `Scroll wheel` | Preview (Browse, Compose, Quick-Action) | Scroll live preview up or down by 3 lines per tick. |
 | `Left-drag` | Preview (Browse) | Select preview text and auto-copy to the clipboard on release (OSC 52 fallback). Soft-wrapped lines rejoin without artificial newlines. Dragging past the top or bottom border auto-scrolls by 2 lines. |
 | `Right-click` | Preview (Browse) | Re-copy the active preview text selection to the clipboard (OSC 52 fallback). |
 | `Right-click` / `Middle-click` | Anywhere (Compose) | Paste an image or text from the system clipboard into the Prompt Composer. |

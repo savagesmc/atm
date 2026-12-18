@@ -88,6 +88,14 @@ pub enum QuickKey {
     Yes,
     No,
     Choice(u8),
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    BackTab,
+    Space,
+    Backspace,
     Enter,
     Escape,
     Interrupt,
@@ -100,6 +108,14 @@ impl QuickKey {
             Self::No => Ok("n".to_string()),
             Self::Choice(d) if (1..=9).contains(&d) => Ok(d.to_string()),
             Self::Choice(d) => Err(ActionError::InvalidChoice(d)),
+            Self::Up => Ok("Up".to_string()),
+            Self::Down => Ok("Down".to_string()),
+            Self::Left => Ok("Left".to_string()),
+            Self::Right => Ok("Right".to_string()),
+            Self::Tab => Ok("Tab".to_string()),
+            Self::BackTab => Ok("BTab".to_string()),
+            Self::Space => Ok("Space".to_string()),
+            Self::Backspace => Ok("BSpace".to_string()),
             Self::Enter => Ok("Enter".to_string()),
             Self::Escape => Ok("Escape".to_string()),
             Self::Interrupt => Ok("C-c".to_string()),
@@ -111,10 +127,36 @@ impl QuickKey {
             Self::Yes => "y".to_string(),
             Self::No => "n".to_string(),
             Self::Choice(d) => d.to_string(),
+            Self::Up => "Up".to_string(),
+            Self::Down => "Down".to_string(),
+            Self::Left => "Left".to_string(),
+            Self::Right => "Right".to_string(),
+            Self::Tab => "Tab".to_string(),
+            Self::BackTab => "Shift+Tab".to_string(),
+            Self::Space => "Space".to_string(),
+            Self::Backspace => "Backspace".to_string(),
             Self::Enter => "Enter".to_string(),
             Self::Escape => "Escape".to_string(),
             Self::Interrupt => "Ctrl+C".to_string(),
         }
+    }
+
+    /// Navigation and toggle keys keep Quick Action open so the user can step
+    /// through interactive TUI dialogs (such as arrow-key approval buttons or
+    /// multi-select prompts) while watching the live preview update, then press
+    /// `Enter` to confirm.
+    pub fn keeps_modal_open(self) -> bool {
+        matches!(
+            self,
+            Self::Up
+                | Self::Down
+                | Self::Left
+                | Self::Right
+                | Self::Tab
+                | Self::BackTab
+                | Self::Space
+                | Self::Backspace
+        )
     }
 }
 

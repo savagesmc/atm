@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::ui::theme::{PreviewColorMode, ThemeName};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum NotifyBackend {
@@ -73,6 +75,8 @@ pub struct Config {
     pub hook_stale_secs: u64,
     #[serde(default = "default_preview_scrollback_lines")]
     pub preview_scrollback_lines: u32,
+    pub theme: ThemeName,
+    pub preview_colors: PreviewColorMode,
     pub auto_detect_ssh: bool,
     pub ssh_ignore_hosts: Vec<String>,
     pub notifications: NotificationConfig,
@@ -88,6 +92,8 @@ impl Default for Config {
             working_hysteresis_ms: 2500,
             hook_stale_secs: 900,
             preview_scrollback_lines: default_preview_scrollback_lines(),
+            theme: ThemeName::default(),
+            preview_colors: PreviewColorMode::default(),
             auto_detect_ssh: true,
             ssh_ignore_hosts: vec!["github.com".to_string(), "gitlab.com".to_string()],
             notifications: NotificationConfig::default(),
@@ -175,6 +181,13 @@ hook_stale_secs = 900
 
 # Scrollback lines captured for the currently selected pane (0 = full pane history).
 preview_scrollback_lines = 2000
+
+# UI color theme: "terminal", "midnight", "tokyo-night", "catppuccin-mocha",
+# "gruvbox-dark", "nord", or "rose-pine".
+theme = "terminal"
+
+# Preview ANSI color mode: "adapt", "theme", or "passthrough".
+preview_colors = "adapt"
 
 # Automatically discover SSH hosts from active local ssh processes.
 auto_detect_ssh = true
