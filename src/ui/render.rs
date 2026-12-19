@@ -17,6 +17,7 @@ use crate::model::{
 };
 use crate::supervisor::HostInfo;
 use crate::ui::app::{AppState, DragState, FilterMode, InputMode, SoftWrapKind, TextPos};
+use crate::ui::launch_modal::{GitChoice, LaunchStep};
 use crate::ui::table;
 use crate::ui::theme::{adapt_preview_colors, Theme};
 
@@ -87,13 +88,15 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
     match state.mode {
         InputMode::Compose => render_composer(frame, state, chunks[2], &theme),
         InputMode::QuickAction => render_quick_action_bar(frame, state, chunks[2], now, &theme),
-        InputMode::Browse | InputMode::Help => {
+        InputMode::Browse | InputMode::Help | InputMode::Launch => {
             render_bottom_bar(frame, state, chunks[2], now, &theme)
         }
     }
 
     if state.mode == InputMode::Help {
         render_help_modal(frame, area, &theme);
+    } else if state.mode == InputMode::Launch {
+        render_launch_modal(frame, state, area, &theme);
     }
 }
 
@@ -768,7 +771,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
 
 fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant, theme: &Theme) {
     let bg = Style::default().bg(theme.header_bg).fg(theme.muted);
-    let hints = " j/k nav  Tab next  a act  i prompt  [/] split  w wrap  m mouse  c copy  f filter  s sort  t theme  ? help  q quit";
+    let hints = " j/k nav  Tab next  N/+ new  a act  i prompt  [/] split  w wrap  m mouse  c copy  f filter  s sort  t theme  ? help  q quit";
 
     if let Some((toast_msg, is_error)) = state.active_toast(now) {
         let toast_display = format!(" {toast_msg} ");
@@ -986,7 +989,7 @@ fn render_quick_action_bar(
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let popup = centered_rect(86, 30, area);
+    let popup = centered_rect(86, 32, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -1060,6 +1063,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
         )),
         help_row(
+            "N / +",
+            "Launch a new agent locally or over SSH (with git worktree/branch)",
+            theme,
+        ),
+        help_row(
             "a",
             "Quick Action (Arrows, Tab, Space, Enter, y/n/1-9, e, c)",
             theme,
@@ -1106,6 +1114,437 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
     frame.render_widget(paragraph, popup);
 }
 
+fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let Some(modal) = &state.launch_modal else {
+        return;
+    };
+
+    let popup = centered_rect(86, 24, area);
+    frame.render_widget(Clear, popup);
+
+    let step_idx = match modal.step {
+        LaunchStep::Host | LaunchStep::InspectingHost => 1,
+        LaunchStep::Agent => 2,
+        LaunchStep::Directory | LaunchStep::InspectingDir => 3,
+        LaunchStep::GitOptions | LaunchStep::BranchName => 4,
+        LaunchStep::TmuxTarget | LaunchStep::Launching => 5,
+    };
+
+    let mut block = Block::default()
+        .title(Span::styled(
+            format!(" Launch New Agent ({step_idx}/5) "),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg));
+
+    let footer_hint = if modal.is_text_step() {
+        " Enter confirm  Tab pick/cycle  Ctrl+W/U edit  Shift+Tab/Ctrl+B back  Esc cancel "
+    } else {
+        " j/k/Arrows select  Enter confirm  Backspace/Ctrl+B back  Esc cancel "
+    };
+    block = block.title_bottom(
+        Line::from(Span::styled(footer_hint, Style::default().fg(theme.muted)))
+            .alignment(Alignment::Center),
+    );
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 4 || inner.height < 4 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // Compact breadcrumb showing prior selections.
+    let mut crumbs: Vec<Span<'static>> = Vec::new();
+    let step_labels = ["1.Host", "2.Agent", "3.Dir", "4.Git", "5.Tmux"];
+    for (i, label) in step_labels.iter().enumerate() {
+        if i > 0 {
+            crumbs.push(Span::styled(" › ", Style::default().fg(theme.muted)));
+        }
+        let st = match (i + 1).cmp(&step_idx) {
+            std::cmp::Ordering::Equal => Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+            std::cmp::Ordering::Less => Style::default().fg(theme.done),
+            std::cmp::Ordering::Greater => Style::default().fg(theme.muted),
+        };
+        crumbs.push(Span::styled((*label).to_string(), st));
+    }
+    lines.push(Line::from(crumbs));
+    lines.push(Line::from(""));
+
+    let mut cursor_pos: Option<(u16, u16)> = None;
+
+    match modal.step {
+        LaunchStep::Host => {
+            lines.push(Line::from(Span::styled(
+                "Select target host:",
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            for (idx, host) in modal.hosts.iter().enumerate() {
+                let selected = idx == modal.host_idx;
+                let marker = if selected { "▸ " } else { "  " };
+                let style = if selected {
+                    Style::default()
+                        .bg(theme.selected_bg)
+                        .fg(theme.text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                lines.push(Line::from(Span::styled(format!("{marker}{host}"), style)));
+            }
+        }
+        LaunchStep::InspectingHost => {
+            let host = modal.selected_host().unwrap_or("host");
+            lines.push(Line::from(Span::styled(
+                format!("Inspecting '{host}' for installed coding agents and tmux sessions..."),
+                Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
+            )));
+        }
+        LaunchStep::Agent => {
+            let host = modal.selected_host().unwrap_or("host");
+            lines.push(Line::from(Span::styled(
+                format!("Select coding agent installed on '{host}':"),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            if let Some(info) = &modal.host_info {
+                if info.installed_agents.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "No supported coding agents found on '{host}'. Press Backspace to pick another host."
+                        ),
+                        Style::default().fg(theme.wait),
+                    )));
+                } else {
+                    for (idx, agent) in info.installed_agents.iter().enumerate() {
+                        let selected = idx == modal.agent_idx;
+                        let marker = if selected { "▸ " } else { "  " };
+                        let style = if selected {
+                            Style::default()
+                                .bg(theme.selected_bg)
+                                .fg(theme.text)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text)
+                        };
+                        lines.push(Line::from(Span::styled(
+                            format!("{marker}{}  ({})", agent.display_name, agent.binary),
+                            style,
+                        )));
+                    }
+                }
+            }
+        }
+        LaunchStep::Directory => {
+            let host = modal.selected_host().unwrap_or("host");
+            let agent = modal
+                .selected_agent()
+                .map(|a| a.display_name.as_str())
+                .unwrap_or("agent");
+            lines.push(Line::from(Span::styled(
+                format!("Working directory on '{host}' for {agent}:"),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            let input_row = lines.len() as u16;
+            let prompt_prefix = "Path: ";
+            let input_budget = (inner.width as usize).saturating_sub(prompt_prefix.width());
+            let (visible_path, cursor_offset) =
+                fit_single_line_input(&modal.dir_input, input_budget);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    prompt_prefix,
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(visible_path, Style::default().fg(theme.text)),
+            ]));
+            let col = (prompt_prefix.width() + cursor_offset)
+                .min(inner.width.saturating_sub(1) as usize) as u16;
+            cursor_pos = Some((inner.x + col, inner.y + input_row));
+
+            lines.push(Line::from(""));
+            let candidates = modal.dir_candidates();
+            let loading_suffix = if modal.is_dir_listing_loading() {
+                "  [loading subfolders...]"
+            } else {
+                ""
+            };
+            let list_header = if modal.dir_input.trim().is_empty() {
+                format!(
+                    "Matches ({}) - type to filter, '/' for subfolders, Tab to drill in:{loading_suffix}",
+                    candidates.len()
+                )
+            } else {
+                format!(
+                    "Matches ({}) - Up/Down select, Tab drill in, Enter confirm:{loading_suffix}",
+                    candidates.len()
+                )
+            };
+            lines.push(Line::from(Span::styled(
+                list_header,
+                Style::default().fg(theme.muted),
+            )));
+
+            if candidates.is_empty() {
+                let empty_msg = if modal.is_dir_listing_loading() {
+                    "  Loading directory contents..."
+                } else {
+                    "  (no matching folders; press Enter to inspect typed path directly)"
+                };
+                lines.push(Line::from(Span::styled(
+                    empty_msg,
+                    Style::default().fg(theme.muted),
+                )));
+            } else {
+                let max_show = inner.height.saturating_sub(lines.len() as u16 + 3) as usize;
+                let max_show = max_show.max(1);
+                let scroll = modal
+                    .dir_suggestion_idx
+                    .map(|idx| idx.saturating_sub(max_show.saturating_sub(1)))
+                    .unwrap_or(0);
+                for (idx, cand) in candidates.iter().enumerate().skip(scroll).take(max_show) {
+                    let selected = modal.dir_suggestion_idx == Some(idx);
+                    let marker = if selected { "▸ " } else { "  " };
+                    let style = if selected {
+                        Style::default()
+                            .bg(theme.selected_bg)
+                            .fg(theme.text)
+                            .add_modifier(Modifier::BOLD)
+                    } else if cand.is_current_dir {
+                        Style::default().fg(theme.done)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("{marker}{}", cand.display),
+                        style,
+                    )));
+                }
+            }
+        }
+        LaunchStep::InspectingDir => {
+            lines.push(Line::from(Span::styled(
+                format!("Checking directory and git state: {}...", modal.dir_input),
+                Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
+            )));
+        }
+        LaunchStep::GitOptions => {
+            if let Some(info) = &modal.dir_info {
+                let branch = info.current_branch.as_deref().unwrap_or("detached HEAD");
+                let dirty_tag = if info.is_dirty { " [dirty]" } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled("Git repo: ", Style::default().fg(theme.muted)),
+                    Span::styled(
+                        info.repo_root
+                            .as_deref()
+                            .unwrap_or(&info.abs_path)
+                            .to_string(),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                let branch_style = if info.is_protected_branch {
+                    Style::default().fg(theme.wait).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.done).add_modifier(Modifier::BOLD)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("Current branch: ", Style::default().fg(theme.muted)),
+                    Span::styled(format!("{branch}{dirty_tag}"), branch_style),
+                ]));
+                if info.is_protected_branch {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "Warning: '{branch}' is a main/develop branch. Creating a worktree or feature branch is recommended."
+                        ),
+                        Style::default().fg(theme.wait),
+                    )));
+                }
+                lines.push(Line::from(""));
+                for (idx, opt) in modal.git_options.iter().enumerate() {
+                    let selected = idx == modal.git_idx;
+                    let marker = if selected { "▸ " } else { "  " };
+                    let style = if selected {
+                        Style::default()
+                            .bg(theme.selected_bg)
+                            .fg(theme.text)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("{marker}{}", opt.label(info)),
+                        style,
+                    )));
+                }
+            }
+        }
+        LaunchStep::BranchName => {
+            let mode_label = match modal.selected_git_choice() {
+                Some(GitChoice::CreateWorktree) => "New branch name for git worktree:",
+                _ => "New branch name:",
+            };
+            lines.push(Line::from(Span::styled(
+                mode_label,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                "Press Tab to cycle prefix (feat/ -> fix/ -> chore/ -> refactor/)",
+                Style::default().fg(theme.muted),
+            )));
+            lines.push(Line::from(""));
+            let input_row = lines.len() as u16;
+            let prefix = "Branch: ";
+            let input_budget = (inner.width as usize).saturating_sub(prefix.width());
+            let (visible_branch, cursor_offset) =
+                fit_single_line_input(&modal.branch_input, input_budget);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    prefix,
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(visible_branch, Style::default().fg(theme.text)),
+            ]));
+            let col =
+                (prefix.width() + cursor_offset).min(inner.width.saturating_sub(1) as usize) as u16;
+            cursor_pos = Some((inner.x + col, inner.y + input_row));
+
+            if let Some(wt_preview) = modal.preview_worktree_path() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("Sibling worktree: ", Style::default().fg(theme.muted)),
+                    Span::styled(wt_preview, Style::default().fg(theme.done)),
+                ]));
+            }
+        }
+        LaunchStep::TmuxTarget => {
+            let host = modal.selected_host().unwrap_or("host");
+            let agent = modal
+                .selected_agent()
+                .map(|a| a.display_name.as_str())
+                .unwrap_or("agent");
+            let dir = modal
+                .dir_info
+                .as_ref()
+                .map(|d| d.abs_path.as_str())
+                .unwrap_or(&modal.dir_input);
+            lines.push(Line::from(Span::styled(
+                "Confirm tmux placement & launch:",
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(vec![
+                Span::styled("  Host / Agent: ", Style::default().fg(theme.muted)),
+                Span::styled(format!("{host} / {agent}"), Style::default().fg(theme.text)),
+            ]));
+            let git_summary = match modal.selected_git_choice() {
+                Some(GitChoice::CreateWorktree) => {
+                    let wt = modal.preview_worktree_path().unwrap_or_default();
+                    format!("worktree {} -> {wt}", modal.branch_input)
+                }
+                Some(GitChoice::CreateBranch) => {
+                    format!("new branch {} in {dir}", modal.branch_input)
+                }
+                _ => dir.to_string(),
+            };
+            let target_budget = (inner.width as usize).saturating_sub("  Target:       ".width());
+            lines.push(Line::from(vec![
+                Span::styled("  Target:       ", Style::default().fg(theme.muted)),
+                Span::styled(
+                    truncate_to_width(&git_summary, target_budget),
+                    Style::default().fg(theme.done),
+                ),
+            ]));
+            lines.push(Line::from(""));
+            for (idx, opt) in modal.tmux_options.iter().enumerate() {
+                let selected = idx == modal.tmux_idx;
+                let marker = if selected { "▸ " } else { "  " };
+                let style = if selected {
+                    Style::default()
+                        .bg(theme.selected_bg)
+                        .fg(theme.text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                match opt {
+                    crate::ui::launch_modal::TmuxChoice::NewSession { session_name }
+                        if selected =>
+                    {
+                        let row_y = lines.len() as u16;
+                        let label_prefix = format!("{marker}Create new tmux session: ");
+                        let budget = (inner.width as usize).saturating_sub(label_prefix.width());
+                        let (visible_name, cursor_offset) =
+                            fit_single_line_input(session_name, budget);
+                        lines.push(Line::from(vec![
+                            Span::styled(label_prefix.clone(), style),
+                            Span::styled(visible_name, style.fg(theme.accent)),
+                        ]));
+                        let col = (label_prefix.width() + cursor_offset)
+                            .min(inner.width.saturating_sub(1) as usize)
+                            as u16;
+                        cursor_pos = Some((inner.x + col, inner.y + row_y));
+                    }
+                    _ => {
+                        lines.push(Line::from(Span::styled(
+                            format!("{marker}{}", opt.label()),
+                            style,
+                        )));
+                    }
+                }
+            }
+            if matches!(
+                modal.selected_tmux_choice(),
+                Some(crate::ui::launch_modal::TmuxChoice::NewSession { .. })
+            ) {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Type to rename the new tmux session (Ctrl+W/Ctrl+U edit), Up/Down to switch.",
+                    Style::default().fg(theme.muted),
+                )));
+            }
+        }
+        LaunchStep::Launching => {
+            let host = modal.selected_host().unwrap_or("host");
+            let agent = modal
+                .selected_agent()
+                .map(|a| a.display_name.as_str())
+                .unwrap_or("agent");
+            lines.push(Line::from(Span::styled(
+                format!("Launching {agent} on '{host}'..."),
+                Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+
+    if let Some(err) = &modal.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("Error: {err}"),
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, inner);
+
+    if let Some((cx, cy)) = cursor_pos {
+        if cy < inner.y + inner.height {
+            frame.set_cursor_position((cx, cy));
+        }
+    }
+}
+
 fn help_row<'a>(keys: &'a str, desc: &'a str, theme: &Theme) -> Line<'a> {
     Line::from(vec![
         Span::styled(
@@ -1125,6 +1564,42 @@ fn key_span<'a>(label: &'a str, theme: &Theme) -> Span<'a> {
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     )
+}
+
+pub fn fit_single_line_input(value: &str, max_width: usize) -> (String, usize) {
+    if max_width == 0 {
+        return (String::new(), 0);
+    }
+    let budget = max_width.saturating_sub(1);
+    let total_w = value.width();
+    if total_w <= budget {
+        return (value.to_string(), total_w);
+    }
+    if budget == 0 {
+        return (String::new(), 0);
+    }
+    if budget == 1 {
+        return ("…".to_string(), 1);
+    }
+    let tail_budget = budget - 1;
+    let mut rev_chars = Vec::new();
+    let mut used = 0usize;
+    for ch in value.chars().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > tail_budget {
+            break;
+        }
+        rev_chars.push(ch);
+        used += cw;
+    }
+    rev_chars.reverse();
+    let mut out = String::with_capacity(used + 3);
+    out.push('…');
+    for ch in rev_chars {
+        out.push(ch);
+    }
+    let w = out.width();
+    (out, w)
 }
 
 fn centered_rect(max_width: u16, max_height: u16, area: Rect) -> Rect {
@@ -1669,8 +2144,11 @@ fn is_reflowable_common(line: &PreparedLine) -> bool {
         return false;
     }
 
-    // Pipe tables
-    if trimmed.starts_with('|') || line.plain.matches('|').count() >= 2 {
+    // Pipe tables and multi-column layouts (e.g. side-by-side TUI sidebars)
+    if trimmed.starts_with('|')
+        || line.plain.matches('|').count() >= 2
+        || has_wide_column_gap(trimmed)
+    {
         return false;
     }
 
@@ -1692,6 +2170,21 @@ fn is_reflowable_common(line: &PreparedLine) -> bool {
     }
 
     true
+}
+
+fn has_wide_column_gap(trimmed: &str) -> bool {
+    let mut run = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' {
+            run += 1;
+            if run >= 6 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
 }
 
 fn is_vivid_bg(color: Color) -> bool {

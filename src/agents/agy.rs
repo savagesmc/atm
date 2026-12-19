@@ -1,4 +1,4 @@
-use crate::agents::{AgentPlugin, CommandLineView};
+use crate::agents::{AgentLaunchSpec, AgentPlugin, CommandLineView};
 use crate::detector::parsers::agy::AgyParser;
 use crate::detector::parsers::{AgentParser, HeuristicAssessment};
 use crate::model::{AgentKind, RawPane};
@@ -18,5 +18,13 @@ impl AgentPlugin for AgyPlugin {
 
     fn parse_state(&self, pane: &RawPane, plain_lines: &[String]) -> HeuristicAssessment {
         AgyParser.parse(pane, plain_lines)
+    }
+
+    fn launch_spec(&self) -> Option<AgentLaunchSpec> {
+        Some(AgentLaunchSpec {
+            binaries: &["agy", "antigravity-cli"],
+            launch_command: "agy",
+            display_name: "Antigravity (agy)",
+        })
     }
 }

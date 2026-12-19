@@ -271,6 +271,14 @@ impl HostTransport for SshTransport {
         false
     }
 
+    fn tmux_bin(&self) -> Option<&str> {
+        self.tmux_bin.as_deref()
+    }
+
+    fn tmux_socket(&self) -> Option<&str> {
+        self.tmux_socket.as_deref()
+    }
+
     async fn probe(
         &self,
         capture_panes: &[String],
@@ -303,6 +311,10 @@ impl HostTransport for SshTransport {
         let remote_cmd = self.build_tmux_remote_command(args);
         self.run_ssh_command(&[&remote_cmd], stdin_data, SSH_EXEC_TIMEOUT)
             .await
+    }
+
+    async fn exec_shell(&self, script: &str) -> Result<String> {
+        self.exec_remote_shell(script).await
     }
 
     async fn upload_file(&self, remote_path: &str, bytes: &[u8]) -> Result<()> {

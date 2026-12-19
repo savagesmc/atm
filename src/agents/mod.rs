@@ -20,6 +20,18 @@ pub enum ImageDeliveryStyle {
     MultiImageSlashCommand,
 }
 
+/// Launch metadata declared by an agent plugin so `atm` can detect whether the
+/// agent is installed on a target host and spawn it in a new tmux pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentLaunchSpec {
+    /// Candidate binary names checked via `command -v` on the target host.
+    pub binaries: &'static [&'static str],
+    /// Command executed interactively inside the newly created tmux pane.
+    pub launch_command: &'static str,
+    /// Human-friendly label shown in the New Agent picker.
+    pub display_name: &'static str,
+}
+
 /// Optional read-only Python probe fragments owned by an agent plugin.
 #[derive(Debug, Clone, Copy)]
 pub struct AgentProbeSpec {
@@ -196,6 +208,11 @@ pub trait AgentPlugin: Send + Sync {
     fn probe_spec(&self) -> Option<AgentProbeSpec> {
         None
     }
+
+    /// Optional launch metadata for discovering and starting this agent on a host.
+    fn launch_spec(&self) -> Option<AgentLaunchSpec> {
+        None
+    }
 }
 
 static CLAUDE_PLUGIN: claude::ClaudePlugin = claude::ClaudePlugin;
@@ -264,6 +281,14 @@ pub fn registered_probe_specs() -> Vec<AgentProbeSpec> {
     BUILTIN_PLUGINS
         .iter()
         .filter_map(|p| p.probe_spec())
+        .collect()
+}
+
+/// Collect all registered built-in agent launch specs paired with their `AgentKind`.
+pub fn registered_launch_specs() -> Vec<(AgentKind, AgentLaunchSpec)> {
+    BUILTIN_PLUGINS
+        .iter()
+        .filter_map(|p| p.launch_spec().map(|spec| (p.kind(), spec)))
         .collect()
 }
 

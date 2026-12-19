@@ -4,8 +4,9 @@ use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthChar;
 
 use crate::actions::{ImageAttachment, MAX_COMPOSER_ATTACHMENTS};
-use crate::model::{PaneKey, TrackedPane};
+use crate::model::{HostHealth, PaneKey, TrackedPane};
 use crate::supervisor::DashboardSnapshot;
+use crate::ui::launch_modal::LaunchModalState;
 use crate::ui::theme::{PreviewColorMode, ThemeName};
 
 const TOAST_INFO_DURATION: Duration = Duration::from_secs(4);
@@ -21,6 +22,7 @@ pub enum InputMode {
     Browse,
     QuickAction,
     Compose,
+    Launch,
     Help,
 }
 
@@ -132,7 +134,9 @@ impl SoftWrapKind {
 pub struct AppState {
     pub snapshot: DashboardSnapshot,
     pub selected_key: Option<PaneKey>,
+    pub pending_select_key: Option<PaneKey>,
     pub modal_target: Option<PaneKey>,
+    pub launch_modal: Option<LaunchModalState>,
     pub mode: InputMode,
     pub sort: SortMode,
     pub filter: FilterMode,
@@ -156,6 +160,8 @@ pub struct AppState {
     pub preview_soft_wrapped: Vec<bool>,
     pub preview_soft_wrap_kinds: Vec<SoftWrapKind>,
     pub preview_synthetic_indents: Vec<usize>,
+    pub last_synced_pane_size: Option<(PaneKey, u16, u16)>,
+    pub resize_sync_not_before: Option<Instant>,
 }
 
 impl Default for AppState {
@@ -169,7 +175,9 @@ impl AppState {
         Self {
             snapshot: DashboardSnapshot::default(),
             selected_key: None,
+            pending_select_key: None,
             modal_target: None,
+            launch_modal: None,
             mode: InputMode::Browse,
             sort: SortMode::Urgency,
             filter: FilterMode::All,
@@ -193,6 +201,8 @@ impl AppState {
             preview_soft_wrapped: Vec::new(),
             preview_soft_wrap_kinds: Vec::new(),
             preview_synthetic_indents: Vec::new(),
+            last_synced_pane_size: None,
+            resize_sync_not_before: None,
         }
     }
 
@@ -590,10 +600,48 @@ impl AppState {
         true
     }
 
+    pub fn enter_launch(&mut self) -> bool {
+        let mut hosts: Vec<String> = self
+            .snapshot
+            .hosts
+            .iter()
+            .filter(|h| matches!(h.health, HostHealth::Connected | HostHealth::Degraded(_)))
+            .map(|h| h.name.clone())
+            .collect();
+        if hosts.is_empty() {
+            hosts = self.available_host_names();
+        }
+        if hosts.is_empty() {
+            hosts.push("local".to_string());
+        }
+        let preferred = self
+            .selected_pane()
+            .map(|p| p.key.host.as_str())
+            .or(Some("local"));
+        self.launch_modal = Some(LaunchModalState::new(hosts, preferred));
+        self.modal_target = None;
+        self.mode = InputMode::Launch;
+        true
+    }
+
+    pub fn known_dirs_for_host(&self, host: &str) -> Vec<String> {
+        let mut dirs = Vec::new();
+        for pane in &self.snapshot.panes {
+            if pane.key.host == host {
+                let p = pane.raw.pane_current_path.trim();
+                if !p.is_empty() && !dirs.iter().any(|d| d == p) {
+                    dirs.push(p.to_string());
+                }
+            }
+        }
+        dirs
+    }
+
     pub fn cancel_modal(&mut self) {
         if self.mode == InputMode::Compose {
             self.composer_clear();
         }
+        self.launch_modal = None;
         self.modal_target = None;
         self.mode = InputMode::Browse;
     }
@@ -833,6 +881,14 @@ impl AppState {
             .into_iter()
             .map(|p| p.key.clone())
             .collect();
+
+        if let Some(pending) = self.pending_select_key.clone() {
+            if visible_keys.contains(&pending) {
+                self.pending_select_key = None;
+                self.set_selected(pending);
+                return;
+            }
+        }
 
         if let Some(selected) = &self.selected_key {
             if visible_keys.contains(selected) {

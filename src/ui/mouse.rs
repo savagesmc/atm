@@ -19,6 +19,7 @@ pub enum MouseAction {
 pub fn map_mouse_event(app: &mut AppState, mouse: MouseEvent) -> MouseAction {
     match app.mode {
         InputMode::Help => map_help_mouse(app, mouse),
+        InputMode::Launch => MouseAction::None,
         InputMode::QuickAction => map_quick_action_mouse(app, mouse),
         InputMode::Compose => map_compose_mouse(app, mouse),
         InputMode::Browse => map_browse_mouse(app, mouse),

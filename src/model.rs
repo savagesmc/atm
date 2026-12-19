@@ -555,6 +555,12 @@ pub struct RawPane {
     pub pane_current_path: String,
     #[serde(default)]
     pub pane_alternate_on: bool,
+    #[serde(default)]
+    pub pane_width: u16,
+    #[serde(default)]
+    pub pane_height: u16,
+    #[serde(default)]
+    pub atm_launched: bool,
     pub pane_program_state: Option<String>,
     pub pane_program_name: Option<String>,
     pub pane_program_message: Option<String>,

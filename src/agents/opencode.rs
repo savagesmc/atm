@@ -1,4 +1,4 @@
-use crate::agents::{AgentPlugin, AgentProbeSpec, CommandLineView};
+use crate::agents::{AgentLaunchSpec, AgentPlugin, AgentProbeSpec, CommandLineView};
 use crate::detector::parsers::opencode::OpenCodeParser;
 use crate::detector::parsers::{AgentParser, HeuristicAssessment};
 use crate::model::{AgentKind, RawPane};
@@ -25,6 +25,14 @@ impl AgentPlugin for OpenCodePlugin {
             agent_id: "opencode",
             metadata_py: Some(include_str!("probes/opencode_meta.py")),
             history_py: Some(include_str!("probes/opencode_history.py")),
+        })
+    }
+
+    fn launch_spec(&self) -> Option<AgentLaunchSpec> {
+        Some(AgentLaunchSpec {
+            binaries: &["opencode"],
+            launch_command: "opencode",
+            display_name: "OpenCode",
         })
     }
 }
