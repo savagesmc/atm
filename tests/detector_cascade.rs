@@ -958,3 +958,92 @@ fn ignores_atm_self_pane_probe_scripts_and_inline_script_arguments() {
         Some(AgentKind::Hermes)
     );
 }
+
+#[test]
+fn agy_heuristic_detects_active_turn_checklist_and_background_tasks_without_hooks() {
+    let cfg = Config::default();
+    let now = Utc::now();
+
+    // 1. Active foreground agy turn with checklist pushing the spinner above the last 5 lines.
+    let mut fg_pane = base_pane("agy");
+    fg_pane.captured_ansi = Some(
+        "● Ran (cargo test)\n\
+         ⣻  1/4 steps · Running command... 12s\n\
+           ⎿  ● Step one\n\
+              ○ Step two\n\
+              ○ Step three\n\
+              ○ Step four\n\
+         ────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+         esc to cancel          auto · Gemini Neon · high\n"
+            .into(),
+    );
+    let fg_det = detect_pane(&fg_pane, &cfg, now).expect("agy detected");
+    assert_eq!(fg_det.agent, AgentKind::Agy);
+    assert_eq!(fg_det.source, DetectionSource::Heuristic);
+    assert!(
+        matches!(
+            &fg_det.state,
+            AgentState::Working { detail: Some(d) } if d.contains("Running command...")
+        ),
+        "expected Working with spinner detail, got {:?}",
+        fg_det.state
+    );
+
+    // 2. Remote agy waiting on an active background task shown below the prompt box.
+    let mut bg_pane = base_pane("agy");
+    bg_pane.captured_ansi = Some(
+        "Phase 6 is running now; waiting for completion.\n\
+         ────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+           ● [11:09:54] .venv/bin/python -m demo.worker --workers 16 running\n\
+         ────────────────────────────────────────\n\
+         ? for shortcuts   accept-edits · Gemini Neon · high · 1 task(s) · /tasks\n"
+            .into(),
+    );
+    let bg_det = detect_pane(&bg_pane, &cfg, now).expect("agy detected");
+    assert_eq!(bg_det.source, DetectionSource::Heuristic);
+    assert!(
+        matches!(
+            &bg_det.state,
+            AgentState::Working { detail: Some(d) } if d.contains("demo.worker")
+        ),
+        "expected Working for background task, got {:?}",
+        bg_det.state
+    );
+
+    // 3. Footer-only active task count still detects Working.
+    let mut count_pane = base_pane("agy");
+    count_pane.captured_ansi = Some(
+        "────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+         ? for shortcuts   auto · Gemini Neon · high · 2 task(s) · /tasks\n"
+            .into(),
+    );
+    let count_det = detect_pane(&count_pane, &cfg, now).expect("agy detected");
+    assert!(
+        count_det.state.is_working(),
+        "expected Working for active task count footer, got {:?}",
+        count_det.state
+    );
+
+    // 4. Idle agy with '? for shortcuts' stays Idle even if prose right above mentions spinners or 'running...'.
+    let mut idle_pane = base_pane("agy");
+    idle_pane.captured_ansi = Some(
+        "Fixed spinner ⣻ detection and running... status heuristics.\n\
+         ────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+         ? for shortcuts          auto · Gemini Neon · high\n"
+            .into(),
+    );
+    let idle_det = detect_pane(&idle_pane, &cfg, now).expect("agy detected");
+    assert!(
+        idle_det.state.is_idle(),
+        "expected Idle for idle agy with prose keywords, got {:?}",
+        idle_det.state
+    );
+}
