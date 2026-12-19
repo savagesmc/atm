@@ -829,6 +829,124 @@ fn hook_command_payloads_and_detector_state_parsing_align() {
     assert!(claude_json.contains("transcript_path"));
     assert!(claude_json.contains("@atm_tokens"));
 
+    let agy_json = merge_json_hooks(None, HookAgent::Agy, false)
+        .expect("agy hooks")
+        .expect("agy json");
+    assert!(agy_json.contains("transcriptPath"));
+    assert!(agy_json.contains("@atm_tokens"));
+
+    // End-to-end execution check for Agy Stop hook: verifies `{}` stdout and exact @atm_tokens wire.
+    let parsed_agy: Value = serde_json::from_str(&agy_json).expect("valid agy json");
+    let agy_stop_cmd = parsed_agy["atm-status"]["Stop"][0]["command"]
+        .as_str()
+        .expect("agy stop cmd");
+    let temp = TempDir::new().expect("tempdir");
+    let transcript_path = temp.path().join("transcript.jsonl");
+    fs::write(
+        &transcript_path,
+        concat!(
+            "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":10000,\"output_tokens\":1200,\"cache_read_tokens\":0}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":2500,\"output_tokens\":800,\"cache_read_tokens\":12000}\n"
+        ),
+    )
+    .expect("write transcript");
+
+    let fake_bin = temp.path().join("bin");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake bin");
+    let tmux_log = temp.path().join("tmux.log");
+    let fake_tmux = fake_bin.join("tmux");
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            tmux_log.display()
+        ),
+    )
+    .expect("write fake tmux");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake tmux");
+    }
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+    );
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(agy_stop_cmd)
+        .env("TMUX_PANE", "%0")
+        .env("PATH", path_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agy stop hook");
+    let stdin_json = serde_json::json!({ "transcriptPath": transcript_path }).to_string();
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(stdin_json.as_bytes())
+        .expect("write hook stdin");
+    let out = child.wait_with_output().expect("wait agy stop hook");
+    assert!(out.status.success(), "agy stop hook failed");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "{}",
+        "agy stop hook must output valid empty JSON object"
+    );
+    let logged = fs::read_to_string(&tmux_log).expect("read tmux log");
+    assert!(
+        logged.contains("@atm_tokens ctx=14500 in=12500 out=2000 cache=12000"),
+        "expected exact @atm_tokens wire in tmux calls, got:\n{logged}"
+    );
+
+    // Also verify fallback via artifactDirectoryPath/.system_generated/logs/transcript.jsonl
+    // when transcriptPath is missing or points to a non-existent file.
+    let art_dir = temp.path().join("brain_dir");
+    let logs_dir = art_dir.join(".system_generated").join("logs");
+    fs::create_dir_all(&logs_dir).expect("mkdir logs");
+    fs::write(
+        logs_dir.join("transcript.jsonl"),
+        "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":3000,\"output_tokens\":500,\"cache_read_tokens\":20000}\n",
+    )
+    .expect("write fallback transcript");
+    fs::write(&tmux_log, "").expect("clear log");
+
+    let mut child2 = Command::new("sh")
+        .arg("-c")
+        .arg(agy_stop_cmd)
+        .env("TMUX_PANE", "%0")
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agy stop fallback");
+    let stdin_json2 = serde_json::json!({
+        "transcriptPath": temp.path().join("missing.jsonl"),
+        "artifactDirectoryPath": art_dir,
+    })
+    .to_string();
+    child2
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(stdin_json2.as_bytes())
+        .expect("write fallback stdin");
+    let out2 = child2.wait_with_output().expect("wait fallback");
+    assert!(out2.status.success());
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "{}");
+    let logged2 = fs::read_to_string(&tmux_log).expect("read fallback tmux log");
+    assert!(
+        logged2.contains("@atm_tokens ctx=23000 in=3000 out=500 cache=20000"),
+        "expected artifactDirectoryPath fallback to populate @atm_tokens, got:\n{logged2}"
+    );
+
     let now = Utc::now();
     let cfg = Config::default();
 

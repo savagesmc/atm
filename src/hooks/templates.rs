@@ -132,7 +132,7 @@ pub fn clear_hook_command() -> String {
 }
 
 fn claude_stop_hook_command() -> String {
-    let set_state = r#"[ -n "${TMUX_PANE:-}" ] && tmux set-option -p -t "$TMUX_PANE" @atm_agent "claude" \; set-option -p -t "$TMUX_PANE" @atm_state "done" \; set-option -p -t "$TMUX_PANE" @atm_ts "$(date +%s)" \; set-option -p -t "$TMUX_PANE" @atm_detail "turn complete" 2>/dev/null || true"#;
+    let set_state = r#"[ -n "${TMUX_PANE:-}" ] && tmux set-option -p -t "$TMUX_PANE" @atm_agent "claude" \; set-option -p -t "$TMUX_PANE" @atm_state "done" \; set-option -p -t "$TMUX_PANE" @atm_ts "$(date +%s)" \; set-option -p -t "$TMUX_PANE" @atm_detail "turn complete" </dev/null 2>/dev/null || true"#;
     let py = concat!(
         "import json,os,subprocess,sys\n",
         "try:\n",
@@ -157,11 +157,57 @@ fn claude_stop_hook_command() -> String {
         " if ti>0: parts.append(f'in={ti}')\n",
         " if to>0: parts.append(f'out={to}')\n",
         " if parts:\n",
-        "  subprocess.run(['tmux','set-option','-p','-t',os.environ['TMUX_PANE'],'@atm_tokens',' '.join(parts)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n",
+        "  subprocess.run(['tmux','set-option','-p','-t',os.environ['TMUX_PANE'],'@atm_tokens',' '.join(parts)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n",
         "except Exception: pass"
     );
     format!(
         r#"({set_state}); ([ -n "${{TMUX_PANE:-}}" ] && command -v python3 >/dev/null 2>&1 && python3 -c "{py}" 2>/dev/null || true) {HOOK_COMMAND_MARKER}"#
+    )
+}
+
+fn agy_stop_hook_command() -> String {
+    let set_state = r#"[ -n "${TMUX_PANE:-}" ] && tmux set-option -p -t "$TMUX_PANE" @atm_agent "agy" \; set-option -p -t "$TMUX_PANE" @atm_state "done" \; set-option -p -t "$TMUX_PANE" @atm_ts "$(date +%s)" \; set-option -p -t "$TMUX_PANE" @atm_detail "turn complete" </dev/null 2>/dev/null || true"#;
+    let py = concat!(
+        "import json,os,subprocess,sys\n",
+        "try:\n",
+        " d=json.load(sys.stdin)\n",
+        " a=d.get('artifactDirectoryPath') or ''\n",
+        " cid=d.get('conversationId') or ''\n",
+        " cands=[\n",
+        "  d.get('transcriptPath'),\n",
+        "  d.get('transcript_path'),\n",
+        "  os.path.join(a,'.system_generated','logs','transcript.jsonl') if a else None,\n",
+        "  os.path.expanduser(f'~/.gemini/antigravity-cli/brain/{cid}/.system_generated/logs/transcript.jsonl') if cid else None,\n",
+        "  os.path.expanduser(f'~/.gemini/antigravity/brain/{cid}/.system_generated/logs/transcript.jsonl') if cid else None,\n",
+        " ]\n",
+        " for p in cands:\n",
+        "  if not p or not os.path.isfile(p): continue\n",
+        "  ti=to=ctx=cr_last=0\n",
+        "  with open(p,'r',encoding='utf-8',errors='ignore') as f:\n",
+        "   for ln in f:\n",
+        "    if not ln.strip(): continue\n",
+        "    try: o=json.loads(ln)\n",
+        "    except Exception: continue\n",
+        "    u=(o.get('message') or {}).get('usage') or o.get('usage') or o\n",
+        "    if not isinstance(u,dict): continue\n",
+        "    i=int(u.get('input_tokens') or u.get('inputTokens') or 0)\n",
+        "    o2=int(u.get('output_tokens') or u.get('outputTokens') or 0)\n",
+        "    cr=int(u.get('cache_read_tokens') or u.get('cacheReadTokens') or u.get('cache_read_input_tokens') or 0)\n",
+        "    if i or o2 or cr:\n",
+        "     ti+=i; to+=o2\n",
+        "     if i+cr>0: ctx=i+cr; cr_last=cr\n",
+        "  parts=[]\n",
+        "  if ctx>0: parts.append(f'ctx={ctx}')\n",
+        "  if ti>0: parts.append(f'in={ti}')\n",
+        "  if to>0: parts.append(f'out={to}')\n",
+        "  if cr_last>0: parts.append(f'cache={cr_last}')\n",
+        "  if parts:\n",
+        "   subprocess.run(['tmux','set-option','-p','-t',os.environ['TMUX_PANE'],'@atm_tokens',' '.join(parts)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n",
+        "   break\n",
+        "except Exception: pass"
+    );
+    format!(
+        r#"({set_state}); ([ -n "${{TMUX_PANE:-}}" ] && command -v python3 >/dev/null 2>&1 && python3 -c "{py}" 2>/dev/null || true); printf '{{}}\n' {HOOK_COMMAND_MARKER}"#
     )
 }
 
@@ -850,10 +896,7 @@ fn json_hook_events(agent: HookAgent) -> Result<Vec<(&'static str, String)>> {
                     "PreInvocation",
                     hook_command(HookAgent::Agy, "working", "invocation started"),
                 ),
-                (
-                    "Stop",
-                    hook_command(HookAgent::Agy, "done", "turn complete"),
-                ),
+                ("Stop", agy_stop_hook_command()),
             ])
         }
         _ => bail!(
