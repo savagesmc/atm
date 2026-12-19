@@ -1592,10 +1592,12 @@ fn try_load_image_from_pasted_path_handles_formats_dimensions_and_rejections() {
     assert_eq!(dq.filename, "my shot 1.png");
 
     // 3. file:// URL with %20 percent-encoding
-    let file_url = format!(
-        "file://{}",
-        spaced_path.to_str().unwrap().replace(' ', "%20")
-    );
+    let raw_spaced = spaced_path.to_str().unwrap().replace(' ', "%20");
+    let file_url = if raw_spaced.starts_with('/') {
+        format!("file://{raw_spaced}")
+    } else {
+        format!("file:///{}", raw_spaced.replace('\\', "/"))
+    };
     let url_img = try_load_image_from_pasted_path(&file_url)
         .expect("file url ok")
         .expect("file url some");
@@ -1603,11 +1605,14 @@ fn try_load_image_from_pasted_path_handles_formats_dimensions_and_rejections() {
     assert_eq!((url_img.width, url_img.height), (Some(1280), Some(720)));
 
     // 4. POSIX backslash-escaped spaces (Terminal/iTerm drag-and-drop)
-    let escaped = spaced_path.to_str().unwrap().replace(' ', "\\ ");
-    let esc_img = try_load_image_from_pasted_path(&escaped)
-        .expect("escaped ok")
-        .expect("escaped some");
-    assert_eq!(esc_img.filename, "my shot 1.png");
+    #[cfg(unix)]
+    {
+        let escaped = spaced_path.to_str().unwrap().replace(' ', "\\ ");
+        let esc_img = try_load_image_from_pasted_path(&escaped)
+            .expect("escaped ok")
+            .expect("escaped some");
+        assert_eq!(esc_img.filename, "my shot 1.png");
+    }
 
     // 5. Rejects plain text and non-image files cleanly with Ok(None)
     assert!(try_load_image_from_pasted_path("hello world")

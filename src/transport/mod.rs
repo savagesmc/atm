@@ -30,11 +30,10 @@ pub(crate) fn validate_upload_path(remote_path: &str) -> Result<(String, String)
     if remote_path.is_empty() || remote_path.chars().any(char::is_control) {
         bail!("upload path must be non-empty and free of control characters");
     }
-    if !remote_path.starts_with('/') {
+    let path = Path::new(remote_path);
+    if !remote_path.starts_with('/') && !path.is_absolute() {
         bail!("upload path must be absolute: '{remote_path}'");
     }
-
-    let path = Path::new(remote_path);
     for comp in path.components() {
         if matches!(comp, Component::ParentDir) {
             bail!("upload path must not contain '..': '{remote_path}'");
@@ -48,10 +47,13 @@ pub(crate) fn validate_upload_path(remote_path: &str) -> Result<(String, String)
         bail!("upload path has an invalid file name: '{remote_path}'");
     }
 
-    let Some(parent) = path.parent().and_then(|p| p.to_str()) else {
+    let Some(parent_path) = path.parent() else {
         bail!("upload path must have a parent directory: '{remote_path}'");
     };
-    if parent.is_empty() || parent == "/" {
+    let Some(parent) = parent_path.to_str() else {
+        bail!("upload path must have a valid UTF-8 parent directory: '{remote_path}'");
+    };
+    if parent.is_empty() || parent == "/" || parent_path.parent().is_none() {
         bail!("upload path must be inside a subdirectory, not root: '{remote_path}'");
     }
 

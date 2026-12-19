@@ -815,7 +815,7 @@ pub fn merge_hermes_yaml(existing: Option<&str>, uninstall: bool) -> Result<Opti
         }
 
         let mut insert_block_idx = section.end_idx;
-        inline_insertions.sort_by(|a, b| b.0.cmp(&a.0));
+        inline_insertions.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (idx, item_line) in inline_insertions {
             lines.insert(idx, item_line);
             if idx <= insert_block_idx {

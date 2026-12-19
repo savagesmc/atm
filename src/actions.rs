@@ -809,7 +809,9 @@ fn decode_file_url(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("file://localhost")
         .or_else(|| url.strip_prefix("file://"))?;
-    if !rest.starts_with('/') {
+    let is_windows_drive =
+        rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':';
+    if !rest.starts_with('/') && !is_windows_drive {
         return None;
     }
 
@@ -827,7 +829,15 @@ fn decode_file_url(url: &str) -> Option<String> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).ok()
+    let decoded = String::from_utf8(out).ok()?;
+    #[cfg(windows)]
+    {
+        let db = decoded.as_bytes();
+        if db.len() >= 3 && db[0] == b'/' && db[1].is_ascii_alphabetic() && db[2] == b':' {
+            return Some(decoded[1..].to_string());
+        }
+    }
+    Some(decoded)
 }
 
 fn hex_val(b: u8) -> Option<u8> {

@@ -14,14 +14,26 @@ env:
 
 jobs:
   linux:
-    name: Build & Package (Linux)
-    runs-on: ubuntu-latest
+    name: Build & Package (Linux ${{ matrix.pkg_arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            pkg_arch: amd64
+            rpm_arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            pkg_arch: arm64
+            rpm_arch: aarch64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-linux
+          key: release-linux-${{ matrix.pkg_arch }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deb,cargo-generate-rpm
@@ -34,26 +46,26 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           mkdir -p dist
 
-          ARCHIVE="atm-${TAG}-x86_64-unknown-linux-gnu"
+          ARCHIVE="atm-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${ARCHIVE}"
           cp target/release/atm "dist/${ARCHIVE}/atm"
           cp README.md LICENSE "dist/${ARCHIVE}/"
           tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
           rm -rf "dist/${ARCHIVE}"
 
-          cargo deb --no-build --output "dist/atm-${TAG}-x86_64-linux.deb"
+          cargo deb --no-build --output "dist/atm-${TAG}-${{ matrix.pkg_arch }}-linux.deb"
           cargo generate-rpm
-          cp target/generate-rpm/*.rpm "dist/atm-${TAG}-x86_64-linux.rpm"
+          cp target/generate-rpm/*.rpm "dist/atm-${TAG}-${{ matrix.rpm_arch }}-linux.rpm"
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux
+          name: release-linux-${{ matrix.pkg_arch }}
           path: |
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
 
   macos:
-    name: Build & Package (macOS)
+    name: Build & Package (macOS amd64 + arm64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,11 +75,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-macos
-      - name: Build Apple Silicon and Intel release binaries
+      - name: Build Apple Silicon (arm64) and Intel (amd64) release binaries
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
-      - name: Package archives and universal pkg installer
+      - name: Package per-arch archives and universal pkg installer
         shell: bash
         run: |
           set -euo pipefail
@@ -110,18 +122,30 @@ jobs:
             dist/*.pkg
 
   windows:
-    name: Build & Package (Windows)
-    runs-on: windows-latest
+    name: Build & Package (Windows ${{ matrix.pkg_arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            wix_arch: x64
+            pkg_arch: amd64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            wix_arch: arm64
+            pkg_arch: arm64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-windows
+          key: release-windows-${{ matrix.pkg_arch }}
       - name: Build release binary
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Install WiX toolset CLI
         shell: pwsh
         run: |
@@ -140,23 +164,23 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
 
-          $archiveDir = "dist\atm-$tag-x86_64-pc-windows-msvc"
+          $archiveDir = "dist\atm-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $archiveDir | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\atm.exe "$archiveDir\atm.exe"
+          Copy-Item "target\${{ matrix.target }}\release\atm.exe" "$archiveDir\atm.exe"
           Copy-Item README.md, LICENSE $archiveDir
-          Compress-Archive -Path $archiveDir -DestinationPath "dist\atm-$tag-x86_64-pc-windows-msvc.zip" -Force
+          Compress-Archive -Path $archiveDir -DestinationPath "dist\atm-$tag-${{ matrix.target }}.zip" -Force
           Remove-Item -Recurse -Force $archiveDir
 
           wix build packaging\windows\atm.wxs `
-            -arch x64 `
+            -arch ${{ matrix.wix_arch }} `
             -d "Version=$msiVersion" `
-            -d "BinaryPath=target\x86_64-pc-windows-msvc\release\atm.exe" `
+            -d "BinaryPath=target\${{ matrix.target }}\release\atm.exe" `
             -d "ReadmePath=README.md" `
             -d "LicensePath=LICENSE" `
-            -o "dist\atm-$tag-x86_64-windows.msi"
+            -o "dist\atm-$tag-${{ matrix.pkg_arch }}-windows.msi"
       - uses: actions/upload-artifact@v4
         with:
-          name: release-windows
+          name: release-windows-${{ matrix.pkg_arch }}
           path: |
             dist/*.zip
             dist/*.msi

@@ -134,7 +134,7 @@ async fn probes_isolated_local_tmux_server_and_parses_hooks_and_ansi() {
     let transport =
         LocalTransport::with_options("local-test", None, Some(server.socket_path.clone()));
     let probe = transport
-        .probe(&[pane_id.clone()], None)
+        .probe(std::slice::from_ref(&pane_id), None)
         .await
         .expect("probe should succeed");
 
