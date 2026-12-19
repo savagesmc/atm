@@ -74,13 +74,13 @@ jobs:
       - run: cargo test --all-targets --locked
 
   msrv:
-    name: MSRV (1.84.1)
+    name: MSRV (1.88.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.84.1
+          toolchain: 1.88.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --locked
 

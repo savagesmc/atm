@@ -1000,14 +1000,14 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return Err(ActionError::InvalidImage(
             "clipboard base64 payload has invalid length".to_string(),
         ));
     }
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let v0 = b64_val(chunk[0])?;
         let v1 = b64_val(chunk[1])?;
         out.push((v0 << 2) | (v1 >> 4));

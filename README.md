@@ -15,7 +15,7 @@
 
 ## Requirements
 
-- Rust toolchain `1.84.1` or newer
+- Rust toolchain `1.88.0` or newer
 - `tmux` installed locally and on monitored remote hosts
 - OpenSSH (`ssh`) configured for non-interactive key or agent authentication (`BatchMode=yes`) when monitoring remote hosts
 - Optional clipboard tools: `pbcopy`/`pbpaste` and `osascript` (macOS), or `wl-copy`/`wl-paste`, `xclip`, or `xsel` (Linux); copy falls back to OSC 52

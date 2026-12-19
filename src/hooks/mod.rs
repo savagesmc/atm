@@ -1058,12 +1058,12 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>> {
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         bail!("invalid base64 length {}", cleaned.len());
     }
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for (chunk_idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+    for (chunk_idx, chunk) in cleaned.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (chunk_idx + 1) * 4 == cleaned.len();
         let v0 = decode_b64_digit(chunk[0])?;
         let v1 = decode_b64_digit(chunk[1])?;
