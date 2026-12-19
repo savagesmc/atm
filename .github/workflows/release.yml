@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Build & Package (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package archive, deb, and rpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+
+          ARCHIVE="atm-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${ARCHIVE}"
+          cp target/release/atm "dist/${ARCHIVE}/atm"
+          cp README.md LICENSE "dist/${ARCHIVE}/"
+          tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
+          rm -rf "dist/${ARCHIVE}"
+
+          cargo deb --no-build --output "dist/atm-${TAG}-x86_64-linux.deb"
+          cargo generate-rpm
+          cp target/generate-rpm/*.rpm "dist/atm-${TAG}-x86_64-linux.rpm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+
+  macos:
+    name: Build & Package (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+      - name: Build Apple Silicon and Intel release binaries
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: Package archives and universal pkg installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          PKG_VER="${TAG#v}"
+          PKG_VER="${PKG_VER%%-*}"
+          case "${PKG_VER}" in
+            [0-9]*.[0-9]*) ;;
+            *) PKG_VER="0.1.0" ;;
+          esac
+          mkdir -p dist
+
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            ARCHIVE="atm-${TAG}-${TARGET}"
+            mkdir -p "dist/${ARCHIVE}"
+            cp "target/${TARGET}/release/atm" "dist/${ARCHIVE}/atm"
+            cp README.md LICENSE "dist/${ARCHIVE}/"
+            tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
+            rm -rf "dist/${ARCHIVE}"
+          done
+
+          mkdir -p pkgroot/usr/local/bin
+          lipo -create \
+            target/aarch64-apple-darwin/release/atm \
+            target/x86_64-apple-darwin/release/atm \
+            -output pkgroot/usr/local/bin/atm
+          chmod 755 pkgroot/usr/local/bin/atm
+
+          pkgbuild \
+            --root pkgroot \
+            --identifier "dev.savagesmc.atm" \
+            --version "${PKG_VER}" \
+            --install-location "/" \
+            "dist/atm-${TAG}-universal-macos.pkg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/*.tar.gz
+            dist/*.pkg
+
+  windows:
+    name: Build & Package (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Install WiX toolset CLI
+        shell: pwsh
+        run: |
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.*
+            "$HOME\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Package zip archive and MSI installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $msiVersion = ($tag -replace '^v', '' -replace '-.*$', '')
+          if ($msiVersion -notmatch '^\d+\.\d+\.\d+$') {
+            $msiVersion = "0.1.0"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $archiveDir = "dist\atm-$tag-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path $archiveDir | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\atm.exe "$archiveDir\atm.exe"
+          Copy-Item README.md, LICENSE $archiveDir
+          Compress-Archive -Path $archiveDir -DestinationPath "dist\atm-$tag-x86_64-pc-windows-msvc.zip" -Force
+          Remove-Item -Recurse -Force $archiveDir
+
+          wix build packaging\windows\atm.wxs `
+            -arch x64 `
+            -d "Version=$msiVersion" `
+            -d "BinaryPath=target\x86_64-pc-windows-msvc\release\atm.exe" `
+            -d "ReadmePath=README.md" `
+            -d "LicensePath=LICENSE" `
+            -o "dist\atm-$tag-x86_64-windows.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/*.zip
+            dist/*.msi
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*

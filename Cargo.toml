@@ -4,7 +4,30 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.84.1"
 resolver = "3"
+authors = ["Steve Clark <steveclarkcode@gmail.com>"]
+license = "MIT"
+repository = "https://github.com/savagesmc/atm"
+homepage = "https://github.com/savagesmc/atm"
+readme = "README.md"
 description = "Agentic Tmux Manager - monitor and control AI coding agents across local and remote tmux sessions"
+
+[package.metadata.deb]
+maintainer = "Steve Clark <steveclarkcode@gmail.com>"
+copyright = "2026, Steve Clark <steveclarkcode@gmail.com>"
+license-file = ["LICENSE", "0"]
+depends = "$auto"
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/atm", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/atm/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/atm", dest = "/usr/bin/atm", mode = "755" },
+    { source = "README.md", dest = "/usr/share/doc/atm/README.md", mode = "644", doc = true },
+]
 
 [dependencies]
 ansi-to-tui = "7"

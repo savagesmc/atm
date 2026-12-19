@@ -83,7 +83,14 @@ impl SshTransport {
     }
 
     pub fn default_control_dir() -> PathBuf {
-        PathBuf::from(format!("/tmp/atm-ssh-{}", current_uid()))
+        #[cfg(unix)]
+        {
+            PathBuf::from(format!("/tmp/atm-ssh-{}", current_uid()))
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join("atm-ssh")
+        }
     }
 
     pub fn ssh_target(&self) -> &str {
@@ -95,17 +102,27 @@ impl SshTransport {
     }
 
     pub fn build_ssh_args(&self) -> Vec<String> {
-        let control_path = format!("{}/%C", self.control_dir.display());
-        vec![
+        let mut args = vec![
             "-T".to_string(),
             "-o".to_string(),
             "BatchMode=yes".to_string(),
-            "-o".to_string(),
-            "ControlMaster=auto".to_string(),
-            "-o".to_string(),
-            "ControlPersist=10m".to_string(),
-            "-o".to_string(),
-            format!("ControlPath={control_path}"),
+        ];
+
+        // Windows OpenSSH does not support Unix-domain ControlMaster multiplexing.
+        #[cfg(unix)]
+        {
+            let control_path = format!("{}/%C", self.control_dir.display());
+            args.extend([
+                "-o".to_string(),
+                "ControlMaster=auto".to_string(),
+                "-o".to_string(),
+                "ControlPersist=10m".to_string(),
+                "-o".to_string(),
+                format!("ControlPath={control_path}"),
+            ]);
+        }
+
+        args.extend([
             "-o".to_string(),
             "ConnectTimeout=5".to_string(),
             "-o".to_string(),
@@ -114,7 +131,8 @@ impl SshTransport {
             "ServerAliveCountMax=3".to_string(),
             "--".to_string(),
             self.ssh_target.clone(),
-        ]
+        ]);
+        args
     }
 
     pub fn build_tmux_remote_command(&self, args: &[&str]) -> String {
@@ -426,15 +444,18 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w[0] == "-o" && w[1] == "BatchMode=yes"));
-        assert!(args
-            .windows(2)
-            .any(|w| w[0] == "-o" && w[1] == "ControlMaster=auto"));
-        assert!(args
-            .windows(2)
-            .any(|w| w[0] == "-o" && w[1] == "ControlPersist=10m"));
-        assert!(args
-            .windows(2)
-            .any(|w| w[0] == "-o" && w[1] == "ControlPath=/tmp/atm-ssh-501/%C"));
+        #[cfg(unix)]
+        {
+            assert!(args
+                .windows(2)
+                .any(|w| w[0] == "-o" && w[1] == "ControlMaster=auto"));
+            assert!(args
+                .windows(2)
+                .any(|w| w[0] == "-o" && w[1] == "ControlPersist=10m"));
+            assert!(args
+                .windows(2)
+                .any(|w| w[0] == "-o" && w[1] == "ControlPath=/tmp/atm-ssh-501/%C"));
+        }
         assert!(args
             .windows(2)
             .any(|w| w[0] == "-o" && w[1] == "ConnectTimeout=5"));
@@ -454,6 +475,7 @@ mod tests {
         assert!(expanded_len < 104);
     }
 
+    #[cfg(unix)]
     #[test]
     fn default_control_dir_is_short_and_under_tmp() {
         let dir = SshTransport::default_control_dir();

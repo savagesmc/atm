@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::model::HostProbeResult;
+#[cfg(not(windows))]
 use crate::transport::probe_script::{
     build_probe_script, generate_sentinel, parse_probe_output, ProbeOptions,
 };
@@ -71,55 +72,70 @@ impl HostTransport for LocalTransport {
         capture_panes: &[String],
         deep_capture: Option<(&str, u32)>,
     ) -> Result<HostProbeResult> {
-        let sentinel = generate_sentinel();
-        let (deep_capture_pane, deep_capture_lines) = match deep_capture {
-            Some((pane_id, lines)) => (Some(pane_id), lines),
-            None => (None, 0),
-        };
-        let script = build_probe_script(
-            &sentinel,
-            &ProbeOptions {
-                tmux_bin: self.tmux_bin.as_deref(),
-                tmux_socket: self.tmux_socket.as_deref(),
-                known_pane_ids: capture_panes,
-                deep_capture_pane,
-                deep_capture_lines,
-            },
-        );
-
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(&script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let child = cmd
-            .spawn()
-            .context("failed to execute local tmux probe script")?;
-
-        let output = tokio::time::timeout(LOCAL_PROBE_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "local tmux probe script timed out after {}s",
-                    LOCAL_PROBE_TIMEOUT.as_secs()
-                )
-            })?
-            .context("failed to wait for local tmux probe script")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "local probe script exited with status {}: {}",
-                output.status,
-                stderr.trim()
-            );
+        #[cfg(windows)]
+        {
+            let _ = (capture_panes, deep_capture);
+            return Ok(HostProbeResult {
+                host: self.host_name.clone(),
+                tmux_version: None,
+                panes: Vec::new(),
+                unmanaged_agents: Vec::new(),
+                probed_at: chrono::Utc::now(),
+            });
         }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        parse_probe_output(&self.host_name, &sentinel, &stdout)
+        #[cfg(not(windows))]
+        {
+            let sentinel = generate_sentinel();
+            let (deep_capture_pane, deep_capture_lines) = match deep_capture {
+                Some((pane_id, lines)) => (Some(pane_id), lines),
+                None => (None, 0),
+            };
+            let script = build_probe_script(
+                &sentinel,
+                &ProbeOptions {
+                    tmux_bin: self.tmux_bin.as_deref(),
+                    tmux_socket: self.tmux_socket.as_deref(),
+                    known_pane_ids: capture_panes,
+                    deep_capture_pane,
+                    deep_capture_lines,
+                },
+            );
+
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(&script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let child = cmd
+                .spawn()
+                .context("failed to execute local tmux probe script")?;
+
+            let output = tokio::time::timeout(LOCAL_PROBE_TIMEOUT, child.wait_with_output())
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "local tmux probe script timed out after {}s",
+                        LOCAL_PROBE_TIMEOUT.as_secs()
+                    )
+                })?
+                .context("failed to wait for local tmux probe script")?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "local probe script exited with status {}: {}",
+                    output.status,
+                    stderr.trim()
+                );
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_probe_output(&self.host_name, &sentinel, &stdout)
+        }
     }
 
     async fn exec_tmux(&self, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String> {

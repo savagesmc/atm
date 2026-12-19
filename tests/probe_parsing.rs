@@ -421,6 +421,7 @@ tmux 3.6a
     assert_eq!(result.unmanaged_agents[1].tty, "ttys003");
 }
 
+#[cfg(unix)]
 #[test]
 fn probe_script_reads_opencode_sqlite_db_readonly_and_parses_section() {
     use std::fs;
@@ -550,6 +551,7 @@ con.close()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn probe_script_collects_readonly_claude_and_hermes_agent_metadata() {
     use std::fs;
@@ -722,6 +724,7 @@ con.close()
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn probe_script_extracts_readonly_history_for_selected_alt_screen_panes() {
     use std::fs;

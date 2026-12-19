@@ -1,0 +1,36 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Agentic Tmux Manager (atm)"
+    Manufacturer="Steve Clark"
+    Version="$(var.Version)"
+    UpgradeCode="8b7f2c91-4d3a-4e5b-9a1c-6f8e2b4d1a07"
+    Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of atm is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="atm">
+        <Component Id="MainExecutable" Guid="*">
+          <File Id="AtmExe" Source="$(var.BinaryPath)" KeyPath="yes" />
+          <Environment
+            Id="PathEntry"
+            Name="PATH"
+            Value="[INSTALLFOLDER]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="yes" />
+        </Component>
+        <Component Id="Docs" Guid="*">
+          <File Id="ReadmeFile" Source="$(var.ReadmePath)" />
+          <File Id="LicenseFile" Source="$(var.LicensePath)" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="atm" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="Docs" />
+    </Feature>
+  </Package>
+</Wix>
