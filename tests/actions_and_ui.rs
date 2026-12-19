@@ -3147,3 +3147,68 @@ fn wrap_styled_text_does_not_reflow_multi_column_sidebar_lines() {
         wrapped.plain_lines
     );
 }
+
+#[test]
+fn wrap_styled_text_reflows_three_and_four_line_bullets_across_sentences_and_flush_indents() {
+    use ratatui::text::{Line, Text};
+
+    // 1. Hanging-indented 4-line bullet where line 2 ends a sentence early before a
+    //    capitalized line 3 and backtick-prefixed line 4 (Issue #12).
+    let hanging = Text::from(vec![
+        Line::from(
+            "  - First line of a detailed bullet item that runs long across the wide source terminal pane",
+        ),
+        Line::from("    and finishes its first sentence early."),
+        Line::from(
+            "    Second sentence starts capitalized on line three and explains more context before wrapping",
+        ),
+        Line::from("    `src/ui/render.rs` cleanly on line four."),
+        Line::from("  - Next bullet item stays separate."),
+    ]);
+    let wrapped = render::wrap_styled_text(hanging, 60);
+    // Find the bullet rows before "- Next bullet item stays separate.".
+    let next_idx = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.contains("Next bullet item"))
+        .expect("second bullet present");
+    assert!(next_idx >= 4);
+    // Every continuation row of the first bullet must be soft-wrapped (no orphaned hard break on line 3/4)
+    // and maintain 4-space hanging indentation.
+    for row in 1..next_idx {
+        assert!(
+            wrapped.soft_wrapped[row],
+            "row {row} of first bullet should be soft-wrapped (not orphaned): {:?}",
+            wrapped.plain_lines
+        );
+        assert!(
+            wrapped.plain_lines[row].starts_with("    "),
+            "row {row} should preserve 4-space hanging indent: {:?}",
+            wrapped.plain_lines[row]
+        );
+    }
+    assert!(!wrapped.soft_wrapped[next_idx]);
+
+    // 2. Flush-aligned 3-line bullet (e.g. agy style where continuations align with bullet indent).
+    let flush = Text::from(vec![
+        Line::from(
+            "  • Upgraded the launch pad layout with coastal dunes, horizon mist blending, and wider framing",
+        ),
+        Line::from("  that captures the full stack and incandescent liftoff plume before reaching"),
+        Line::from("  `orbit/stage_two.rs` in the third wrapped line of the bullet."),
+    ]);
+    let wrapped_flush = render::wrap_styled_text(flush, 58);
+    assert!(wrapped_flush.plain_lines.len() >= 4);
+    for row in 1..wrapped_flush.plain_lines.len() {
+        assert!(
+            wrapped_flush.soft_wrapped[row],
+            "flush bullet row {row} should be reflowed seamlessly: {:?}",
+            wrapped_flush.plain_lines
+        );
+        assert!(
+            wrapped_flush.plain_lines[row].starts_with("    "),
+            "flush bullet continuation row {row} should hang-indent under bullet text: {:?}",
+            wrapped_flush.plain_lines[row]
+        );
+    }
+}
