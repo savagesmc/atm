@@ -863,3 +863,55 @@ fn parses_footer_tokens_across_agents_and_merges_with_hook_tokens() {
     let d_claude_dir = detect_pane(&claude_same_dir, &cfg, now).expect("claude same dir");
     assert_eq!(d_claude_dir.tokens, None);
 }
+
+#[test]
+fn ignores_atm_self_pane_probe_scripts_and_inline_script_arguments() {
+    let cfg = Config::default();
+    let now = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+
+    // atm's own tmux pane running a probe script mentioning pi-coding-agent must NEVER self-detect.
+    let mut atm_pane = base_pane("atm");
+    atm_pane.child_commands = vec![
+        "atm".into(),
+        "sh -c S='__ATM_BOUNDARY_deadbeef__'\nelif re.search(r\"pi-coding-agent\",joined): pass"
+            .into(),
+        "python3 -c 'import re; re.search(r\"pi-coding-agent\", \"\")'".into(),
+    ];
+    assert_eq!(identify_agent(&atm_pane, &cfg.custom_agents), None);
+    assert_eq!(detect_pane(&atm_pane, &cfg, now), None);
+
+    // Even a shell pane running grep/rg/sh/python3 -c/node -e mentioning package IDs must not match.
+    for cmd in [
+        "sh -c S='__ATM_BOUNDARY_1234__' echo pi-coding-agent",
+        "rg pi-coding-agent src/",
+        "python3 -c 'print(\"pi-coding-agent @anthropic-ai/claude-code\")'",
+        "node -e 'console.log(\"@openai/codex\")'",
+    ] {
+        let mut p = base_pane("zsh");
+        p.child_commands = vec![cmd.into()];
+        assert_eq!(
+            identify_agent(&p, &cfg.custom_agents),
+            None,
+            "should not false-match command: {cmd}"
+        );
+    }
+
+    // Real runtime-wrapped agent invocations still match cleanly (including Hermes's -I -c launcher).
+    let mut real_pi = base_pane("zsh");
+    real_pi.child_commands =
+        vec!["node /usr/local/lib/node_modules/@mariozechner/pi-coding-agent/dist/cli.js".into()];
+    assert_eq!(
+        identify_agent(&real_pi, &cfg.custom_agents),
+        Some(AgentKind::Pi)
+    );
+
+    let mut real_hermes = base_pane("python3.14");
+    real_hermes.child_commands = vec![
+        "/Users/demo/.hermes/tools/python-3.14/bin/python3 -I -c 'from hermes_cli.main import main'"
+            .into(),
+    ];
+    assert_eq!(
+        identify_agent(&real_hermes, &cfg.custom_agents),
+        Some(AgentKind::Hermes)
+    );
+}

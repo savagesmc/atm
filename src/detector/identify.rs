@@ -21,10 +21,21 @@ pub fn is_bare_shell(pane: &RawPane) -> bool {
     INTERACTIVE_SHELLS.contains(&binary_lower.as_str())
 }
 
+pub fn is_atm_pane(pane: &RawPane) -> bool {
+    let Some(first) = pane.pane_current_command.split_whitespace().next() else {
+        return false;
+    };
+    basename(first).eq_ignore_ascii_case("atm")
+}
+
 pub fn identify_agent_from_processes(
     pane: &RawPane,
     custom_agents: &[CustomAgentConfig],
 ) -> Option<AgentKind> {
+    if is_atm_pane(pane) {
+        return None;
+    }
+
     if let Some(kind) = match_command_line(&pane.pane_current_command) {
         return Some(kind);
     }
@@ -43,7 +54,7 @@ pub fn identify_agent_from_processes(
 }
 
 pub fn identify_agent(pane: &RawPane, custom_agents: &[CustomAgentConfig]) -> Option<AgentKind> {
-    if is_bare_shell(pane) {
+    if is_bare_shell(pane) || is_atm_pane(pane) {
         return None;
     }
 
@@ -63,7 +74,7 @@ pub fn identify_agent(pane: &RawPane, custom_agents: &[CustomAgentConfig]) -> Op
 }
 
 pub fn identify_agent_at(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Option<AgentKind> {
-    if is_bare_shell(pane) {
+    if is_bare_shell(pane) || is_atm_pane(pane) {
         return None;
     }
 
@@ -88,6 +99,10 @@ pub fn identify_agent_at(pane: &RawPane, config: &Config, now: DateTime<Utc>) ->
 }
 
 pub(crate) fn match_command_line(cmdline: &str) -> Option<AgentKind> {
+    if cmdline.contains("__ATM_BOUNDARY_") || cmdline.contains("__ATM_PROBE__") {
+        return None;
+    }
+
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
     let first = *tokens.first()?;
     let argv0 = basename(first).to_ascii_lowercase();
@@ -100,16 +115,29 @@ pub(crate) fn match_command_line(cmdline: &str) -> Option<AgentKind> {
         return Some(AgentKind::Claude);
     }
 
-    let wrapper = is_runtime_wrapper(&argv0);
+    if !is_runtime_wrapper(&argv0) {
+        return None;
+    }
+
+    let is_python = argv0 == "python" || argv0 == "python3" || argv0.starts_with("python3.");
+    if is_python && first.to_ascii_lowercase().contains("/.hermes/") {
+        return Some(AgentKind::Hermes);
+    }
+    let is_js_runtime = matches!(argv0.as_str(), "node" | "nodejs" | "bun" | "deno");
+
     for (idx, tok) in tokens.iter().enumerate().skip(1) {
         let lower = tok.to_ascii_lowercase();
 
-        if let Some(kind) = match_package_identifier(&lower) {
-            return Some(kind);
+        // Inline scripts (`python3 -c ...`, `node -e ...`) are not agent entrypoints and
+        // often embed agent names in diagnostic or probe code.
+        if (is_python && lower == "-c")
+            || (is_js_runtime && matches!(lower.as_str(), "-e" | "--eval" | "-p" | "--print"))
+        {
+            break;
         }
 
-        if !wrapper {
-            continue;
+        if let Some(kind) = match_package_identifier(&lower) {
+            return Some(kind);
         }
 
         if lower.starts_with('-') {

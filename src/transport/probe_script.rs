@@ -180,7 +180,8 @@ if [ -n "$PANES_OUT" ]; then
   OC_DIR="${{XDG_DATA_HOME:-$HOME/.local/share}}/opencode"
   if [ -d "$OC_DIR" ] && command -v python3 >/dev/null 2>&1; then
     printf '%s OPENCODE_DB\n' "$S"
-    printf '%s\n' "$PANES_OUT" | python3 -c 'import glob,json,os,sqlite3,sys,urllib.parse
+    printf '%s\n' "$PANES_OUT" | python3 -c '# __ATM_PROBE__
+import glob,json,os,sqlite3,sys,urllib.parse
 try:
  oc_dir=sys.argv[1]
  dbs=sorted(glob.glob(os.path.join(oc_dir,"opencode*.db")))
@@ -279,7 +280,8 @@ except Exception:
   fi
   if [ -n "$DEEP_ALT_ROW" ] && command -v python3 >/dev/null 2>&1; then
     printf '%s HISTORY %s\n' "$S" "$DEEP_PANE_ID"
-    printf '%s\n' "$PS_OUT" | python3 -c 'import glob,json,os,re,sqlite3,sys,urllib.parse
+    printf '%s\n' "$PS_OUT" | python3 -c '# __ATM_PROBE__
+import glob,json,os,re,sqlite3,sys,urllib.parse
 try:
  row_str,home,xdg_data,max_lines_s=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
  max_lines=int(max_lines_s)
