@@ -64,6 +64,8 @@ pub struct CustomAgentConfig {
     pub waiting_patterns: Vec<String>,
     #[serde(default)]
     pub working_patterns: Vec<String>,
+    #[serde(default)]
+    pub launch_command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +227,7 @@ cooldown_secs = 15
 # process_patterns = ["my-agent-cli"]
 # waiting_patterns = ["Approve\\?", "\\[y/N\\]"]
 # working_patterns = ["Thinking\\.\\.\\.", "Executing"]
+# launch_command = "my-agent-cli"
 "#
 }
 

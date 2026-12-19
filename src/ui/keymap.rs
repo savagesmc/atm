@@ -49,6 +49,8 @@ pub enum UiCommand {
     LaunchTab,
     LaunchBack,
     LaunchBackspace,
+    LaunchDeleteWord,
+    LaunchClearInput,
     LaunchChar(char),
     LaunchConfirm,
 }
@@ -194,6 +196,8 @@ fn map_launch_key(key: KeyEvent) -> UiCommand {
         return match key.code {
             KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
             KeyCode::Char('b') | KeyCode::Char('B') => UiCommand::LaunchBack,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::LaunchClearInput,
+            KeyCode::Char('w') | KeyCode::Char('W') => UiCommand::LaunchDeleteWord,
             _ => UiCommand::None,
         };
     }

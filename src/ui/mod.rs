@@ -33,15 +33,16 @@ use crate::actions::{
     try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
     MAX_COMPOSER_ATTACHMENTS,
 };
-use crate::config::{log_path, Config};
+use crate::config::{log_path, Config, CustomAgentConfig};
 use crate::launch::{
     execute_launch, inspect_dir_for_launch, inspect_host_for_launch, list_subdirs_for_launch,
-    DirGitInfo, DirListing, HostLaunchInfo, LaunchRequest, LaunchResult,
+    resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo, DirListing, HostLaunchInfo,
+    LaunchRequest, LaunchResult,
 };
 use crate::model::{PaneKey, TrackedPane};
 use crate::state::{Notifier, TerminalAlert};
 use crate::supervisor::{Supervisor, SupervisorHandle};
-use crate::ui::app::{AppState, InputMode};
+use crate::ui::app::{AppState, DragState, InputMode};
 use crate::ui::keymap::{map_key_event, UiCommand};
 use crate::ui::launch_modal::LaunchTransition;
 use crate::ui::mouse::{map_mouse_event, MouseAction};
@@ -78,6 +79,7 @@ enum LaunchAsyncOutcome {
         generation: u64,
         result: Result<LaunchResult, String>,
     },
+    DetachedPaneResized,
 }
 
 struct TerminalGuard;
@@ -237,6 +239,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                 loop_result = Err(err);
                 break;
             }
+            maybe_sync_detached_launched_pane(&mut app, &supervisor, &launch_tx, now);
             needs_redraw = false;
         }
 
@@ -323,6 +326,8 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         InputMode::QuickAction | InputMode::Help => {}
                     },
                     Event::Resize(_, _) => {
+                        app.resize_sync_not_before =
+                            Some(Instant::now() + Duration::from_millis(250));
                         needs_redraw = true;
                     }
                     _ => {}
@@ -454,6 +459,9 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 }
                             }
                         }
+                        LaunchAsyncOutcome::DetachedPaneResized => {
+                            supervisor.refresh_now();
+                        }
                     }
                 }
             }
@@ -575,6 +583,8 @@ fn handle_command(
         }
         UiCommand::ForceRefresh => {
             let _ = terminal.clear();
+            app.last_synced_pane_size = None;
+            app.resize_sync_not_before = None;
             supervisor.refresh_now();
             app.set_toast("Refreshing all hosts...", false, Instant::now());
             false
@@ -609,10 +619,12 @@ fn handle_command(
         }
         UiCommand::ResizeSplitLeft => {
             app.adjust_split_percent(-3);
+            app.resize_sync_not_before = Some(Instant::now() + Duration::from_millis(250));
             false
         }
         UiCommand::ResizeSplitRight => {
             app.adjust_split_percent(3);
+            app.resize_sync_not_before = Some(Instant::now() + Duration::from_millis(250));
             false
         }
         UiCommand::ToggleMouseCapture => {
@@ -780,6 +792,20 @@ fn handle_command(
             }
             false
         }
+        UiCommand::LaunchDeleteWord => {
+            if let Some(modal) = app.launch_modal.as_mut() {
+                modal.handle_delete_word();
+                maybe_spawn_dir_listing(modal, supervisor, launch_tx);
+            }
+            false
+        }
+        UiCommand::LaunchClearInput => {
+            if let Some(modal) = app.launch_modal.as_mut() {
+                modal.handle_clear_input();
+                maybe_spawn_dir_listing(modal, supervisor, launch_tx);
+            }
+            false
+        }
         UiCommand::LaunchChar(ch) => {
             if let Some(modal) = app.launch_modal.as_mut() {
                 modal.handle_char(ch);
@@ -801,7 +827,14 @@ fn handle_command(
                 }
                 LaunchTransition::InspectHost { host, generation } => {
                     let known_dirs = app.known_dirs_for_host(&host);
-                    spawn_inspect_host(host, known_dirs, generation, supervisor, launch_tx.clone());
+                    spawn_inspect_host(
+                        host,
+                        known_dirs,
+                        config.custom_agents.clone(),
+                        generation,
+                        supervisor,
+                        launch_tx.clone(),
+                    );
                 }
                 LaunchTransition::InspectDir {
                     host,
@@ -847,6 +880,7 @@ fn maybe_spawn_dir_listing(
 fn spawn_inspect_host(
     host: String,
     known_dirs: Vec<String>,
+    custom_agents: Vec<CustomAgentConfig>,
     generation: u64,
     supervisor: &SupervisorHandle,
     tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
@@ -859,10 +893,69 @@ fn spawn_inspect_host(
         return;
     };
     tokio::spawn(async move {
-        let result = inspect_host_for_launch(transport.as_ref(), &known_dirs)
+        let result = inspect_host_for_launch(transport.as_ref(), &known_dirs, &custom_agents)
             .await
             .map_err(|err| err.to_string());
         let _ = tx.send(LaunchAsyncOutcome::HostInspected { generation, result });
+    });
+}
+
+fn maybe_sync_detached_launched_pane(
+    app: &mut AppState,
+    supervisor: &SupervisorHandle,
+    tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
+    now: Instant,
+) {
+    if app.mode != InputMode::Browse || app.drag_state != DragState::None {
+        return;
+    }
+    if app.resize_sync_not_before.is_some_and(|ready| now < ready) {
+        return;
+    }
+    app.resize_sync_not_before = None;
+
+    let Some(pane) = app.selected_pane().cloned() else {
+        return;
+    };
+    if !pane.raw.atm_launched || pane.raw.session_attached {
+        return;
+    }
+
+    let inner = app.layout.preview_inner;
+    if inner.width < 40 || inner.height < 12 {
+        return;
+    }
+    let cols = inner.width;
+    let rows = inner.height;
+
+    if pane.raw.pane_width == cols && pane.raw.pane_height == rows {
+        app.last_synced_pane_size = Some((pane.key, cols, rows));
+        return;
+    }
+    if app
+        .last_synced_pane_size
+        .as_ref()
+        .is_some_and(|(k, c, r)| k == &pane.key && *c == cols && *r == rows)
+    {
+        return;
+    }
+
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        return;
+    };
+    app.last_synced_pane_size = Some((pane.key.clone(), cols, rows));
+    let pane_id = pane.key.pane_id.clone();
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        match resize_detached_launched_pane(transport.as_ref(), &pane_id, cols, rows).await {
+            Ok(DetachedResizeOutcome::Resized) => {
+                let _ = tx.send(LaunchAsyncOutcome::DetachedPaneResized);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                debug!("detached pane resize sync skipped for {pane_id}: {err}");
+            }
+        }
     });
 }
 

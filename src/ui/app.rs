@@ -160,6 +160,8 @@ pub struct AppState {
     pub preview_soft_wrapped: Vec<bool>,
     pub preview_soft_wrap_kinds: Vec<SoftWrapKind>,
     pub preview_synthetic_indents: Vec<usize>,
+    pub last_synced_pane_size: Option<(PaneKey, u16, u16)>,
+    pub resize_sync_not_before: Option<Instant>,
 }
 
 impl Default for AppState {
@@ -199,6 +201,8 @@ impl AppState {
             preview_soft_wrapped: Vec::new(),
             preview_soft_wrap_kinds: Vec::new(),
             preview_synthetic_indents: Vec::new(),
+            last_synced_pane_size: None,
+            resize_sync_not_before: None,
         }
     }
 

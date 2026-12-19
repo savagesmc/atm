@@ -180,7 +180,16 @@ impl LaunchModalState {
     }
 
     pub fn is_text_step(&self) -> bool {
-        matches!(self.step, LaunchStep::Directory | LaunchStep::BranchName)
+        match self.step {
+            LaunchStep::Directory | LaunchStep::BranchName => true,
+            LaunchStep::TmuxTarget => {
+                matches!(
+                    self.selected_tmux_choice(),
+                    Some(TmuxChoice::NewSession { .. })
+                )
+            }
+            _ => false,
+        }
     }
 
     /// Computes Telescope-style narrowed directory candidates for `dir_input`:
@@ -461,14 +470,29 @@ impl LaunchModalState {
                     self.branch_input.push(ch);
                 }
             }
-            LaunchStep::Host
-            | LaunchStep::Agent
-            | LaunchStep::GitOptions
-            | LaunchStep::TmuxTarget => match ch {
+            LaunchStep::Host | LaunchStep::Agent | LaunchStep::GitOptions => match ch {
                 'j' => self.move_down(),
                 'k' => self.move_up(),
                 _ => {}
             },
+            LaunchStep::TmuxTarget => {
+                if let Some(TmuxChoice::NewSession { session_name }) =
+                    self.tmux_options.get_mut(self.tmux_idx)
+                {
+                    if session_name.len() < 48 {
+                        let mapped = if ch == ' ' { '-' } else { ch };
+                        if mapped.is_ascii_alphanumeric() || matches!(mapped, '-' | '_') {
+                            session_name.push(mapped);
+                        }
+                    }
+                } else {
+                    match ch {
+                        'j' => self.move_down(),
+                        'k' => self.move_up(),
+                        _ => {}
+                    }
+                }
+            }
             LaunchStep::InspectingHost | LaunchStep::InspectingDir | LaunchStep::Launching => {}
         }
     }
@@ -495,6 +519,21 @@ impl LaunchModalState {
                 for ch in single_line.chars() {
                     if !ch.is_whitespace() {
                         self.branch_input.push(ch);
+                    }
+                }
+            }
+            LaunchStep::TmuxTarget => {
+                if let Some(TmuxChoice::NewSession { session_name }) =
+                    self.tmux_options.get_mut(self.tmux_idx)
+                {
+                    for ch in single_line.chars() {
+                        if session_name.len() >= 48 {
+                            break;
+                        }
+                        let mapped = if ch == ' ' { '-' } else { ch };
+                        if mapped.is_ascii_alphanumeric() || matches!(mapped, '-' | '_') {
+                            session_name.push(mapped);
+                        }
                     }
                 }
             }
@@ -546,9 +585,60 @@ impl LaunchModalState {
             LaunchStep::BranchName => {
                 self.branch_input.pop();
             }
+            LaunchStep::TmuxTarget => {
+                if let Some(TmuxChoice::NewSession { session_name }) =
+                    self.tmux_options.get_mut(self.tmux_idx)
+                {
+                    session_name.pop();
+                } else {
+                    self.go_back();
+                }
+            }
             _ => {
                 self.go_back();
             }
+        }
+    }
+
+    pub fn handle_clear_input(&mut self) {
+        self.error = None;
+        match self.step {
+            LaunchStep::Directory => {
+                self.dir_input.clear();
+                self.sync_dir_selection_after_edit();
+            }
+            LaunchStep::BranchName => {
+                self.branch_input.clear();
+            }
+            LaunchStep::TmuxTarget => {
+                if let Some(TmuxChoice::NewSession { session_name }) =
+                    self.tmux_options.get_mut(self.tmux_idx)
+                {
+                    session_name.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_delete_word(&mut self) {
+        self.error = None;
+        match self.step {
+            LaunchStep::Directory => {
+                delete_last_path_segment(&mut self.dir_input);
+                self.sync_dir_selection_after_edit();
+            }
+            LaunchStep::BranchName => {
+                delete_last_identifier_segment(&mut self.branch_input);
+            }
+            LaunchStep::TmuxTarget => {
+                if let Some(TmuxChoice::NewSession { session_name }) =
+                    self.tmux_options.get_mut(self.tmux_idx)
+                {
+                    delete_last_identifier_segment(session_name);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -667,6 +757,12 @@ impl LaunchModalState {
                 }
             },
             LaunchStep::TmuxTarget => {
+                if let Some(TmuxChoice::NewSession { session_name }) = self.selected_tmux_choice() {
+                    if session_name.trim().is_empty() {
+                        self.error = Some("Session name must not be empty".to_string());
+                        return LaunchTransition::Stay;
+                    }
+                }
                 let Some(req) = self.build_launch_request() else {
                     self.error = Some("Incomplete launch selection".to_string());
                     return LaunchTransition::Stay;
@@ -856,6 +952,41 @@ impl LaunchModalState {
             tmux_placement: tmux_choice.to_placement(),
             initial_size: None,
         })
+    }
+}
+
+fn delete_last_path_segment(input: &mut String) {
+    if input.is_empty() {
+        return;
+    }
+    if input == "/" {
+        input.clear();
+        return;
+    }
+    while input.ends_with('/') && input.len() > 1 {
+        input.pop();
+    }
+    if let Some(slash_idx) = input.rfind('/') {
+        input.truncate(slash_idx + 1);
+    } else {
+        input.clear();
+    }
+}
+
+fn delete_last_identifier_segment(input: &mut String) {
+    while input
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '/' | '-' | '_'))
+    {
+        input.pop();
+    }
+    while input
+        .chars()
+        .last()
+        .is_some_and(|c| !matches!(c, '/' | '-' | '_'))
+    {
+        input.pop();
     }
 }
 

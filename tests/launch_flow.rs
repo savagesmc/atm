@@ -1,9 +1,12 @@
 use std::time::Instant;
 
+use atm::config::CustomAgentConfig;
 use atm::launch::{
-    branch_to_slug, compute_sibling_worktree_path, is_protected_branch, parse_dir_inspect_output,
-    parse_host_inspect_output, parse_launch_output, parse_list_subdirs_output,
-    sanitize_tmux_session_name, unique_session_name, validate_branch_name, DirGitInfo, DirListing,
+    branch_to_slug, build_host_inspect_script, build_resize_detached_pane_script,
+    compute_sibling_worktree_path, extract_launch_binary, is_protected_branch,
+    parse_dir_inspect_output, parse_host_inspect_output, parse_launch_output,
+    parse_list_subdirs_output, parse_resize_detached_pane_output, sanitize_tmux_session_name,
+    unique_session_name, validate_branch_name, DetachedResizeOutcome, DirGitInfo, DirListing,
     GitLaunchAction, HostLaunchInfo, InstalledAgent, LaunchRequest, TmuxPlacement,
 };
 use atm::model::{AgentKind, PaneKey};
@@ -54,6 +57,21 @@ fn launch_validation_slug_and_naming_helpers() {
 #[test]
 fn launch_parsers_frame_sentinels_and_ignore_motd_noise() {
     let sentinel = "__ATM_TEST_LAUNCH__";
+    let custom_agents = vec![CustomAgentConfig {
+        name: "my-agent".to_string(),
+        process_patterns: vec!["my-agent-cli".to_string()],
+        waiting_patterns: vec![],
+        working_patterns: vec![],
+        launch_command: Some("FOO=bar my-agent-cli --interactive".to_string()),
+    }];
+    assert_eq!(
+        extract_launch_binary("FOO=bar my-agent-cli --interactive"),
+        Some("my-agent-cli")
+    );
+    let inspect_script = build_host_inspect_script(sentinel, None, None, &custom_agents);
+    assert!(inspect_script.contains("CUSTOM_AGENT"));
+    assert!(inspect_script.contains("my-agent-cli"));
+
     let host_stdout = format!(
         "Welcome banner noise\n\
          AGENT\tfake\tfake\n\
@@ -61,6 +79,7 @@ fn launch_parsers_frame_sentinels_and_ignore_motd_noise() {
          HOME\t/home/dev\n\
          AGENT\tclaude\tclaude\n\
          AGENT\topencode\topencode\n\
+         CUSTOM_AGENT\tmy-agent\tmy-agent-cli\n\
          SESSION\tmyrepo\n\
          DIR\t/home/dev/repos/myrepo\n\
          {sentinel} END\n\
@@ -71,12 +90,21 @@ fn launch_parsers_frame_sentinels_and_ignore_motd_noise() {
         sentinel,
         &host_stdout,
         &["/home/dev/repos/active".to_string()],
+        &custom_agents,
     )
     .expect("parse host inspect");
     assert_eq!(host_info.home_dir, "/home/dev");
-    assert_eq!(host_info.installed_agents.len(), 2);
+    assert_eq!(host_info.installed_agents.len(), 3);
     assert_eq!(host_info.installed_agents[0].kind, AgentKind::Claude);
     assert_eq!(host_info.installed_agents[1].kind, AgentKind::OpenCode);
+    assert_eq!(
+        host_info.installed_agents[2].kind,
+        AgentKind::Custom("my-agent".to_string())
+    );
+    assert_eq!(
+        host_info.installed_agents[2].launch_command,
+        "FOO=bar my-agent-cli --interactive"
+    );
     assert_eq!(host_info.existing_sessions, vec!["myrepo"]);
     assert_eq!(
         host_info.suggested_dirs,
@@ -125,9 +153,39 @@ fn launch_parsers_frame_sentinels_and_ignore_motd_noise() {
     let script =
         atm::launch::build_launch_script(sentinel, &req, None, None).expect("build script");
     assert!(script.contains("-x 118 -y 40"));
+    assert!(script.contains("@atm_launched 1"));
     assert!(script.contains("resize-window -t \"$PANE_ID\" -x 118 -y 40"));
     assert!(script.contains("client-attached 'set-window-option -u window-size'"));
     assert!(script.contains("client-session-changed 'set-window-option -u window-size'"));
+
+    let resize_script =
+        build_resize_detached_pane_script(sentinel, "%42", 140, 46, None, None).expect("resize");
+    assert!(resize_script.contains("@atm_launched"));
+    assert!(resize_script.contains("resize-window -t '%42' -x 140 -y 46"));
+    assert_eq!(
+        parse_resize_detached_pane_output(
+            sentinel,
+            &format!("{sentinel} BEGIN\nSTATUS\tRESIZED\n{sentinel} END\n")
+        )
+        .expect("parse resized"),
+        DetachedResizeOutcome::Resized
+    );
+    assert_eq!(
+        parse_resize_detached_pane_output(
+            sentinel,
+            &format!("{sentinel} BEGIN\nSTATUS\tATTACHED\n{sentinel} END\n")
+        )
+        .expect("parse attached"),
+        DetachedResizeOutcome::SkippedAttached
+    );
+    assert_eq!(
+        parse_resize_detached_pane_output(
+            sentinel,
+            &format!("{sentinel} BEGIN\nSTATUS\tNOT_LAUNCHED\n{sentinel} END\n")
+        )
+        .expect("parse not launched"),
+        DetachedResizeOutcome::SkippedNotLaunched
+    );
     let launch_stdout = format!(
         "{sentinel} BEGIN\n\
          CREATED\tmyrepo-feat-demo\t%42\n\
@@ -448,6 +506,108 @@ fn telescope_directory_picker_narrows_live_and_lists_subfolders_on_slash() {
     let alpha_subs = modal.dir_candidates();
     assert_eq!(alpha_subs[0].path, "/home/dev/repos/alpha");
     assert_eq!(alpha_subs[1].display, "src/");
+
+    // 6. Ctrl+W deletes one path segment (keeping parent trailing `/`), Ctrl+U clears completely.
+    assert_eq!(
+        map_key_event(
+            InputMode::Launch,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::LaunchDeleteWord
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Launch,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::LaunchClearInput
+    );
+    modal.handle_delete_word();
+    assert_eq!(modal.dir_input, "/home/dev/repos/");
+    modal.handle_delete_word();
+    assert_eq!(modal.dir_input, "/home/dev/");
+    modal.handle_clear_input();
+    assert_eq!(modal.dir_input, "");
+
+    // 7. Horizontal scrolling keeps long single-line inputs + cursor within budget.
+    let (short_vis, short_cur) = render::fit_single_line_input("/short/path", 30);
+    assert_eq!(short_vis, "/short/path");
+    assert_eq!(short_cur, 11);
+    let long_path = "/home/developer/workspace/organization/very-long-repository-name/subdir/src";
+    let (long_vis, long_cur) = render::fit_single_line_input(long_path, 24);
+    assert!(long_vis.starts_with('…'));
+    assert!(long_vis.ends_with("/subdir/src"));
+    assert!(long_cur < 24);
+}
+
+#[test]
+fn launch_wizard_allows_custom_tmux_session_name_editing() {
+    let mut modal = LaunchModalState::new(vec!["local".to_string()], Some("local"));
+    let g1 = match modal.confirm() {
+        LaunchTransition::InspectHost { generation, .. } => generation,
+        other => panic!("expected InspectHost, got {other:?}"),
+    };
+    modal.apply_host_info(
+        g1,
+        Ok(HostLaunchInfo {
+            host: "local".to_string(),
+            home_dir: "/home/dev".to_string(),
+            installed_agents: vec![InstalledAgent {
+                kind: AgentKind::Claude,
+                display_name: "Claude Code".to_string(),
+                binary: "claude".to_string(),
+                launch_command: "claude".to_string(),
+            }],
+            existing_sessions: vec!["demo".to_string()],
+            suggested_dirs: vec!["/home/dev/demo".to_string()],
+        }),
+    );
+    modal.confirm(); // Agent -> Directory
+    let g2 = match modal.confirm() {
+        LaunchTransition::InspectDir { generation, .. } => generation,
+        other => panic!("expected InspectDir, got {other:?}"),
+    };
+    modal.apply_dir_info(
+        g2,
+        Ok(DirGitInfo {
+            abs_path: "/home/dev/demo".to_string(),
+            project_name: "demo".to_string(),
+            is_git_repo: false,
+            repo_root: None,
+            repo_name: None,
+            repo_parent: None,
+            current_branch: None,
+            is_protected_branch: false,
+            is_dirty: false,
+            existing_sessions: vec!["demo".to_string()],
+        }),
+    );
+    assert_eq!(modal.step, LaunchStep::TmuxTarget);
+    assert!(modal.is_text_step());
+
+    // Clear with Ctrl+U -> confirming empty name shows inline validation error.
+    modal.handle_clear_input();
+    assert_eq!(modal.confirm(), LaunchTransition::Stay);
+    assert!(modal.error.is_some());
+
+    // Type custom name with space (converted to '-') and delete word with Ctrl+W.
+    for ch in "my custom task".chars() {
+        modal.handle_char(ch);
+    }
+    modal.handle_delete_word();
+    for ch in "work".chars() {
+        modal.handle_char(ch);
+    }
+    let req = match modal.confirm() {
+        LaunchTransition::Execute { req, .. } => req,
+        other => panic!("expected Execute, got {other:?}"),
+    };
+    assert_eq!(
+        req.tmux_placement,
+        TmuxPlacement::NewSession {
+            session_name: "my-custom-work".to_string()
+        }
+    );
 }
 
 #[cfg(unix)]
@@ -531,9 +691,10 @@ async fn end_to_end_local_git_worktree_and_isolated_tmux_launch() {
 
     let transport = LocalTransport::with_options("local", None, Some(socket_str.clone()));
 
-    let host_info = inspect_host_for_launch(&transport, &[repo_dir.to_str().unwrap().to_string()])
-        .await
-        .expect("inspect local host");
+    let host_info =
+        inspect_host_for_launch(&transport, &[repo_dir.to_str().unwrap().to_string()], &[])
+            .await
+            .expect("inspect local host");
     assert!(!host_info.home_dir.is_empty());
 
     let dir_info = inspect_dir_for_launch(&transport, repo_dir.to_str().unwrap())
@@ -573,8 +734,37 @@ async fn end_to_end_local_git_worktree_and_isolated_tmux_launch() {
     assert!(res1.pane_id.starts_with('%'));
     assert!(std::path::Path::new(&wt_path).is_dir());
 
-    // Verify detached tmux pane actually got the requested 116x38 dimensions.
+    // Verify detached tmux pane actually got the requested 116x38 dimensions and @atm_launched=1.
     let dims_out = Command::new("tmux")
+        .args([
+            "-S",
+            &socket_str,
+            "display-message",
+            "-t",
+            &res1.pane_id,
+            "-p",
+            "#{pane_width}x#{pane_height}:#{@atm_launched}",
+        ])
+        .output()
+        .expect("tmux dims");
+    assert_eq!(String::from_utf8_lossy(&dims_out.stdout).trim(), "116x38:1");
+
+    // Verify detached resize sync resizes an @atm_launched=1 pane, reports Unchanged on repeat,
+    // and refuses to resize a session not launched by atm.
+    use atm::launch::resize_detached_launched_pane;
+    assert_eq!(
+        resize_detached_launched_pane(&transport, &res1.pane_id, 132, 44)
+            .await
+            .expect("resize launched pane"),
+        DetachedResizeOutcome::Resized
+    );
+    assert_eq!(
+        resize_detached_launched_pane(&transport, &res1.pane_id, 132, 44)
+            .await
+            .expect("repeat resize"),
+        DetachedResizeOutcome::Unchanged
+    );
+    let dims_after = Command::new("tmux")
         .args([
             "-S",
             &socket_str,
@@ -585,8 +775,32 @@ async fn end_to_end_local_git_worktree_and_isolated_tmux_launch() {
             "#{pane_width}x#{pane_height}",
         ])
         .output()
-        .expect("tmux dims");
-    assert_eq!(String::from_utf8_lossy(&dims_out.stdout).trim(), "116x38");
+        .expect("tmux dims after resize");
+    assert_eq!(String::from_utf8_lossy(&dims_after.stdout).trim(), "132x44");
+
+    // A regular non-atm session must never be resized by resize_detached_launched_pane.
+    let ext_pane = Command::new("tmux")
+        .args([
+            "-S",
+            &socket_str,
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            "external_sess",
+            "sleep 30",
+        ])
+        .output()
+        .expect("create external tmux session");
+    let ext_pane_id = String::from_utf8_lossy(&ext_pane.stdout).trim().to_string();
+    assert_eq!(
+        resize_detached_launched_pane(&transport, &ext_pane_id, 132, 44)
+            .await
+            .expect("refuse external resize"),
+        DetachedResizeOutcome::SkippedNotLaunched
+    );
 
     // Verify git branch in sibling worktree is `feat/worktree-test` while main repo stays on `main`.
     let wt_branch = Command::new("git")

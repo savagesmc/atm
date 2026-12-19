@@ -120,7 +120,7 @@ run_tmux() {{
 printf '%s VERSION\n' "$S"
 run_tmux -V 2>/dev/null || true
 TAB=$(printf '\t')
-FMT="#{{session_name}}${{TAB}}#{{session_attached}}${{TAB}}#{{window_index}}${{TAB}}#{{window_name}}${{TAB}}#{{window_bell_flag}}${{TAB}}#{{pane_id}}${{TAB}}#{{pane_index}}${{TAB}}#{{pane_pid}}${{TAB}}#{{pane_current_command}}${{TAB}}#{{pane_title}}${{TAB}}#{{pane_current_path}}${{TAB}}#{{pane_program_state}}${{TAB}}#{{pane_program_name}}${{TAB}}#{{pane_program_message}}${{TAB}}#{{pane_pb_state}}${{TAB}}#{{pane_last_output_time}}${{TAB}}#{{@atm_state}}${{TAB}}#{{@atm_agent}}${{TAB}}#{{@atm_ts}}${{TAB}}#{{@atm_detail}}${{TAB}}#{{@atm_tokens}}${{TAB}}#{{alternate_on}}"
+FMT="#{{session_name}}${{TAB}}#{{session_attached}}${{TAB}}#{{window_index}}${{TAB}}#{{window_name}}${{TAB}}#{{window_bell_flag}}${{TAB}}#{{pane_id}}${{TAB}}#{{pane_index}}${{TAB}}#{{pane_pid}}${{TAB}}#{{pane_current_command}}${{TAB}}#{{pane_title}}${{TAB}}#{{pane_current_path}}${{TAB}}#{{pane_program_state}}${{TAB}}#{{pane_program_name}}${{TAB}}#{{pane_program_message}}${{TAB}}#{{pane_pb_state}}${{TAB}}#{{pane_last_output_time}}${{TAB}}#{{@atm_state}}${{TAB}}#{{@atm_agent}}${{TAB}}#{{@atm_ts}}${{TAB}}#{{@atm_detail}}${{TAB}}#{{@atm_tokens}}${{TAB}}#{{alternate_on}}${{TAB}}#{{pane_width}}${{TAB}}#{{pane_height}}${{TAB}}#{{@atm_launched}}"
 PANES_OUT=$(run_tmux list-panes -a -F "$FMT" 2>/dev/null || true)
 printf '%s PANES\n' "$S"
 if [ -n "$PANES_OUT" ]; then
@@ -542,6 +542,15 @@ fn parse_pane_line(line: &str) -> Option<RawPane> {
         pane_title: fields[9].to_string(),
         pane_current_path: fields[10].to_string(),
         pane_alternate_on: fields.get(21).is_some_and(|v| v.trim() == "1"),
+        pane_width: fields
+            .get(22)
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(0),
+        pane_height: fields
+            .get(23)
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(0),
+        atm_launched: fields.get(24).is_some_and(|v| v.trim() == "1"),
         pane_program_state: non_empty(fields.get(11)),
         pane_program_name: non_empty(fields.get(12)),
         pane_program_message: non_empty(fields.get(13)),

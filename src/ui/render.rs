@@ -1142,7 +1142,7 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
         .style(Style::default().bg(theme.modal_bg));
 
     let footer_hint = if modal.is_text_step() {
-        " Enter confirm  Tab cycle/pick  Shift+Tab/Ctrl+B back  Esc cancel "
+        " Enter confirm  Tab pick/cycle  Ctrl+W/U edit  Shift+Tab/Ctrl+B back  Esc cancel "
     } else {
         " j/k/Arrows select  Enter confirm  Backspace/Ctrl+B back  Esc cancel "
     };
@@ -1256,6 +1256,9 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
             lines.push(Line::from(""));
             let input_row = lines.len() as u16;
             let prompt_prefix = "Path: ";
+            let input_budget = (inner.width as usize).saturating_sub(prompt_prefix.width());
+            let (visible_path, cursor_offset) =
+                fit_single_line_input(&modal.dir_input, input_budget);
             lines.push(Line::from(vec![
                 Span::styled(
                     prompt_prefix,
@@ -1263,9 +1266,9 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(modal.dir_input.clone(), Style::default().fg(theme.text)),
+                Span::styled(visible_path, Style::default().fg(theme.text)),
             ]));
-            let col = (prompt_prefix.width() + modal.dir_input.width())
+            let col = (prompt_prefix.width() + cursor_offset)
                 .min(inner.width.saturating_sub(1) as usize) as u16;
             cursor_pos = Some((inner.x + col, inner.y + input_row));
 
@@ -1401,6 +1404,9 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
             lines.push(Line::from(""));
             let input_row = lines.len() as u16;
             let prefix = "Branch: ";
+            let input_budget = (inner.width as usize).saturating_sub(prefix.width());
+            let (visible_branch, cursor_offset) =
+                fit_single_line_input(&modal.branch_input, input_budget);
             lines.push(Line::from(vec![
                 Span::styled(
                     prefix,
@@ -1408,10 +1414,10 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(modal.branch_input.clone(), Style::default().fg(theme.text)),
+                Span::styled(visible_branch, Style::default().fg(theme.text)),
             ]));
-            let col = (prefix.width() + modal.branch_input.width())
-                .min(inner.width.saturating_sub(1) as usize) as u16;
+            let col =
+                (prefix.width() + cursor_offset).min(inner.width.saturating_sub(1) as usize) as u16;
             cursor_pos = Some((inner.x + col, inner.y + input_row));
 
             if let Some(wt_preview) = modal.preview_worktree_path() {
@@ -1451,9 +1457,13 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                 }
                 _ => dir.to_string(),
             };
+            let target_budget = (inner.width as usize).saturating_sub("  Target:       ".width());
             lines.push(Line::from(vec![
                 Span::styled("  Target:       ", Style::default().fg(theme.muted)),
-                Span::styled(git_summary, Style::default().fg(theme.done)),
+                Span::styled(
+                    truncate_to_width(&git_summary, target_budget),
+                    Style::default().fg(theme.done),
+                ),
             ]));
             lines.push(Line::from(""));
             for (idx, opt) in modal.tmux_options.iter().enumerate() {
@@ -1467,9 +1477,40 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                 } else {
                     Style::default().fg(theme.text)
                 };
+                match opt {
+                    crate::ui::launch_modal::TmuxChoice::NewSession { session_name }
+                        if selected =>
+                    {
+                        let row_y = lines.len() as u16;
+                        let label_prefix = format!("{marker}Create new tmux session: ");
+                        let budget = (inner.width as usize).saturating_sub(label_prefix.width());
+                        let (visible_name, cursor_offset) =
+                            fit_single_line_input(session_name, budget);
+                        lines.push(Line::from(vec![
+                            Span::styled(label_prefix.clone(), style),
+                            Span::styled(visible_name, style.fg(theme.accent)),
+                        ]));
+                        let col = (label_prefix.width() + cursor_offset)
+                            .min(inner.width.saturating_sub(1) as usize)
+                            as u16;
+                        cursor_pos = Some((inner.x + col, inner.y + row_y));
+                    }
+                    _ => {
+                        lines.push(Line::from(Span::styled(
+                            format!("{marker}{}", opt.label()),
+                            style,
+                        )));
+                    }
+                }
+            }
+            if matches!(
+                modal.selected_tmux_choice(),
+                Some(crate::ui::launch_modal::TmuxChoice::NewSession { .. })
+            ) {
+                lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    format!("{marker}{}", opt.label()),
-                    style,
+                    "Type to rename the new tmux session (Ctrl+W/Ctrl+U edit), Up/Down to switch.",
+                    Style::default().fg(theme.muted),
                 )));
             }
         }
@@ -1523,6 +1564,42 @@ fn key_span<'a>(label: &'a str, theme: &Theme) -> Span<'a> {
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD),
     )
+}
+
+pub fn fit_single_line_input(value: &str, max_width: usize) -> (String, usize) {
+    if max_width == 0 {
+        return (String::new(), 0);
+    }
+    let budget = max_width.saturating_sub(1);
+    let total_w = value.width();
+    if total_w <= budget {
+        return (value.to_string(), total_w);
+    }
+    if budget == 0 {
+        return (String::new(), 0);
+    }
+    if budget == 1 {
+        return ("…".to_string(), 1);
+    }
+    let tail_budget = budget - 1;
+    let mut rev_chars = Vec::new();
+    let mut used = 0usize;
+    for ch in value.chars().rev() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > tail_budget {
+            break;
+        }
+        rev_chars.push(ch);
+        used += cw;
+    }
+    rev_chars.reverse();
+    let mut out = String::with_capacity(used + 3);
+    out.push('…');
+    for ch in rev_chars {
+        out.push(ch);
+    }
+    let w = out.width();
+    (out, w)
 }
 
 fn centered_rect(max_width: u16, max_height: u16, area: Rect) -> Rect {

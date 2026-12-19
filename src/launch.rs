@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use anyhow::{bail, Result};
 
 use crate::agents::registered_launch_specs;
+use crate::config::CustomAgentConfig;
 use crate::model::AgentKind;
 use crate::transport::probe_script::{generate_sentinel, shell_quote};
 use crate::transport::HostTransport;
@@ -246,10 +247,32 @@ export PATH
 "#
 }
 
+/// Extracts the executable binary token from a custom agent `launch_command`
+/// (skipping leading `KEY=VALUE` environment variable assignments).
+pub fn extract_launch_binary(launch_command: &str) -> Option<&str> {
+    for token in launch_command.split_whitespace() {
+        let trimmed = token.trim_matches(|c| matches!(c, '\'' | '"'));
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((lhs, _)) = trimmed.split_once('=') {
+            if !lhs.is_empty()
+                && !lhs.starts_with('/')
+                && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+        }
+        return Some(trimmed);
+    }
+    None
+}
+
 pub fn build_host_inspect_script(
     sentinel: &str,
     tmux_bin: Option<&str>,
     tmux_socket: Option<&str>,
+    custom_agents: &[CustomAgentConfig],
 ) -> String {
     let quoted_sentinel = shell_quote(sentinel);
     let tmux_fn = tmux_helper_fn(tmux_bin, tmux_socket);
@@ -262,6 +285,28 @@ pub fn build_host_inspect_script(
         agent_checks.push_str(&format!(
             "for _b in {bins}; do\n  if command -v \"$_b\" >/dev/null 2>&1; then\n    printf 'AGENT\\t%s\\t%s\\n' {kind_str} \"$_b\"\n    break\n  fi\ndone\n",
             bins = bins.join(" "),
+        ));
+    }
+    for custom in custom_agents {
+        let name = custom.name.trim();
+        let Some(cmd) = custom
+            .launch_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        else {
+            continue;
+        };
+        if name.is_empty() || name.chars().any(char::is_control) {
+            continue;
+        }
+        let Some(bin) = extract_launch_binary(cmd) else {
+            continue;
+        };
+        let q_name = shell_quote(name);
+        let q_bin = shell_quote(bin);
+        agent_checks.push_str(&format!(
+            "if command -v {q_bin} >/dev/null 2>&1; then\n  printf 'CUSTOM_AGENT\\t%s\\t%s\\n' {q_name} {q_bin}\nfi\n"
         ));
     }
 
@@ -292,6 +337,7 @@ pub fn parse_host_inspect_output(
     sentinel: &str,
     stdout: &str,
     extra_dirs: &[String],
+    custom_agents: &[CustomAgentConfig],
 ) -> Result<HostLaunchInfo> {
     let begin = format!("{sentinel} BEGIN");
     let end = format!("{sentinel} END");
@@ -337,6 +383,34 @@ pub fn parse_host_inspect_output(
                                 binary: bin.trim().to_string(),
                                 launch_command: spec.launch_command.to_string(),
                             });
+                        }
+                    }
+                }
+            }
+            Some("CUSTOM_AGENT") => {
+                if let (Some(name_raw), Some(bin)) = (parts.next(), parts.next()) {
+                    if let Some(custom) = custom_agents
+                        .iter()
+                        .find(|c| c.name.trim().eq_ignore_ascii_case(name_raw.trim()))
+                    {
+                        if let Some(cmd) = custom
+                            .launch_command
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let kind = AgentKind::Custom(custom.name.trim().to_string());
+                            if !installed_agents
+                                .iter()
+                                .any(|a: &InstalledAgent| a.kind == kind)
+                            {
+                                installed_agents.push(InstalledAgent {
+                                    kind,
+                                    display_name: custom.name.trim().to_string(),
+                                    binary: bin.trim().to_string(),
+                                    launch_command: cmd.to_string(),
+                                });
+                            }
                         }
                     }
                 }
@@ -697,6 +771,7 @@ pub fn build_launch_script(
                  fi\n\
                  CREATED=$(run_tmux new-session -d -P -F '#{{session_name}}	#{{pane_id}}' -x {init_cols} -y {init_rows} -s \"$SESS\" -n {quoted_window} -c \"$TARGET_DIR\" -- \"$USER_SHELL\" -lc {q_inner_cmd}) || exit 1\n\
                  PANE_ID=$(printf '%s' \"$CREATED\" | cut -f2)\n\
+                 run_tmux set-option -t \"$SESS\" @atm_launched 1 2>/dev/null || true\n\
                  if [ -n \"$PANE_ID\" ]; then\n\
                    run_tmux resize-window -t \"$PANE_ID\" -x {init_cols} -y {init_rows} 2>/dev/null || true\n\
                  fi\n\
@@ -789,15 +864,149 @@ pub fn parse_launch_output(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachedResizeOutcome {
+    Resized,
+    Unchanged,
+    SkippedAttached,
+    SkippedNotLaunched,
+    Failed,
+}
+
+fn is_valid_pane_id(pane_id: &str) -> bool {
+    pane_id
+        .strip_prefix('%')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub fn build_resize_detached_pane_script(
+    sentinel: &str,
+    pane_id: &str,
+    cols: u16,
+    rows: u16,
+    tmux_bin: Option<&str>,
+    tmux_socket: Option<&str>,
+) -> Result<String> {
+    let pane = pane_id.trim();
+    if !is_valid_pane_id(pane) {
+        bail!("invalid tmux pane id '{pane}'");
+    }
+    let cols = cols.clamp(40, 500);
+    let rows = rows.clamp(12, 200);
+    let quoted_sentinel = shell_quote(sentinel);
+    let quoted_pane = shell_quote(pane);
+    let tmux_fn = tmux_helper_fn(tmux_bin, tmux_socket);
+
+    Ok(format!(
+        r##"S={quoted_sentinel}
+{tmux_fn}TAB=$(printf '\t')
+META=$(run_tmux display-message -t {quoted_pane} -p "#{{session_attached}}${{TAB}}#{{@atm_launched}}${{TAB}}#{{pane_width}}${{TAB}}#{{pane_height}}" 2>/dev/null || true)
+printf '%s BEGIN\n' "$S"
+if [ -z "$META" ]; then
+  printf 'STATUS\tFAILED\n'
+else
+  IFS="$TAB" read -r _att _launched _w _h <<EOF
+$META
+EOF
+  if [ "$_launched" != "1" ]; then
+    printf 'STATUS\tNOT_LAUNCHED\n'
+  elif [ "$_att" != "0" ]; then
+    printf 'STATUS\tATTACHED\n'
+  elif [ "$_w" = "{cols}" ] && [ "$_h" = "{rows}" ]; then
+    printf 'STATUS\tUNCHANGED\n'
+  else
+    if run_tmux resize-window -t {quoted_pane} -x {cols} -y {rows} 2>/dev/null; then
+      printf 'STATUS\tRESIZED\n'
+    else
+      printf 'STATUS\tFAILED\n'
+    fi
+  fi
+fi
+printf '%s END\n' "$S"
+"##
+    ))
+}
+
+pub fn parse_resize_detached_pane_output(
+    sentinel: &str,
+    stdout: &str,
+) -> Result<DetachedResizeOutcome> {
+    let begin = format!("{sentinel} BEGIN");
+    let end = format!("{sentinel} END");
+    let mut active = false;
+    let mut seen = false;
+    let mut outcome = DetachedResizeOutcome::Failed;
+
+    for line in stdout.lines() {
+        if line == begin {
+            active = true;
+            seen = true;
+            continue;
+        }
+        if line == end {
+            active = false;
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        if let Some(status) = line.strip_prefix("STATUS\t") {
+            outcome = match status.trim() {
+                "RESIZED" => DetachedResizeOutcome::Resized,
+                "UNCHANGED" => DetachedResizeOutcome::Unchanged,
+                "ATTACHED" => DetachedResizeOutcome::SkippedAttached,
+                "NOT_LAUNCHED" => DetachedResizeOutcome::SkippedNotLaunched,
+                _ => DetachedResizeOutcome::Failed,
+            };
+        }
+    }
+
+    if !seen {
+        bail!("resize command did not return expected sentinel");
+    }
+
+    Ok(outcome)
+}
+
+pub async fn resize_detached_launched_pane(
+    transport: &dyn HostTransport,
+    pane_id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<DetachedResizeOutcome> {
+    let sentinel = generate_sentinel();
+    let script = build_resize_detached_pane_script(
+        &sentinel,
+        pane_id,
+        cols,
+        rows,
+        transport.tmux_bin(),
+        transport.tmux_socket(),
+    )?;
+    let stdout = transport.exec_shell(&script).await?;
+    parse_resize_detached_pane_output(&sentinel, &stdout)
+}
+
 pub async fn inspect_host_for_launch(
     transport: &dyn HostTransport,
     known_host_dirs: &[String],
+    custom_agents: &[CustomAgentConfig],
 ) -> Result<HostLaunchInfo> {
     let sentinel = generate_sentinel();
-    let script =
-        build_host_inspect_script(&sentinel, transport.tmux_bin(), transport.tmux_socket());
+    let script = build_host_inspect_script(
+        &sentinel,
+        transport.tmux_bin(),
+        transport.tmux_socket(),
+        custom_agents,
+    );
     let stdout = transport.exec_shell(&script).await?;
-    parse_host_inspect_output(transport.host_name(), &sentinel, &stdout, known_host_dirs)
+    parse_host_inspect_output(
+        transport.host_name(),
+        &sentinel,
+        &stdout,
+        known_host_dirs,
+        custom_agents,
+    )
 }
 
 pub async fn inspect_dir_for_launch(
