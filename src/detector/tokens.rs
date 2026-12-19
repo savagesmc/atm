@@ -2,11 +2,12 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::agents::builtin_plugin_for;
 use crate::detector::parsers::tail_non_empty;
 use crate::model::{parse_human_token_count, AgentKind, RawPane, TokenUsage};
 
 /// Resolves token usage by combining Tier-1 `@atm_tokens` hook data with
-/// Tier-2 footer parsing from captured pane text.
+/// Tier-2 footer parsing and read-only on-disk `AgentMetadata`.
 ///
 /// Unlike `@atm_state`, `@atm_tokens` does not expire after `hook_stale_secs`:
 /// an idle agent retains its context and cumulative token counts across long
@@ -20,18 +21,15 @@ pub fn resolve_tokens(
 ) -> Option<TokenUsage> {
     let hook_usage = parse_hook_tokens(pane, agent);
     let footer_usage = plain_lines.and_then(|lines| parse_footer_tokens(agent, lines));
-    let db_usage = (*agent == AgentKind::OpenCode)
-        .then(|| {
-            pane.opencode_db_tokens
-                .as_deref()
-                .and_then(TokenUsage::parse_wire)
-        })
-        .flatten();
+    let meta_usage = pane
+        .metadata_for(agent)
+        .and_then(|meta| meta.tokens.as_deref())
+        .and_then(TokenUsage::parse_wire);
 
-    let combined_fallback = match (footer_usage, db_usage) {
-        (Some(footer), Some(db)) => Some(footer.merge_fallback(&db)),
+    let combined_fallback = match (footer_usage, meta_usage) {
+        (Some(footer), Some(meta)) => Some(footer.merge_fallback(&meta)),
         (Some(footer), None) => Some(footer),
-        (None, Some(db)) => Some(db),
+        (None, Some(meta)) => Some(meta),
         (None, None) => None,
     };
 
@@ -61,11 +59,16 @@ fn parse_hook_tokens(pane: &RawPane, agent: &AgentKind) -> Option<TokenUsage> {
 }
 
 pub fn parse_footer_tokens(agent: &AgentKind, plain_lines: &[String]) -> Option<TokenUsage> {
-    // Pi extensions/widgets can render 10+ lines below its status bar.
-    let scan_lines = match agent {
-        AgentKind::Pi => 22,
-        _ => 6,
-    };
+    if let Some(plugin) = builtin_plugin_for(agent) {
+        return plugin.parse_footer_tokens(plain_lines);
+    }
+    parse_footer_tokens_with_window(plain_lines, 6)
+}
+
+pub fn parse_footer_tokens_with_window(
+    plain_lines: &[String],
+    scan_lines: usize,
+) -> Option<TokenUsage> {
     let tail = tail_non_empty(plain_lines, scan_lines);
     if tail.is_empty() {
         return None;

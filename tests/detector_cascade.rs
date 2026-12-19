@@ -3,7 +3,8 @@ use chrono::{Duration, TimeZone, Utc};
 use atm::config::Config;
 use atm::detector::{detect_pane, identify_agent};
 use atm::model::{
-    AgentKind, AgentState, DetectionSource, HostProbeResult, PaneKey, RawPane, WaitKind,
+    AgentKind, AgentMetadata, AgentState, DetectionSource, HostProbeResult, PaneKey, RawPane,
+    WaitKind,
 };
 use atm::state::{StateEvent, StateTracker};
 
@@ -827,11 +828,16 @@ fn parses_footer_tokens_across_agents_and_merges_with_hook_tokens() {
     let d_plain = detect_pane(&plain, &cfg, now).expect("claude plain");
     assert_eq!(d_plain.tokens, None);
 
-    // 7. OpenCode merges live footer context with read-only opencode.db in/out totals,
-    // falls back to DB context when footer is obscured, and never leaks to non-OpenCode panes.
+    // 7. AgentMetadata merges live footer context with read-only on-disk in/out totals,
+    // falls back to metadata context when footer is obscured, and never leaks across agents.
     let mut oc_merged = base_pane("opencode");
     oc_merged.captured_ansi = Some("❯ \n  521.2K (50%)  ctrl+p commands".into());
-    oc_merged.opencode_db_tokens = Some("ctx=204826 in=1843296 out=38289 cache=21876203".into());
+    oc_merged.agent_metadata.push(AgentMetadata {
+        agent: "opencode".into(),
+        tokens: Some("ctx=204826 in=1843296 out=38289 cache=21876203".into()),
+        model: Some("gpt-5.6".into()),
+        ..AgentMetadata::default()
+    });
     let d_oc_merged = detect_pane(&oc_merged, &cfg, now).expect("opencode merged");
     let oc_m_tok = d_oc_merged.tokens.expect("opencode merged tokens");
     assert_eq!(oc_m_tok.context_used, Some(521_200));
@@ -843,7 +849,7 @@ fn parses_footer_tokens_across_agents_and_merges_with_hook_tokens() {
         Some("ctx 50% (521k) · in 1.8M · out 38.3k")
     );
 
-    // Permission modal obscures footer -> DB provides ctx/in/out cleanly.
+    // Permission modal obscures footer -> AgentMetadata provides ctx/in/out cleanly.
     oc_merged.captured_ansi = Some("Permission required: edit src/main.rs\nAllow once".into());
     let d_oc_modal = detect_pane(&oc_merged, &cfg, now).expect("opencode modal");
     let oc_modal_tok = d_oc_modal.tokens.expect("opencode db fallback tokens");
@@ -855,13 +861,50 @@ fn parses_footer_tokens_across_agents_and_merges_with_hook_tokens() {
         Some("ctx 205k · in 1.8M · out 38.3k")
     );
 
-    // A Claude pane sharing the same directory must ignore opencode_db_tokens.
+    // A Claude pane sharing the same directory ignores opencode metadata and uses claude metadata.
     let mut claude_same_dir = base_pane("claude");
     claude_same_dir.captured_ansi = Some("❯ ".into());
-    claude_same_dir.opencode_db_tokens =
-        Some("ctx=204826 in=1843296 out=38289 cache=21876203".into());
+    claude_same_dir.agent_metadata.push(AgentMetadata {
+        agent: "opencode".into(),
+        tokens: Some("ctx=204826 in=1843296 out=38289 cache=21876203".into()),
+        ..AgentMetadata::default()
+    });
     let d_claude_dir = detect_pane(&claude_same_dir, &cfg, now).expect("claude same dir");
     assert_eq!(d_claude_dir.tokens, None);
+
+    claude_same_dir.agent_metadata.push(AgentMetadata {
+        agent: "claude".into(),
+        tokens: Some("ctx=57843 in=11952 out=766 cache=45891".into()),
+        model: Some("claude-opus-5-5".into()),
+        ..AgentMetadata::default()
+    });
+    let d_claude_meta = detect_pane(&claude_same_dir, &cfg, now).expect("claude meta");
+    let cl_tok = d_claude_meta.tokens.expect("claude tokens");
+    assert_eq!(cl_tok.context_used, Some(57_843));
+    assert_eq!(cl_tok.input_tokens, Some(11_952));
+    assert_eq!(cl_tok.output_tokens, Some(766));
+
+    // Hermes merges live footer ctx % with read-only state.db in/out totals.
+    let mut hermes_merged = base_pane("python3.14");
+    hermes_merged.child_commands =
+        vec!["/Users/demo/.hermes/tools/python-3.14/bin/python3 -I -c 'hermes'".into()];
+    hermes_merged.captured_ansi =
+        Some("❯ Ask anything\n ☤ local · ~59K/131.1K · [████░░░░░░] ~45% · ↑ 65 t/s".into());
+    hermes_merged.agent_metadata.push(AgentMetadata {
+        agent: "hermes".into(),
+        tokens: Some("ctx=56101 in=391602 out=58207 cache=1119593".into()),
+        model: Some("demo-model".into()),
+        ..AgentMetadata::default()
+    });
+    let d_hermes = detect_pane(&hermes_merged, &cfg, now).expect("hermes merged");
+    let h_tok = d_hermes.tokens.expect("hermes tokens");
+    assert_eq!(h_tok.effective_context_percent(), Some(45));
+    assert_eq!(h_tok.input_tokens, Some(391_602));
+    assert_eq!(h_tok.output_tokens, Some(58_207));
+    assert_eq!(
+        h_tok.format_full_summary().as_deref(),
+        Some("ctx 45% (59k/131k) · in 392k · out 58.2k")
+    );
 }
 
 #[test]

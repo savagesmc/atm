@@ -506,6 +506,40 @@ pub fn format_compact_token_count(n: u64) -> String {
     }
 }
 
+/// Agent-agnostic on-disk metadata collected read-only by an agent's probe plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMetadata {
+    /// Short agent identifier that produced this metadata (e.g. "opencode", "claude", "hermes").
+    #[serde(default)]
+    pub agent: String,
+    /// Wire-encoded token usage string (e.g. `ctx=97400 in=3299261 out=136850 cache=124785801`).
+    #[serde(default)]
+    pub tokens: Option<String>,
+    /// Active model identifier reported by the agent's session store.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Active session identifier reported by the agent's session store.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Optional session status reported on disk (e.g. Claude `sessions/<pid>.json`).
+    #[serde(default)]
+    pub session_status: Option<String>,
+    /// Optional session title reported on disk.
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+impl RawPane {
+    /// Return on-disk metadata belonging specifically to `agent`, preventing cross-agent leakage
+    /// when multiple agents share a working directory.
+    pub fn metadata_for(&self, agent: &AgentKind) -> Option<&AgentMetadata> {
+        let want = agent.as_str();
+        self.agent_metadata
+            .iter()
+            .find(|meta| meta.agent.eq_ignore_ascii_case(want))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RawPane {
     pub session_name: String,
@@ -532,7 +566,7 @@ pub struct RawPane {
     pub hook_detail: Option<String>,
     pub hook_tokens: Option<String>,
     #[serde(default)]
-    pub opencode_db_tokens: Option<String>,
+    pub agent_metadata: Vec<AgentMetadata>,
     pub child_commands: Vec<String>,
     pub captured_ansi: Option<String>,
     #[serde(default)]

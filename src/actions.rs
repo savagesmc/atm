@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::debug;
 
+use crate::agents::{builtin_plugin_for, ImageDeliveryStyle};
 use crate::config::Config;
 use crate::detector::identify::identify_agent_from_processes;
 use crate::model::{AgentKind, TrackedPane};
@@ -312,7 +313,11 @@ pub async fn send_prompt_with_attachments(
         sanitized
     };
 
-    if agent == AgentKind::Hermes && staged_paths.len() > 1 {
+    let delivery_style = builtin_plugin_for(&agent)
+        .map(|p| p.image_delivery_style())
+        .unwrap_or(ImageDeliveryStyle::InlinePaths);
+
+    if delivery_style == ImageDeliveryStyle::MultiImageSlashCommand && staged_paths.len() > 1 {
         for path in &staged_paths {
             let cmd = format!("/image {path}");
             bracketed_paste_to_pane(transport, pane_id, cmd.as_bytes()).await?;

@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 
+use crate::agents::plugin_for;
 use crate::config::Config;
 use crate::detector::identify::identify_agent_at;
-use crate::detector::parsers::{parser_for_agent, strip_ansi_lines, HeuristicAssessment};
+use crate::detector::parsers::{strip_ansi_lines, HeuristicAssessment};
 use crate::detector::tokens::resolve_tokens;
 use crate::model::{AgentKind, AgentState, DetectionResult, DetectionSource, RawPane, WaitKind};
 
@@ -68,8 +69,8 @@ fn compute_heuristic(
     config: &Config,
     plain_lines: Option<&[String]>,
 ) -> HeuristicAssessment {
-    let parser = parser_for_agent(agent, &config.custom_agents);
-    parser.parse(pane, plain_lines.unwrap_or(&[]))
+    let plugin = plugin_for(agent, &config.custom_agents);
+    plugin.parse_state(pane, plain_lines.unwrap_or(&[]))
 }
 
 fn eval_osc7501(pane: &RawPane) -> Option<(AgentState, String)> {

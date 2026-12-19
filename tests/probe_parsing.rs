@@ -541,9 +541,184 @@ con.close()
     let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
     let parsed = parse_probe_output("devbox", sentinel, &stdout).expect("parse probe output");
     assert_eq!(parsed.panes.len(), 1);
+    let oc_meta = parsed.panes[0]
+        .metadata_for(&atm::model::AgentKind::OpenCode)
+        .expect("opencode metadata");
     assert_eq!(
-        parsed.panes[0].opencode_db_tokens.as_deref(),
+        oc_meta.tokens.as_deref(),
         Some("ctx=204826 in=1843296 out=38289 cache=21876203")
+    );
+}
+
+#[test]
+fn probe_script_collects_readonly_claude_and_hermes_agent_metadata() {
+    use std::fs;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    let temp = TempDir::new().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let claude_repo = "/tmp/demo_claude_repo";
+    let hermes_repo = "/tmp/demo_hermes_repo";
+
+    // 1. Seed Claude sessions/<pid>.json mapped to exact tmux pane %2 + two JSONL transcripts
+    // (making the non-matching transcript newer to prove exact %pane_id binding wins).
+    let claude_sessions = fake_home.join(".claude/sessions");
+    let claude_proj = fake_home.join(".claude/projects/-tmp-demo-claude-repo");
+    fs::create_dir_all(&claude_sessions).expect("mkdir claude sessions");
+    fs::create_dir_all(&claude_proj).expect("mkdir claude proj");
+    fs::write(
+        claude_sessions.join("4200.json"),
+        format!(
+            "{{\"pid\":4200,\"sessionId\":\"ses-exact\",\"cwd\":\"{claude_repo}\",\"tmux\":\"work:@0.%2\",\"status\":\"idle\",\"name\":\"Auth refactor\",\"updatedAt\":9000}}"
+        ),
+    )
+    .expect("write session json");
+    fs::write(
+        claude_proj.join("ses-exact.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Audit auth\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":2000,\"output_tokens\":50},\"content\":[{\"type\":\"text\",\"text\":\"Streaming...\"}]}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":2000,\"output_tokens\":150},\"content\":[{\"type\":\"text\",\"text\":\"Audit complete.\"}]}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_2\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":500,\"cache_read_input_tokens\":3000,\"output_tokens\":80},\"content\":[{\"type\":\"text\",\"text\":\"All green.\"}]}}\n"
+        ),
+    )
+    .expect("write exact claude jsonl");
+    fs::write(
+        claude_proj.join("ses-other-newer.jsonl"),
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"msg_other\",\"model\":\"claude-sonnet\",\"usage\":{\"input_tokens\":99999,\"output_tokens\":99999},\"content\":[{\"type\":\"text\",\"text\":\"Wrong session.\"}]}}\n",
+    )
+    .expect("write newer decoy claude jsonl");
+
+    // 2. Seed Hermes state.db with an ended session and an active session for hermes_repo.
+    let hermes_dir = fake_home.join(".hermes");
+    fs::create_dir_all(&hermes_dir).expect("mkdir hermes");
+    let hermes_db = hermes_dir.join("state.db");
+    let seed_hermes = r#"
+import json, sqlite3, sys
+db, repo = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(db)
+con.executescript("""
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY,
+  cwd TEXT,
+  model TEXT,
+  title TEXT,
+  started_at REAL,
+  ended_at REAL,
+  last_activity_at REAL,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  cache_read_tokens INTEGER,
+  prompt_cache_clock TEXT
+);
+""")
+con.execute(
+  "INSERT INTO sessions VALUES ('h-old', ?, 'old-model', 'Old', 100.0, 200.0, 200.0, 999, 999, 0, NULL)",
+  (repo,),
+)
+con.execute(
+  "INSERT INTO sessions VALUES ('h-live', ?, 'qwen-ultra', 'Debug pipeline', 150.0, NULL, 180.0, 391602, 58207, 1119593, ?)",
+  (repo, json.dumps({"read_tokens": 56101})),
+)
+con.commit()
+con.close()
+"#;
+    assert!(Command::new("python3")
+        .arg("-c")
+        .arg(seed_hermes)
+        .arg(&hermes_db)
+        .arg(hermes_repo)
+        .status()
+        .expect("seed hermes")
+        .success());
+
+    let fake_bin = temp.path().join("bin_meta");
+    fs::create_dir_all(&fake_bin).expect("mkdir bin");
+    let fake_tmux = fake_bin.join("tmux");
+    let claude_row = format!(
+        "work\t1\t0\tclaude\t0\t%2\t0\t4200\t2.1.352\t✳ Auth refactor\t{claude_repo}\t\t\t\t\t\t\t\t\t\t\t1"
+    );
+    let hermes_row = format!(
+        "work\t1\t1\thermes\t0\t%3\t0\t4300\thermes\tHermes\t{hermes_repo}\t\t\t\t\t\t\t\t\t\t\t0"
+    );
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n%s\\n' '{claude_row}' '{hermes_row}' ;;\n  capture-pane) printf 'live viewport\\n' ;;\nesac\n"
+        ),
+    )
+    .expect("write fake tmux");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).expect("chmod tmux");
+    }
+
+    let sentinel = "__ATM_BOUNDARY_meta777__";
+    let script = build_probe_script(
+        sentinel,
+        &ProbeOptions {
+            tmux_bin: Some(fake_tmux.to_str().expect("tmux path")),
+            deep_capture_pane: Some("%2"),
+            deep_capture_lines: 2000,
+            ..ProbeOptions::default()
+        },
+    );
+    let mut child = Command::new("sh")
+        .arg("-s")
+        .env("HOME", &fake_home)
+        .env("XDG_DATA_HOME", fake_home.join(".local/share"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sh");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(script.as_bytes())
+        .expect("write script");
+    let out = child.wait_with_output().expect("wait sh");
+    assert!(out.status.success());
+
+    let parsed = parse_probe_output("local", sentinel, &String::from_utf8(out.stdout).unwrap())
+        .expect("parse");
+    assert_eq!(parsed.panes.len(), 2);
+
+    // Claude pane %2 matched exact ses-exact (NOT the decoy newer jsonl), deduplicated msg_1!
+    let cl_pane = parsed.panes.iter().find(|p| p.pane_id == "%2").unwrap();
+    let cl_meta = cl_pane
+        .metadata_for(&atm::model::AgentKind::Claude)
+        .expect("claude metadata");
+    assert_eq!(cl_meta.session_id.as_deref(), Some("ses-exact"));
+    assert_eq!(cl_meta.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(cl_meta.session_status.as_deref(), Some("idle"));
+    assert_eq!(cl_meta.title.as_deref(), Some("Auth refactor"));
+    // msg_1 final: in=10+1000=1010, out=150, cache=2000; msg_2: in=5+500=505, out=80, cache=3000, ctx=3505
+    assert_eq!(
+        cl_meta.tokens.as_deref(),
+        Some("ctx=3505 in=1515 out=230 cache=5000")
+    );
+    // Exact %2 history also selected ses-exact over decoy newer file.
+    let cl_hist = cl_pane.history_text.as_deref().expect("claude history");
+    assert!(cl_hist.contains("❯ Audit auth"), "got: {cl_hist}");
+    assert!(cl_hist.contains("All green."), "got: {cl_hist}");
+    assert!(!cl_hist.contains("Wrong session"), "got: {cl_hist}");
+
+    // Hermes pane %3 matched active session h-live (preferring ended_at IS NULL over h-old).
+    let h_pane = parsed.panes.iter().find(|p| p.pane_id == "%3").unwrap();
+    let h_meta = h_pane
+        .metadata_for(&atm::model::AgentKind::Hermes)
+        .expect("hermes metadata");
+    assert_eq!(h_meta.session_id.as_deref(), Some("h-live"));
+    assert_eq!(h_meta.model.as_deref(), Some("qwen-ultra"));
+    assert_eq!(h_meta.title.as_deref(), Some("Debug pipeline"));
+    assert_eq!(
+        h_meta.tokens.as_deref(),
+        Some("ctx=56101 in=391602 out=58207 cache=1119593")
     );
 }
 

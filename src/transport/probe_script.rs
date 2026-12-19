@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use chrono::Utc;
 
+use crate::agents::registered_probe_specs;
 use crate::detector::identify::match_command_line;
-use crate::model::{HostProbeResult, RawPane, TmuxVersion, UnmanagedAgent};
+use crate::model::{AgentMetadata, HostProbeResult, RawPane, TmuxVersion, UnmanagedAgent};
 
 static SENTINEL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -108,6 +109,8 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
     let quoted_known = shell_quote(&known_joined);
     let quoted_deep_pane = shell_quote(deep_pane.unwrap_or(""));
     let quoted_deep_start = shell_quote(&deep_start_arg);
+    let quoted_meta_py = shell_quote(&assembled_metadata_python());
+    let quoted_history_py = shell_quote(&assembled_history_python());
 
     format!(
         r##"S={quoted_sentinel}
@@ -178,333 +181,150 @@ if [ -n "$PANES_OUT" ]; then
     fi
   done
   OC_DIR="${{XDG_DATA_HOME:-$HOME/.local/share}}/opencode"
-  if [ -d "$OC_DIR" ] && command -v python3 >/dev/null 2>&1; then
-    printf '%s OPENCODE_DB\n' "$S"
-    printf '%s\n' "$PANES_OUT" | python3 -c '# __ATM_PROBE__
-import glob,json,os,sqlite3,sys,urllib.parse
-try:
- oc_dir=sys.argv[1]
- dbs=sorted(glob.glob(os.path.join(oc_dir,"opencode*.db")))
- if not dbs: sys.exit(0)
- raw_dirs=[]
- seen=set()
- alias_map={{}}
- for ln in sys.stdin:
-  cols=ln.rstrip("\r\n").split("\t")
-  if len(cols)>10:
-   d=cols[10].strip()
-   if d and d not in seen:
-    seen.add(d); raw_dirs.append(d)
-    alias_map[d]=d
-    rp=os.path.realpath(d)
-    if rp and rp not in alias_map:
-     alias_map[rp]=d
- if not raw_dirs: sys.exit(0)
- query_dirs=list(alias_map.keys())
- ph=",".join("?" for _ in query_dirs)
- best={{}}
- for db in dbs:
-  if not os.path.isfile(db): continue
-  try:
-   uri="file:"+urllib.parse.quote(db,safe="/:")+"?mode=ro"
-   con=sqlite3.connect(uri,uri=True,timeout=0.25)
-   con.execute("PRAGMA query_only = ON")
-   con.execute("PRAGMA busy_timeout = 250")
-   cols={{r[1] for r in con.execute("PRAGMA table_info(session)")}}
-   if "directory" not in cols or "id" not in cols:
-    con.close(); continue
-   has_tok="tokens_input" in cols and "tokens_output" in cols
-   if has_tok:
-    q=f"SELECT id,directory,time_updated,tokens_input,tokens_output,tokens_cache_read FROM session WHERE parent_id IS NULL AND directory IN ({{ph}}) ORDER BY time_updated DESC"
-   else:
-    q=f"SELECT id,directory,time_updated,0,0,0 FROM session WHERE parent_id IS NULL AND directory IN ({{ph}}) ORDER BY time_updated DESC"
-   for row in con.execute(q,query_dirs):
-    sid,d,tu,ti,to,tc=row
-    orig=alias_map.get(d,d)
-    tu=int(tu or 0)
-    prev=best.get(orig)
-    if prev is None or tu>prev[0]:
-     best[orig]=(tu,db,has_tok,sid,int(ti or 0),int(to or 0),int(tc or 0))
-   con.close()
-  except Exception:
-   continue
- by_db={{}}
- for orig,info in best.items():
-  by_db.setdefault(info[1],[]).append((orig,info))
- for db,entries in by_db.items():
-  try:
-   uri="file:"+urllib.parse.quote(db,safe="/:")+"?mode=ro"
-   con=sqlite3.connect(uri,uri=True,timeout=0.25)
-   con.execute("PRAGMA query_only = ON")
-   con.execute("PRAGMA busy_timeout = 250")
-   for orig,(_,_,has_tok,sid,ti,to,tc) in entries:
-    ctx=0
-    if not has_tok:
-     for (raw,) in con.execute("SELECT data FROM message WHERE session_id=? ORDER BY time_created DESC",(sid,)):
-      try: o=json.loads(raw)
-      except Exception: continue
-      t=o.get("tokens")
-      if isinstance(t,dict):
-       i=int(t.get("input") or 0); o2=int(t.get("output") or 0)
-       r=int(t.get("reasoning") or 0)
-       c=t.get("cache") if isinstance(t.get("cache"),dict) else {{}}
-       cr=int(c.get("read") or 0); cw=int(c.get("write") or 0)
-       ti+=i; to+=o2; tc+=cr
-       if ctx==0:
-        tot=int(t.get("total") or 0)
-        ctx=tot if tot>0 else (i+o2+r+cr+cw)
-    else:
-     for (raw,) in con.execute("SELECT data FROM message WHERE session_id=? ORDER BY time_created DESC LIMIT 10",(sid,)):
-      try: o=json.loads(raw)
-      except Exception: continue
-      t=o.get("tokens")
-      if isinstance(t,dict):
-       tot=int(t.get("total") or 0)
-       if tot==0:
-        c=t.get("cache") if isinstance(t.get("cache"),dict) else {{}}
-        tot=int(t.get("input") or 0)+int(t.get("output") or 0)+int(t.get("reasoning") or 0)+int(c.get("read") or 0)+int(c.get("write") or 0)
-       if tot>0:
-        ctx=tot; break
-    parts=[]
-    if ctx>0: parts.append(f"ctx={{ctx}}")
-    if ti>0: parts.append(f"in={{ti}}")
-    if to>0: parts.append(f"out={{to}}")
-    if tc>0: parts.append(f"cache={{tc}}")
-    if parts:
-     print(orig+"\t"+" ".join(parts))
-   con.close()
-  except Exception:
-   continue
-except Exception:
- pass' "$OC_DIR" 2>/dev/null || true
+  if ( [ -d "$OC_DIR" ] || [ -d "$HOME/.claude" ] || [ -f "$HOME/.hermes/state.db" ] ) && command -v python3 >/dev/null 2>&1; then
+    printf '%s AGENT_META\n' "$S"
+    (printf '%s\n---ATM_META_SPLIT---\n%s\n' "$PANES_OUT" "$PS_OUT") | python3 -c {quoted_meta_py} "$HOME" "${{XDG_DATA_HOME:-}}" 2>/dev/null || true
   fi
   if [ -n "$DEEP_ALT_ROW" ] && command -v python3 >/dev/null 2>&1; then
     printf '%s HISTORY %s\n' "$S" "$DEEP_PANE_ID"
-    printf '%s\n' "$PS_OUT" | python3 -c '# __ATM_PROBE__
-import glob,json,os,re,sqlite3,sys,urllib.parse
-try:
- row_str,home,xdg_data,max_lines_s=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
- max_lines=int(max_lines_s)
- cols=row_str.split("\t")
- if len(cols)<11: sys.exit(0)
- pane_pid=int(cols[7] or 0); cmd=(cols[8] or "").strip(); title=(cols[9] or "").strip(); cwd=(cols[10] or "").strip()
- children={{}}
- by_pid={{}}
- for ln in sys.stdin:
-  s=ln.lstrip()
-  if not s: continue
-  p=s.split(None,4)
-  if len(p)<3: continue
-  try: pid=int(p[0]); ppid=int(p[1])
-  except Exception: continue
-  if len(p)>=5 and p[2].isdigit(): args=p[4]
-  else: args=s.split(None,2)[2]
-  by_pid[pid]=args
-  children.setdefault(ppid,[]).append((pid,args))
- desc=[]
- q=[pane_pid]; seen={{pane_pid}}
- while q and len(desc)<64:
-  cur=q.pop(0)
-  for cp,ca in children.get(cur,[]):
-   if cp not in seen:
-    seen.add(cp); desc.append(ca); q.append(cp)
- all_cmds=[cmd,by_pid.get(pane_pid,"")]+desc
- joined=" ".join(all_cmds).lower()
- agent=None
- if "opencode" in joined: agent="opencode"
- elif re.search(r"(^|[\s/])pi(\s|$)|pi-coding-agent",joined): agent="pi"
- elif "claude" in joined or ("✳" in title) or re.fullmatch(r"\d+\.\d+\.\d+",cmd): agent="claude"
- if not agent or not cwd: sys.exit(0)
- ses_id=None
- for c in all_cmds:
-  m=re.search(r"(?:--session|-s)\s+([A-Za-z0-9._-]+)",c)
-  if m: ses_id=m.group(1); break
- def clean(s):
-  return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]","",s)
- def fmt_tool(name,arg=""):
-  arg=re.sub(r"\s+"," ",str(arg or "")).strip()
-  if len(arg)>70: arg=arg[:67]+"..."
-  return f"  ● {{name}}({{arg}})" if arg else f"  ● {{name}}"
- out_lines=[]
- def push_user(text,dst=out_lines):
-  text=clean(text).strip()
-  if not text: return
-  ls=text.splitlines()
-  if dst and dst[-1]!="": dst.append("")
-  dst.append("❯ "+ls[0])
-  for l in ls[1:]: dst.append("  "+l)
- def push_assistant(text,dst=out_lines):
-  text=clean(text).strip()
-  if not text: return
-  if dst and dst[-1]!="": dst.append("")
-  dst.extend(text.splitlines())
- def push_tool(line,dst=out_lines):
-  dst.append(clean(line))
- def read_jsonl_tail(path,handler):
-  chunks=[]; total=0
-  with open(path,"rb") as f:
-   f.seek(0,2); pos=f.tell()
-   limit=max(0,pos-16*1048576); rem=b""
-   while pos>limit and total<max_lines:
-    step=min(1048576,pos-limit); pos-=step
-    f.seek(pos); buf=f.read(step)+rem
-    parts=buf.split(b"\n")
-    if pos>0: rem=parts[0]; raw_lines=parts[1:]
-    else: rem=b""; raw_lines=parts
-    cur=[]
-    for bln in raw_lines:
-     if not bln.strip(): continue
-     try: o=json.loads(bln.decode("utf-8","ignore"))
-     except Exception: continue
-     handler(o,cur)
-    if cur: chunks.append(cur); total+=len(cur)
-  for cur in reversed(chunks):
-   if out_lines and out_lines[-1]!="" and cur and cur[0]!="": out_lines.append("")
-   out_lines.extend(cur)
- if agent=="opencode":
-  oc_dir=os.path.join(xdg_data or os.path.join(home,".local","share"),"opencode")
-  dbs=sorted(glob.glob(os.path.join(oc_dir,"opencode*.db")))
-  dirs={{cwd}}
-  rp=os.path.realpath(cwd)
-  if rp: dirs.add(rp)
-  best=None
-  best_exact=False
-  for db in dbs:
-   if not os.path.isfile(db): continue
-   try:
-    uri="file:"+urllib.parse.quote(db,safe="/:")+"?mode=ro"
-    con=sqlite3.connect(uri,uri=True,timeout=0.25)
-    con.execute("PRAGMA query_only = ON"); con.execute("PRAGMA busy_timeout = 250")
-    if ses_id:
-     row=con.execute("SELECT id,time_updated FROM session WHERE id=? LIMIT 1",(ses_id,)).fetchone()
-     if row:
-      tu=int(row[1] or 0)
-      if not best_exact or best is None or tu>best[0]:
-       best=(tu,db,row[0]); best_exact=True
-    if not best_exact:
-     ph=",".join("?" for _ in dirs)
-     row=con.execute(f"SELECT id,time_updated FROM session WHERE parent_id IS NULL AND directory IN ({{ph}}) ORDER BY time_updated DESC LIMIT 1",list(dirs)).fetchone()
-     if row:
-      tu=int(row[1] or 0)
-      if best is None or tu>best[0]: best=(tu,db,row[0])
-    con.close()
-   except Exception: continue
-  if best:
-   _,db,sid=best
-   uri="file:"+urllib.parse.quote(db,safe="/:")+"?mode=ro"
-   con=sqlite3.connect(uri,uri=True,timeout=0.25)
-   con.execute("PRAGMA query_only = ON"); con.execute("PRAGMA busy_timeout = 250")
-   msgs=list(con.execute("SELECT id,data FROM message WHERE session_id=? ORDER BY time_created DESC LIMIT 80",(sid,)))
-   msgs.reverse()
-   for mid,mraw in msgs:
-    try: mo=json.loads(mraw)
-    except Exception: continue
-    role=mo.get("role")
-    for (praw,) in con.execute("SELECT data FROM part WHERE message_id=? ORDER BY id ASC",(mid,)):
-     try: po=json.loads(praw)
-     except Exception: continue
-     pt=po.get("type")
-     if pt=="text":
-      txt=po.get("text") or ""
-      if role=="user": push_user(txt)
-      elif role=="assistant": push_assistant(txt)
-     elif pt=="tool" and role=="assistant":
-      st=po.get("state") if isinstance(po.get("state"),dict) else {{}}
-      push_tool(fmt_tool(po.get("tool") or "tool",st.get("title") or ""))
-   con.close()
- elif agent=="claude":
-  cands=[]
-  for d in dict.fromkeys([cwd,os.path.realpath(cwd)]):
-   if not d: continue
-   enc=re.sub(r"[^A-Za-z0-9-]","-",d)
-   pdir=os.path.join(home,".claude","projects",enc)
-   if os.path.isdir(pdir):
-    if ses_id:
-     p=os.path.join(pdir,ses_id+".jsonl")
-     if os.path.isfile(p): cands.append(p)
-    cands.extend(glob.glob(os.path.join(pdir,"*.jsonl")))
-  cands=[p for p in dict.fromkeys(cands) if os.path.isfile(p)]
-  if cands:
-   target=cands[0] if (ses_id and os.path.basename(cands[0]).startswith(ses_id)) else max(cands,key=os.path.getmtime)
-   def handle_claude(o,dst):
-    t=o.get("type"); m=o.get("message")
-    if t not in ("user","assistant") or not isinstance(m,dict): return
-    content=m.get("content")
-    if t=="user":
-     if isinstance(content,str):
-      if not content.lstrip().startswith("<local-command"): push_user(content,dst)
-     elif isinstance(content,list):
-      parts=[b.get("text","") for b in content if isinstance(b,dict) and b.get("type")=="text"]
-      txt="\n".join(x for x in parts if x).strip()
-      if txt and not txt.lstrip().startswith("<local-command"): push_user(txt,dst)
-    else:
-     if isinstance(content,str): push_assistant(content,dst)
-     elif isinstance(content,list):
-      for b in content:
-       if not isinstance(b,dict): continue
-       bt=b.get("type")
-       if bt=="text": push_assistant(b.get("text") or "",dst)
-       elif bt=="tool_use":
-        inp=b.get("input") if isinstance(b.get("input"),dict) else {{}}
-        arg=inp.get("file_path") or inp.get("path") or inp.get("command") or inp.get("pattern") or ""
-        push_tool(fmt_tool(b.get("name") or "tool",arg),dst)
-   read_jsonl_tail(target,handle_claude)
- elif agent=="pi":
-  cands=[]
-  for d in dict.fromkeys([cwd,os.path.realpath(cwd)]):
-   if not d: continue
-   enc="--"+d.lstrip("/").replace("/","-")+"--"
-   pdir=os.path.join(home,".pi","agent","sessions",enc)
-   if os.path.isdir(pdir):
-    if ses_id:
-     cands.extend(glob.glob(os.path.join(pdir,f"*{{ses_id}}*.jsonl")))
-    cands.extend(glob.glob(os.path.join(pdir,"*.jsonl")))
-  cands=[p for p in dict.fromkeys(cands) if os.path.isfile(p)]
-  if cands:
-   target=cands[0] if (ses_id and ses_id in os.path.basename(cands[0])) else max(cands,key=os.path.getmtime)
-   def handle_pi(o,dst):
-    if o.get("type")!="message": return
-    m=o.get("message")
-    if not isinstance(m,dict): return
-    role=m.get("role"); content=m.get("content")
-    if role=="user":
-     if isinstance(content,str): push_user(content,dst)
-     elif isinstance(content,list):
-      parts=[b.get("text","") for b in content if isinstance(b,dict) and b.get("type")=="text"]
-      push_user("\n".join(x for x in parts if x),dst)
-    elif role=="assistant":
-     if isinstance(content,str): push_assistant(content,dst)
-     elif isinstance(content,list):
-      for b in content:
-       if not isinstance(b,dict): continue
-       bt=b.get("type")
-       if bt=="text": push_assistant(b.get("text") or "",dst)
-       elif bt in ("toolCall","tool_use"):
-        args=b.get("arguments") or b.get("input") or {{}}
-        arg=""
-        if isinstance(args,dict):
-         arg=args.get("path") or args.get("file_path") or args.get("command") or args.get("query") or ""
-        push_tool(fmt_tool(b.get("name") or "tool",arg),dst)
-   read_jsonl_tail(target,handle_pi)
- if len(out_lines)>max_lines:
-  out_lines=out_lines[-max_lines:]
- payload="\n".join(out_lines)
- if len(payload.encode("utf-8","ignore"))>120000:
-  kept=[]; total=0
-  for l in reversed(out_lines):
-   nb=len(l.encode("utf-8","ignore"))+1
-   if total+nb>120000: break
-   kept.append(l); total+=nb
-  kept.reverse(); payload="\n".join(kept)
- if payload.strip():
-  print(payload)
-except Exception:
- pass' "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
+    printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
   fi
 fi
 printf '%s END\n' "$S"
 "##
     )
+}
+
+fn assembled_metadata_python() -> String {
+    let mut py = String::from(include_str!("../agents/probes/meta_harness.py"));
+    for spec in registered_probe_specs() {
+        if let Some(snippet) = spec.metadata_py {
+            py.push('\n');
+            py.push_str(snippet);
+        }
+    }
+    py.push_str(
+        r#"
+try:
+    _panes, _env = parse_inputs()
+    for _collector in META_COLLECTORS:
+        try:
+            for _pane_id, _meta in _collector(_panes, _env):
+                if _pane_id and isinstance(_meta, dict) and _meta.get("agent"):
+                    print(_pane_id + "\t" + json.dumps(_meta, separators=(",", ":")))
+        except Exception:
+            continue
+except Exception:
+    pass
+"#,
+    );
+    py
+}
+
+fn assembled_history_python() -> String {
+    let mut py = String::from(include_str!("../agents/probes/history_harness.py"));
+    for spec in registered_probe_specs() {
+        if let Some(snippet) = spec.history_py {
+            py.push('\n');
+            py.push_str(snippet);
+        }
+    }
+    py.push_str(
+        r#"
+try:
+    row_str, home, xdg_data, max_lines_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    max_lines = int(max_lines_s)
+    cols = row_str.split("\t")
+    if len(cols) < 11:
+        sys.exit(0)
+    pane_id = (cols[5] or "").strip()
+    pane_pid = int(cols[7] or 0)
+    cmd = (cols[8] or "").strip()
+    title = (cols[9] or "").strip()
+    cwd = (cols[10] or "").strip()
+    children = {}
+    by_pid = {}
+    for ln in sys.stdin:
+        s = ln.lstrip()
+        if not s:
+            continue
+        p = s.split(None, 4)
+        if len(p) < 3:
+            continue
+        try:
+            pid = int(p[0])
+            ppid = int(p[1])
+        except Exception:
+            continue
+        if len(p) >= 5 and p[2].isdigit():
+            args = p[4]
+        else:
+            args = s.split(None, 2)[2]
+        by_pid[pid] = args
+        children.setdefault(ppid, []).append((pid, args))
+    desc = []
+    pids = {pane_pid} if pane_pid > 0 else set()
+    q = [pane_pid] if pane_pid > 0 else []
+    while q and len(desc) < 64:
+        cur = q.pop(0)
+        for cp, ca in children.get(cur, []):
+            if cp not in pids:
+                pids.add(cp)
+                desc.append(ca)
+                q.append(cp)
+    all_cmds = [cmd, by_pid.get(pane_pid, "")] + desc
+    joined = " ".join(all_cmds).lower()
+    agent = None
+    if "opencode" in joined:
+        agent = "opencode"
+    elif re.search(r"(^|[\s/])pi(\s|$)|pi-coding-agent", joined):
+        agent = "pi"
+    elif "claude" in joined or ("✳" in title) or re.fullmatch(r"\d+\.\d+\.\d+", cmd):
+        agent = "claude"
+    if not agent or not cwd:
+        sys.exit(0)
+    ses_id = None
+    for c in all_cmds:
+        m = re.search(r"(?:--session|-s)\s+([A-Za-z0-9._-]+)", c)
+        if m:
+            ses_id = m.group(1)
+            break
+    extractor = HISTORY_EXTRACTORS.get(agent)
+    if not extractor:
+        sys.exit(0)
+    pane_ctx = {
+        "pane_id": pane_id,
+        "pane_pid": pane_pid,
+        "cmd": cmd,
+        "title": title,
+        "cwd": cwd,
+        "all_cmds": all_cmds,
+        "pids": pids,
+    }
+    env_ctx = {"home": home, "xdg_data": xdg_data}
+    out_lines = []
+    extractor(pane_ctx, ses_id, env_ctx, max_lines, out_lines)
+    if len(out_lines) > max_lines:
+        out_lines = out_lines[-max_lines:]
+    payload = "\n".join(out_lines)
+    if len(payload.encode("utf-8", "ignore")) > 120000:
+        kept = []
+        total = 0
+        for l in reversed(out_lines):
+            nb = len(l.encode("utf-8", "ignore")) + 1
+            if total + nb > 120000:
+                break
+            kept.append(l)
+            total += nb
+        kept.reverse()
+        payload = "\n".join(kept)
+    if payload.strip():
+        print(payload)
+except Exception:
+    pass
+"#,
+    );
+    py
 }
 
 fn is_safe_pane_id(id: &str) -> bool {
@@ -521,6 +341,7 @@ enum Section {
     Panes,
     Ps,
     Capture(String),
+    AgentMeta,
     OpenCodeDb,
     History(String),
 }
@@ -538,6 +359,7 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
     let mut version_lines: Vec<&str> = Vec::new();
     let mut pane_lines: Vec<&str> = Vec::new();
     let mut ps_lines: Vec<&str> = Vec::new();
+    let mut agent_meta_lines: Vec<&str> = Vec::new();
     let mut opencode_db_lines: Vec<&str> = Vec::new();
     let mut captures: HashMap<String, Vec<&str>> = HashMap::new();
     let mut histories: HashMap<String, Vec<&str>> = HashMap::new();
@@ -563,6 +385,11 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
             if header == "PS" {
                 seen_sentinel = true;
                 section = Section::Ps;
+                continue;
+            }
+            if header == "AGENT_META" {
+                seen_sentinel = true;
+                section = Section::AgentMeta;
                 continue;
             }
             if header == "OPENCODE_DB" {
@@ -605,6 +432,7 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
                     buf.push(line);
                 }
             }
+            Section::AgentMeta => agent_meta_lines.push(line),
             Section::OpenCodeDb => opencode_db_lines.push(line),
             Section::History(pane_id) => {
                 if let Some(buf) = histories.get_mut(pane_id) {
@@ -625,6 +453,7 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
     let has_uid_tty_cols = probe_uid.is_some();
     let (procs, children_by_ppid) = parse_process_table(&ps_lines, has_uid_tty_cols);
 
+    let mut agent_meta_by_pane = parse_agent_meta_lines(&agent_meta_lines);
     let opencode_db_by_dir = parse_opencode_db_lines(&opencode_db_lines);
 
     let mut panes = Vec::new();
@@ -643,8 +472,21 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
                     pane.history_text = Some(joined);
                 }
             }
+            if let Some(metas) = agent_meta_by_pane.remove(&pane.pane_id) {
+                pane.agent_metadata = metas;
+            }
             if let Some(db_tokens) = opencode_db_by_dir.get(pane.pane_current_path.trim()) {
-                pane.opencode_db_tokens = Some(db_tokens.clone());
+                if !pane
+                    .agent_metadata
+                    .iter()
+                    .any(|m| m.agent.eq_ignore_ascii_case("opencode"))
+                {
+                    pane.agent_metadata.push(AgentMetadata {
+                        agent: "opencode".to_string(),
+                        tokens: Some(db_tokens.clone()),
+                        ..AgentMetadata::default()
+                    });
+                }
             }
             panes.push(pane);
         }
@@ -710,11 +552,31 @@ fn parse_pane_line(line: &str) -> Option<RawPane> {
         hook_ts: parse_optional_i64(fields.get(18)),
         hook_detail: non_empty(fields.get(19)),
         hook_tokens: non_empty(fields.get(20)),
-        opencode_db_tokens: None,
+        agent_metadata: Vec::new(),
         child_commands: Vec::new(),
         captured_ansi: None,
         history_text: None,
     })
+}
+
+fn parse_agent_meta_lines(lines: &[&str]) -> HashMap<String, Vec<AgentMetadata>> {
+    let mut map: HashMap<String, Vec<AgentMetadata>> = HashMap::new();
+    for line in lines {
+        let Some((pane_id, raw_json)) = line.split_once('\t') else {
+            continue;
+        };
+        let pane_id = pane_id.trim();
+        let raw_json = raw_json.trim();
+        if pane_id.is_empty() || raw_json.is_empty() {
+            continue;
+        }
+        if let Ok(meta) = serde_json::from_str::<AgentMetadata>(raw_json) {
+            if !meta.agent.trim().is_empty() {
+                map.entry(pane_id.to_string()).or_default().push(meta);
+            }
+        }
+    }
+    map
 }
 
 fn parse_opencode_db_lines(lines: &[&str]) -> HashMap<String, String> {
