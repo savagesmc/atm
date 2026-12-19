@@ -29,13 +29,13 @@ assets = [
 ]
 
 [dependencies]
-ansi-to-tui = "7"
+ansi-to-tui = "8"
 anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
-crossterm = "0.28"
-dirs = "5"
+crossterm = "0.29"
+dirs = "7"
 ratatui = "0.29"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -43,7 +43,7 @@ serde_json = "1"
 strip-ansi-escapes = "0.2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "signal", "io-util"] }
-toml = "0.8"
+toml = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-width = "0.2"
