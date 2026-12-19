@@ -1364,9 +1364,15 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                 if info.is_protected_branch {
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "Warning: '{branch}' is a main/develop branch. Creating a worktree or feature branch is recommended."
+                            "Warning: '{branch}' is a protected branch. Creating a worktree or feature branch is recommended."
                         ),
                         Style::default().fg(theme.wait),
+                    )));
+                }
+                if info.is_dirty {
+                    lines.push(Line::from(Span::styled(
+                        "Note: uncommitted changes detected; a sibling worktree starts clean from HEAD.",
+                        Style::default().fg(theme.muted),
                     )));
                 }
                 lines.push(Line::from(""));

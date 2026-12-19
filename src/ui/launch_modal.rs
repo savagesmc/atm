@@ -48,7 +48,9 @@ impl GitChoice {
             }
             Self::CreateBranch => {
                 if dir_info.is_dirty {
-                    format!("Create & switch to new branch here (dirty checkout on {branch})")
+                    format!(
+                        "Create & switch to new branch here (carries uncommitted changes from {branch})"
+                    )
                 } else {
                     format!("Create & switch to new branch from '{branch}'")
                 }

@@ -8,7 +8,7 @@ use crate::model::AgentKind;
 use crate::transport::probe_script::{generate_sentinel, shell_quote};
 use crate::transport::HostTransport;
 
-const PROTECTED_BRANCHES: &[&str] = &["main", "master", "develop", "dev", "trunk"];
+const PROTECTED_BRANCHES: &[&str] = &["main", "master", "develop", "dev", "staging", "trunk"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledAgent {

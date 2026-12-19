@@ -26,7 +26,25 @@ fn launch_validation_slug_and_naming_helpers() {
     assert!(is_protected_branch("MASTER"));
     assert!(is_protected_branch("develop"));
     assert!(is_protected_branch("dev"));
+    assert!(is_protected_branch("staging"));
+    assert!(is_protected_branch("STAGING"));
     assert!(!is_protected_branch("feat/launch-agent"));
+
+    let dirty_info = DirGitInfo {
+        abs_path: "/home/dev/repos/myrepo".to_string(),
+        project_name: "myrepo".to_string(),
+        is_git_repo: true,
+        repo_root: Some("/home/dev/repos/myrepo".to_string()),
+        repo_name: Some("myrepo".to_string()),
+        repo_parent: Some("/home/dev/repos".to_string()),
+        current_branch: Some("staging".to_string()),
+        is_protected_branch: true,
+        is_dirty: true,
+        existing_sessions: vec![],
+    };
+    assert!(GitChoice::CreateBranch
+        .label(&dirty_info)
+        .contains("carries uncommitted changes"));
 
     assert_eq!(
         validate_branch_name("feat/new-agent").unwrap(),
