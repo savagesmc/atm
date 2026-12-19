@@ -1001,7 +1001,7 @@ fn slice_line_by_visual_cols(
             continue;
         }
         let included = cur_col + width > col_start
-            && col_end_inclusive.map_or(true, |end_col| cur_col <= end_col);
+            && col_end_inclusive.is_none_or(|end_col| cur_col <= end_col);
         if included {
             out.push(ch);
         }

@@ -7,7 +7,6 @@ resolver = "3"
 authors = ["Steve Clark <steveclarkcode@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/savagesmc/atm"
-homepage = "https://github.com/savagesmc/atm"
 readme = "README.md"
 description = "Agentic Tmux Manager - monitor and control AI coding agents across local and remote tmux sessions"
 
