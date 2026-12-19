@@ -1,5 +1,6 @@
 pub mod app;
 pub mod keymap;
+pub mod launch_modal;
 pub mod mouse;
 pub mod render;
 pub(crate) mod table;
@@ -33,11 +34,16 @@ use crate::actions::{
     MAX_COMPOSER_ATTACHMENTS,
 };
 use crate::config::{log_path, Config};
-use crate::model::TrackedPane;
+use crate::launch::{
+    execute_launch, inspect_dir_for_launch, inspect_host_for_launch, list_subdirs_for_launch,
+    DirGitInfo, DirListing, HostLaunchInfo, LaunchRequest, LaunchResult,
+};
+use crate::model::{PaneKey, TrackedPane};
 use crate::state::{Notifier, TerminalAlert};
 use crate::supervisor::{Supervisor, SupervisorHandle};
 use crate::ui::app::{AppState, InputMode};
 use crate::ui::keymap::{map_key_event, UiCommand};
+use crate::ui::launch_modal::LaunchTransition;
 use crate::ui::mouse::{map_mouse_event, MouseAction};
 
 const UI_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -53,6 +59,25 @@ struct ActionFeedback {
 struct ClipboardReadOutcome {
     open_composer_if_browse: bool,
     result: Result<ClipboardContent, String>,
+}
+
+enum LaunchAsyncOutcome {
+    HostInspected {
+        generation: u64,
+        result: Result<HostLaunchInfo, String>,
+    },
+    DirListed {
+        generation: u64,
+        result: Result<DirListing, String>,
+    },
+    DirInspected {
+        generation: u64,
+        result: Result<DirGitInfo, String>,
+    },
+    Launched {
+        generation: u64,
+        result: Result<LaunchResult, String>,
+    },
 }
 
 struct TerminalGuard;
@@ -193,6 +218,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let (mut input_rx, input_thread) = spawn_input_reader(Arc::clone(&stop_input));
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionFeedback>();
     let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<ClipboardReadOutcome>();
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<LaunchAsyncOutcome>();
     let mut ui_tick = tokio::time::interval(UI_TICK_INTERVAL);
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -239,6 +265,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                             &config,
                             &action_tx,
                             &paste_tx,
+                            &launch_tx,
                         ) {
                             break;
                         }
@@ -280,6 +307,15 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                     spawn_clipboard_paste(paste_tx.clone(), true);
                                 } else {
                                     handle_pasted_text_in_browse(&mut app, &text);
+                                    needs_redraw = true;
+                                }
+                            }
+                        }
+                        InputMode::Launch => {
+                            if !text.is_empty() {
+                                if let Some(modal) = app.launch_modal.as_mut() {
+                                    modal.insert_pasted_text(&text);
+                                    maybe_spawn_dir_listing(modal, &supervisor, &launch_tx);
                                     needs_redraw = true;
                                 }
                             }
@@ -357,6 +393,70 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                     }
                 }
             }
+            maybe_launch = launch_rx.recv() => {
+                if let Some(outcome) = maybe_launch {
+                    match outcome {
+                        LaunchAsyncOutcome::HostInspected { generation, result } => {
+                            if let Some(modal) = app.launch_modal.as_mut() {
+                                modal.apply_host_info(generation, result);
+                                maybe_spawn_dir_listing(modal, &supervisor, &launch_tx);
+                                needs_redraw = true;
+                            }
+                        }
+                        LaunchAsyncOutcome::DirListed { generation, result } => {
+                            if let Some(modal) = app.launch_modal.as_mut() {
+                                modal.apply_dir_listing(generation, result);
+                                needs_redraw = true;
+                            }
+                        }
+                        LaunchAsyncOutcome::DirInspected { generation, result } => {
+                            if let Some(modal) = app.launch_modal.as_mut() {
+                                modal.apply_dir_info(generation, result);
+                                needs_redraw = true;
+                            }
+                        }
+                        LaunchAsyncOutcome::Launched { generation, result } => {
+                            let active_gen = app.launch_modal.as_ref().map(|m| m.generation);
+                            if active_gen == Some(generation) {
+                                match result {
+                                    Ok(launched) => {
+                                        let key = PaneKey {
+                                            host: launched.host.clone(),
+                                            pane_id: launched.pane_id.clone(),
+                                        };
+                                        app.cancel_modal();
+                                        app.pending_select_key = Some(key);
+                                        let extra = match (&launched.worktree_created, &launched.branch_created) {
+                                            (Some(_), Some(br)) => format!(" [worktree {br}]"),
+                                            (None, Some(br)) => format!(" [branch {br}]"),
+                                            _ => String::new(),
+                                        };
+                                        app.set_toast(
+                                            format!(
+                                                "Launched {} on {} ({}, {}){extra}",
+                                                launched.agent,
+                                                launched.host,
+                                                launched.session_name,
+                                                launched.pane_id
+                                            ),
+                                            false,
+                                            Instant::now(),
+                                        );
+                                        supervisor.refresh_now();
+                                        needs_redraw = true;
+                                    }
+                                    Err(err) => {
+                                        if let Some(modal) = app.launch_modal.as_mut() {
+                                            modal.apply_launch_error(generation, err);
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ = ui_tick.tick() => {
                 needs_redraw = true;
             }
@@ -370,6 +470,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
 }
 
 /// Applies a single `UiCommand`. Returns `true` if the application should quit.
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: UiCommand,
     app: &mut AppState,
@@ -378,6 +479,7 @@ fn handle_command(
     config: &Arc<Config>,
     action_tx: &mpsc::UnboundedSender<ActionFeedback>,
     paste_tx: &mpsc::UnboundedSender<ClipboardReadOutcome>,
+    launch_tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
 ) -> bool {
     match cmd {
         UiCommand::None => false,
@@ -430,6 +532,10 @@ fn handle_command(
             if !app.enter_quick_action() {
                 app.set_toast("No pane selected", true, Instant::now());
             }
+            false
+        }
+        UiCommand::EnterLaunch => {
+            app.enter_launch();
             false
         }
         UiCommand::CancelModal => {
@@ -641,7 +747,180 @@ fn handle_command(
             );
             false
         }
+        UiCommand::LaunchUp => {
+            if let Some(modal) = app.launch_modal.as_mut() {
+                modal.move_up();
+            }
+            false
+        }
+        UiCommand::LaunchDown => {
+            if let Some(modal) = app.launch_modal.as_mut() {
+                modal.move_down();
+            }
+            false
+        }
+        UiCommand::LaunchTab => {
+            if let Some(modal) = app.launch_modal.as_mut() {
+                modal.handle_tab();
+                maybe_spawn_dir_listing(modal, supervisor, launch_tx);
+            }
+            false
+        }
+        UiCommand::LaunchBack => {
+            if let Some(modal) = app.launch_modal.as_mut() {
+                modal.go_back();
+                maybe_spawn_dir_listing(modal, supervisor, launch_tx);
+            }
+            false
+        }
+        UiCommand::LaunchBackspace => {
+            if let Some(modal) = app.launch_modal.as_mut() {
+                modal.handle_backspace();
+                maybe_spawn_dir_listing(modal, supervisor, launch_tx);
+            }
+            false
+        }
+        UiCommand::LaunchChar(ch) => {
+            if let Some(modal) = app.launch_modal.as_mut() {
+                modal.handle_char(ch);
+                maybe_spawn_dir_listing(modal, supervisor, launch_tx);
+            }
+            false
+        }
+        UiCommand::LaunchConfirm => {
+            let transition = app
+                .launch_modal
+                .as_mut()
+                .map(|m| m.confirm())
+                .unwrap_or(LaunchTransition::Stay);
+            match transition {
+                LaunchTransition::Stay => {
+                    if let Some(modal) = app.launch_modal.as_mut() {
+                        maybe_spawn_dir_listing(modal, supervisor, launch_tx);
+                    }
+                }
+                LaunchTransition::InspectHost { host, generation } => {
+                    let known_dirs = app.known_dirs_for_host(&host);
+                    spawn_inspect_host(host, known_dirs, generation, supervisor, launch_tx.clone());
+                }
+                LaunchTransition::InspectDir {
+                    host,
+                    raw_dir,
+                    generation,
+                } => {
+                    spawn_inspect_dir(host, raw_dir, generation, supervisor, launch_tx.clone());
+                }
+                LaunchTransition::Execute {
+                    mut req,
+                    generation,
+                } => {
+                    req.initial_size = Some(resolve_launch_pane_size(app.layout.preview_inner));
+                    spawn_execute_launch(req, generation, supervisor, launch_tx.clone());
+                }
+            }
+            false
+        }
     }
+}
+
+fn maybe_spawn_dir_listing(
+    modal: &mut crate::ui::launch_modal::LaunchModalState,
+    supervisor: &SupervisorHandle,
+    tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some((host, parent, generation)) = modal.take_needed_dir_listing() else {
+        return;
+    };
+    let Some(transport) = supervisor.transport_for(&host) else {
+        modal.dir_listing_inflight = None;
+        return;
+    };
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let result = list_subdirs_for_launch(transport.as_ref(), &parent)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LaunchAsyncOutcome::DirListed { generation, result });
+    });
+}
+
+fn spawn_inspect_host(
+    host: String,
+    known_dirs: Vec<String>,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&host) else {
+        let _ = tx.send(LaunchAsyncOutcome::HostInspected {
+            generation,
+            result: Err(format!("Host '{host}' is unavailable")),
+        });
+        return;
+    };
+    tokio::spawn(async move {
+        let result = inspect_host_for_launch(transport.as_ref(), &known_dirs)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LaunchAsyncOutcome::HostInspected { generation, result });
+    });
+}
+
+fn spawn_inspect_dir(
+    host: String,
+    raw_dir: String,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&host) else {
+        let _ = tx.send(LaunchAsyncOutcome::DirInspected {
+            generation,
+            result: Err(format!("Host '{host}' is unavailable")),
+        });
+        return;
+    };
+    tokio::spawn(async move {
+        let result = inspect_dir_for_launch(transport.as_ref(), &raw_dir)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LaunchAsyncOutcome::DirInspected { generation, result });
+    });
+}
+
+fn resolve_launch_pane_size(preview_inner: ratatui::layout::Rect) -> (u16, u16) {
+    let cols = if preview_inner.width >= 40 {
+        preview_inner.width
+    } else {
+        118
+    };
+    let rows = if preview_inner.height >= 12 {
+        preview_inner.height
+    } else {
+        40
+    };
+    (cols, rows)
+}
+
+fn spawn_execute_launch(
+    req: LaunchRequest,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&req.host) else {
+        let _ = tx.send(LaunchAsyncOutcome::Launched {
+            generation,
+            result: Err(format!("Host '{}' is unavailable", req.host)),
+        });
+        return;
+    };
+    tokio::spawn(async move {
+        let result = execute_launch(transport.as_ref(), &req)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LaunchAsyncOutcome::Launched { generation, result });
+    });
 }
 
 fn spawn_send_quick_key(

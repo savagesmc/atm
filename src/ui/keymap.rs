@@ -15,6 +15,7 @@ pub enum UiCommand {
     SnapPreviewBottom,
     EnterCompose,
     EnterQuickAction,
+    EnterLaunch,
     CancelModal,
     ToggleHelp,
     CycleFilter,
@@ -43,6 +44,13 @@ pub enum UiCommand {
     ComposePasteClipboard,
     ComposeRemoveLastAttachment,
     ComposeSubmit,
+    LaunchUp,
+    LaunchDown,
+    LaunchTab,
+    LaunchBack,
+    LaunchBackspace,
+    LaunchChar(char),
+    LaunchConfirm,
 }
 
 const PREVIEW_LINE_STEP: u16 = 3;
@@ -65,6 +73,7 @@ pub fn map_key_event(mode: InputMode, key: KeyEvent) -> UiCommand {
         InputMode::Browse => map_browse_key(key),
         InputMode::QuickAction => map_quick_action_key(key),
         InputMode::Compose => map_compose_key(key),
+        InputMode::Launch => map_launch_key(key),
         InputMode::Help => map_help_key(key),
     }
 }
@@ -99,6 +108,7 @@ fn map_browse_key(key: KeyEvent) -> UiCommand {
         KeyCode::Char('G') => UiCommand::SnapPreviewBottom,
         KeyCode::Char('i') => UiCommand::EnterCompose,
         KeyCode::Char('a') => UiCommand::EnterQuickAction,
+        KeyCode::Char('N') | KeyCode::Char('+') => UiCommand::EnterLaunch,
         KeyCode::Char('f') => UiCommand::CycleFilter,
         KeyCode::Char('s') => UiCommand::ToggleSort,
         KeyCode::Char('t') => UiCommand::CycleTheme,
@@ -175,6 +185,28 @@ fn map_compose_key(key: KeyEvent) -> UiCommand {
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
             UiCommand::ComposeChar(ch)
         }
+        _ => UiCommand::None,
+    }
+}
+
+fn map_launch_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            KeyCode::Char('b') | KeyCode::Char('B') => UiCommand::LaunchBack,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc => UiCommand::CancelModal,
+        KeyCode::Enter => UiCommand::LaunchConfirm,
+        KeyCode::Up => UiCommand::LaunchUp,
+        KeyCode::Down => UiCommand::LaunchDown,
+        KeyCode::Tab => UiCommand::LaunchTab,
+        KeyCode::BackTab => UiCommand::LaunchBack,
+        KeyCode::Backspace => UiCommand::LaunchBackspace,
+        KeyCode::Char(ch) => UiCommand::LaunchChar(ch),
         _ => UiCommand::None,
     }
 }

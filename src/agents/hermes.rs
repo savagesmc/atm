@@ -1,4 +1,6 @@
-use crate::agents::{AgentPlugin, AgentProbeSpec, CommandLineView, ImageDeliveryStyle};
+use crate::agents::{
+    AgentLaunchSpec, AgentPlugin, AgentProbeSpec, CommandLineView, ImageDeliveryStyle,
+};
 use crate::detector::parsers::hermes::HermesParser;
 use crate::detector::parsers::{AgentParser, HeuristicAssessment};
 use crate::model::{AgentKind, RawPane};
@@ -38,6 +40,14 @@ impl AgentPlugin for HermesPlugin {
             agent_id: "hermes",
             metadata_py: Some(include_str!("probes/hermes_meta.py")),
             history_py: None,
+        })
+    }
+
+    fn launch_spec(&self) -> Option<AgentLaunchSpec> {
+        Some(AgentLaunchSpec {
+            binaries: &["hermes"],
+            launch_command: "hermes",
+            display_name: "Hermes",
         })
     }
 }

@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod detector;
 pub mod hooks;
+pub mod launch;
 pub mod model;
 pub mod state;
 pub mod supervisor;

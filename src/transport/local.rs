@@ -67,6 +67,14 @@ impl HostTransport for LocalTransport {
         true
     }
 
+    fn tmux_bin(&self) -> Option<&str> {
+        self.tmux_bin.as_deref()
+    }
+
+    fn tmux_socket(&self) -> Option<&str> {
+        self.tmux_socket.as_deref()
+    }
+
     async fn probe(
         &self,
         capture_panes: &[String],
@@ -210,6 +218,57 @@ impl HostTransport for LocalTransport {
                 output.status,
                 stderr.trim()
             );
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    async fn exec_shell(&self, script: &str) -> Result<String> {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .context("failed to spawn local POSIX shell 'sh'")?;
+
+        let script_bytes = script.as_bytes().to_vec();
+        let run_fut = async move {
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(err) = stdin.write_all(&script_bytes).await {
+                    if err.kind() != std::io::ErrorKind::BrokenPipe {
+                        return Err(err).context("failed to write script to local shell");
+                    }
+                }
+                let _ = stdin.shutdown().await;
+            }
+            child
+                .wait_with_output()
+                .await
+                .context("failed to wait for local shell script")
+        };
+
+        let output = tokio::time::timeout(LOCAL_EXEC_TIMEOUT, run_fut)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "local shell script timed out after {}s",
+                    LOCAL_EXEC_TIMEOUT.as_secs()
+                )
+            })??;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            bail!("local shell script failed ({}): {}", output.status, detail);
         }
 
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

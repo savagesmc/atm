@@ -1,0 +1,619 @@
+use std::time::Instant;
+
+use atm::launch::{
+    branch_to_slug, compute_sibling_worktree_path, is_protected_branch, parse_dir_inspect_output,
+    parse_host_inspect_output, parse_launch_output, parse_list_subdirs_output,
+    sanitize_tmux_session_name, unique_session_name, validate_branch_name, DirGitInfo, DirListing,
+    GitLaunchAction, HostLaunchInfo, InstalledAgent, LaunchRequest, TmuxPlacement,
+};
+use atm::model::{AgentKind, PaneKey};
+use atm::ui::app::{AppState, InputMode};
+use atm::ui::keymap::{map_key_event, UiCommand};
+use atm::ui::launch_modal::{
+    GitChoice, LaunchModalState, LaunchStep, LaunchTransition, TmuxChoice,
+};
+use atm::ui::render;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+
+#[test]
+fn launch_validation_slug_and_naming_helpers() {
+    assert!(is_protected_branch("main"));
+    assert!(is_protected_branch("MASTER"));
+    assert!(is_protected_branch("develop"));
+    assert!(is_protected_branch("dev"));
+    assert!(!is_protected_branch("feat/launch-agent"));
+
+    assert_eq!(
+        validate_branch_name("feat/new-agent").unwrap(),
+        "feat/new-agent"
+    );
+    assert!(validate_branch_name("").is_err());
+    assert!(validate_branch_name("bad branch").is_err());
+    assert!(validate_branch_name("-leading-dash").is_err());
+    assert!(validate_branch_name("feat..bad").is_err());
+    assert!(validate_branch_name("feat@{1}").is_err());
+    assert!(validate_branch_name("feat.lock").is_err());
+    assert!(validate_branch_name("feat:bad").is_err());
+
+    assert_eq!(branch_to_slug("feat/auth-v2"), "feat-auth-v2");
+    assert_eq!(
+        compute_sibling_worktree_path("/home/dev/repos", "myrepo", "feat/auth-v2"),
+        "/home/dev/repos/myrepo-feat-auth-v2"
+    );
+
+    assert_eq!(sanitize_tmux_session_name("my.proj:1/foo"), "my-proj-1-foo");
+    assert_eq!(sanitize_tmux_session_name("   "), "agent");
+
+    let existing = vec!["myrepo".to_string(), "myrepo-2".to_string()];
+    assert_eq!(unique_session_name("myrepo", &existing), "myrepo-3");
+    assert_eq!(unique_session_name("other", &existing), "other");
+}
+
+#[test]
+fn launch_parsers_frame_sentinels_and_ignore_motd_noise() {
+    let sentinel = "__ATM_TEST_LAUNCH__";
+    let host_stdout = format!(
+        "Welcome banner noise\n\
+         AGENT\tfake\tfake\n\
+         {sentinel} BEGIN\n\
+         HOME\t/home/dev\n\
+         AGENT\tclaude\tclaude\n\
+         AGENT\topencode\topencode\n\
+         SESSION\tmyrepo\n\
+         DIR\t/home/dev/repos/myrepo\n\
+         {sentinel} END\n\
+         trailing noise\n"
+    );
+    let host_info = parse_host_inspect_output(
+        "devbox",
+        sentinel,
+        &host_stdout,
+        &["/home/dev/repos/active".to_string()],
+    )
+    .expect("parse host inspect");
+    assert_eq!(host_info.home_dir, "/home/dev");
+    assert_eq!(host_info.installed_agents.len(), 2);
+    assert_eq!(host_info.installed_agents[0].kind, AgentKind::Claude);
+    assert_eq!(host_info.installed_agents[1].kind, AgentKind::OpenCode);
+    assert_eq!(host_info.existing_sessions, vec!["myrepo"]);
+    assert_eq!(
+        host_info.suggested_dirs,
+        vec![
+            "/home/dev/repos/active",
+            "/home/dev/repos/myrepo",
+            "/home/dev"
+        ]
+    );
+
+    let dir_stdout = format!(
+        "{sentinel} BEGIN\n\
+         ABS\t/home/dev/repos/myrepo\n\
+         NAME\tmyrepo\n\
+         GIT\t1\n\
+         REPO_ROOT\t/home/dev/repos/myrepo\n\
+         REPO_NAME\tmyrepo\n\
+         REPO_PARENT\t/home/dev/repos\n\
+         BRANCH\tmain\n\
+         DIRTY\t1\n\
+         SESSION\tmyrepo\n\
+         {sentinel} END\n"
+    );
+    let dir_info = parse_dir_inspect_output(sentinel, &dir_stdout).expect("parse dir");
+    assert!(dir_info.is_git_repo);
+    assert!(dir_info.is_protected_branch);
+    assert!(dir_info.is_dirty);
+    assert_eq!(dir_info.current_branch.as_deref(), Some("main"));
+    assert_eq!(dir_info.repo_parent.as_deref(), Some("/home/dev/repos"));
+
+    let req = LaunchRequest {
+        host: "devbox".to_string(),
+        agent: AgentKind::Claude,
+        launch_command: "claude".to_string(),
+        base_dir: "/home/dev/repos/myrepo".to_string(),
+        repo_root: Some("/home/dev/repos/myrepo".to_string()),
+        git_action: GitLaunchAction::CreateWorktree {
+            branch: "feat/demo".to_string(),
+            worktree_path: "/home/dev/repos/myrepo-feat-demo".to_string(),
+        },
+        tmux_placement: TmuxPlacement::NewSession {
+            session_name: "myrepo-feat-demo".to_string(),
+        },
+        initial_size: Some((118, 40)),
+    };
+    let script =
+        atm::launch::build_launch_script(sentinel, &req, None, None).expect("build script");
+    assert!(script.contains("-x 118 -y 40"));
+    assert!(script.contains("resize-window -t \"$PANE_ID\" -x 118 -y 40"));
+    assert!(script.contains("client-attached 'set-window-option -u window-size'"));
+    assert!(script.contains("client-session-changed 'set-window-option -u window-size'"));
+    let launch_stdout = format!(
+        "{sentinel} BEGIN\n\
+         CREATED\tmyrepo-feat-demo\t%42\n\
+         DIR\t/home/dev/repos/myrepo-feat-demo\n\
+         {sentinel} END\n"
+    );
+    let launched = parse_launch_output(sentinel, &req, &launch_stdout).expect("parse launch");
+    assert_eq!(launched.session_name, "myrepo-feat-demo");
+    assert_eq!(launched.pane_id, "%42");
+    assert_eq!(
+        launched.worktree_created.as_deref(),
+        Some("/home/dev/repos/myrepo-feat-demo")
+    );
+}
+
+#[test]
+fn launch_wizard_walks_git_worktree_and_existing_tmux_session_choices() {
+    // Keymap opens launch modal on N and + without stealing n (SelectNextAttention).
+    assert_eq!(
+        map_key_event(
+            InputMode::Browse,
+            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT)
+        ),
+        UiCommand::EnterLaunch
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Browse,
+            KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)
+        ),
+        UiCommand::EnterLaunch
+    );
+
+    let mut modal = LaunchModalState::new(
+        vec!["local".to_string(), "devbox".to_string()],
+        Some("devbox"),
+    );
+    assert_eq!(modal.selected_host(), Some("devbox"));
+
+    // Step 1 -> InspectHost
+    let t1 = modal.confirm();
+    let gen1 = match t1 {
+        LaunchTransition::InspectHost { host, generation } => {
+            assert_eq!(host, "devbox");
+            generation
+        }
+        other => panic!("expected InspectHost, got {other:?}"),
+    };
+    assert_eq!(modal.step, LaunchStep::InspectingHost);
+
+    // Stale generation response is ignored.
+    modal.apply_host_info(gen1 + 99, Err("stale".to_string()));
+    assert_eq!(modal.step, LaunchStep::InspectingHost);
+
+    modal.apply_host_info(
+        gen1,
+        Ok(HostLaunchInfo {
+            host: "devbox".to_string(),
+            home_dir: "/home/dev".to_string(),
+            installed_agents: vec![
+                InstalledAgent {
+                    kind: AgentKind::Claude,
+                    display_name: "Claude Code".to_string(),
+                    binary: "claude".to_string(),
+                    launch_command: "claude".to_string(),
+                },
+                InstalledAgent {
+                    kind: AgentKind::OpenCode,
+                    display_name: "OpenCode".to_string(),
+                    binary: "opencode".to_string(),
+                    launch_command: "opencode".to_string(),
+                },
+            ],
+            existing_sessions: vec!["myrepo".to_string()],
+            suggested_dirs: vec!["/home/dev/repos/myrepo".to_string()],
+        }),
+    );
+    assert_eq!(modal.step, LaunchStep::Agent);
+
+    // Pick second agent (OpenCode) -> Step 3 Directory (starts empty with top match highlighted)
+    modal.move_down();
+    assert_eq!(modal.selected_agent().unwrap().kind, AgentKind::OpenCode);
+    assert_eq!(modal.confirm(), LaunchTransition::Stay);
+    assert_eq!(modal.step, LaunchStep::Directory);
+    assert_eq!(modal.dir_input, "");
+    assert_eq!(modal.dir_candidates()[0].path, "/home/dev/repos/myrepo");
+
+    // Step 3 -> InspectDir picks the highlighted Telescope candidate on Enter
+    let gen2 = match modal.confirm() {
+        LaunchTransition::InspectDir {
+            host,
+            raw_dir,
+            generation,
+        } => {
+            assert_eq!(host, "devbox");
+            assert_eq!(raw_dir, "/home/dev/repos/myrepo");
+            generation
+        }
+        other => panic!("expected InspectDir, got {other:?}"),
+    };
+
+    // Repo on protected `main` with existing tmux session `myrepo`.
+    modal.apply_dir_info(
+        gen2,
+        Ok(DirGitInfo {
+            abs_path: "/home/dev/repos/myrepo".to_string(),
+            project_name: "myrepo".to_string(),
+            is_git_repo: true,
+            repo_root: Some("/home/dev/repos/myrepo".to_string()),
+            repo_name: Some("myrepo".to_string()),
+            repo_parent: Some("/home/dev/repos".to_string()),
+            current_branch: Some("main".to_string()),
+            is_protected_branch: true,
+            is_dirty: false,
+            existing_sessions: vec!["myrepo".to_string()],
+        }),
+    );
+    assert_eq!(modal.step, LaunchStep::GitOptions);
+    // Default option on protected branch is CreateWorktree.
+    assert_eq!(modal.selected_git_choice(), Some(GitChoice::CreateWorktree));
+
+    // Confirm worktree -> Step 4b BranchName
+    assert_eq!(modal.confirm(), LaunchTransition::Stay);
+    assert_eq!(modal.step, LaunchStep::BranchName);
+    assert_eq!(modal.branch_input, "feat/");
+    modal.handle_tab();
+    assert_eq!(modal.branch_input, "fix/");
+    for ch in "auth-bug".chars() {
+        modal.handle_char(ch);
+    }
+    assert_eq!(
+        modal.preview_worktree_path().as_deref(),
+        Some("/home/dev/repos/myrepo-fix-auth-bug")
+    );
+
+    // Confirm branch -> Step 5 TmuxTarget (offers both new session AND new window in existing `myrepo`).
+    assert_eq!(modal.confirm(), LaunchTransition::Stay);
+    assert_eq!(modal.step, LaunchStep::TmuxTarget);
+    assert_eq!(modal.tmux_options.len(), 2);
+    assert_eq!(
+        modal.tmux_options[0],
+        TmuxChoice::NewSession {
+            session_name: "myrepo-fix-auth-bug".to_string()
+        }
+    );
+    assert_eq!(
+        modal.tmux_options[1],
+        TmuxChoice::NewWindow {
+            session_name: "myrepo".to_string()
+        }
+    );
+
+    // Choose adding a new window to existing `myrepo` and confirm -> Execute.
+    modal.move_down();
+    let req = match modal.confirm() {
+        LaunchTransition::Execute { req, .. } => req,
+        other => panic!("expected Execute, got {other:?}"),
+    };
+    assert_eq!(req.host, "devbox");
+    assert_eq!(req.agent, AgentKind::OpenCode);
+    assert_eq!(
+        req.git_action,
+        GitLaunchAction::CreateWorktree {
+            branch: "fix/auth-bug".to_string(),
+            worktree_path: "/home/dev/repos/myrepo-fix-auth-bug".to_string(),
+        }
+    );
+    assert_eq!(
+        req.tmux_placement,
+        TmuxPlacement::NewWindowInSession {
+            session_name: "myrepo".to_string()
+        }
+    );
+
+    // Render smoke test across launch modal steps.
+    let mut app = AppState::new();
+    app.mode = InputMode::Launch;
+    app.launch_modal = Some(modal);
+    app.pending_select_key = Some(PaneKey::new("devbox", "%99"));
+    let backend = TestBackend::new(120, 34);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let now = Instant::now();
+    for step in [
+        LaunchStep::Host,
+        LaunchStep::InspectingHost,
+        LaunchStep::Agent,
+        LaunchStep::Directory,
+        LaunchStep::InspectingDir,
+        LaunchStep::GitOptions,
+        LaunchStep::BranchName,
+        LaunchStep::TmuxTarget,
+        LaunchStep::Launching,
+    ] {
+        app.launch_modal.as_mut().unwrap().step = step;
+        terminal
+            .draw(|f| render::draw(f, &mut app, now))
+            .expect("render launch step");
+    }
+}
+
+#[test]
+fn telescope_directory_picker_narrows_live_and_lists_subfolders_on_slash() {
+    let sentinel = "__ATM_LIST_TEST__";
+    let parsed_listing = parse_list_subdirs_output(
+        sentinel,
+        "/home/dev/repos/",
+        &format!(
+            "{sentinel} BEGIN\n\
+             ABS\t/home/dev/repos\n\
+             SUB\t/home/dev/repos/.hidden\n\
+             SUB\t/home/dev/repos/alpha\n\
+             SUB\t/home/dev/repos/agent_helper\n\
+             SUB\t/home/dev/repos/beta\n\
+             {sentinel} END\n"
+        ),
+    )
+    .expect("parse dir listing");
+    assert_eq!(parsed_listing.subdirs.len(), 4);
+
+    let mut modal = LaunchModalState::new(vec!["local".to_string()], Some("local"));
+    let gen1 = match modal.confirm() {
+        LaunchTransition::InspectHost { generation, .. } => generation,
+        other => panic!("expected InspectHost, got {other:?}"),
+    };
+    modal.apply_host_info(
+        gen1,
+        Ok(HostLaunchInfo {
+            host: "local".to_string(),
+            home_dir: "/home/dev".to_string(),
+            installed_agents: vec![InstalledAgent {
+                kind: AgentKind::Claude,
+                display_name: "Claude Code".to_string(),
+                binary: "claude".to_string(),
+                launch_command: "claude".to_string(),
+            }],
+            existing_sessions: vec![],
+            suggested_dirs: vec![
+                "/home/dev/repos/alpha".to_string(),
+                "/home/dev/repos/agent_helper".to_string(),
+                "/home/dev/repos/beta".to_string(),
+            ],
+        }),
+    );
+    modal.confirm(); // Agent -> Directory
+    assert_eq!(modal.step, LaunchStep::Directory);
+    assert_eq!(modal.dir_input, "");
+    assert_eq!(modal.dir_candidates().len(), 3);
+
+    // 1. Freeform Telescope fuzzy/substring narrowing without clobbering input on Up/Down.
+    for ch in "aghlp".chars() {
+        modal.handle_char(ch);
+    }
+    let narrowed = modal.dir_candidates();
+    assert_eq!(narrowed.len(), 1);
+    assert_eq!(narrowed[0].path, "/home/dev/repos/agent_helper");
+    modal.move_down();
+    assert_eq!(modal.dir_input, "aghlp");
+
+    // 2. Typing a path ending in `/` requests live subfolder listing for that parent.
+    modal.dir_input.clear();
+    for ch in "/home/dev/repos/".chars() {
+        modal.handle_char(ch);
+    }
+    let (host, parent, gen_l) = modal
+        .take_needed_dir_listing()
+        .expect("should request subfolder listing on trailing slash");
+    assert_eq!(host, "local");
+    assert_eq!(parent, "/home/dev/repos/");
+    assert!(modal.is_dir_listing_loading());
+    modal.apply_dir_listing(gen_l, Ok(parsed_listing));
+    assert!(!modal.is_dir_listing_loading());
+
+    // Lists `. (use /home/dev/repos)` first, plus visible subfolders (hiding `.hidden`).
+    let subs = modal.dir_candidates();
+    assert!(subs[0].is_current_dir);
+    assert_eq!(subs[0].path, "/home/dev/repos");
+    let sub_names: Vec<&str> = subs.iter().map(|c| c.display.as_str()).collect();
+    assert!(sub_names.contains(&"alpha/"));
+    assert!(sub_names.contains(&"agent_helper/"));
+    assert!(sub_names.contains(&"beta/"));
+    assert!(!sub_names.contains(&".hidden/"));
+
+    // 3. Typing fragment after `/` narrows subfolders live.
+    for ch in "be".chars() {
+        modal.handle_char(ch);
+    }
+    let sub_narrowed = modal.dir_candidates();
+    assert_eq!(sub_narrowed.len(), 1);
+    assert_eq!(sub_narrowed[0].path, "/home/dev/repos/beta");
+
+    // 4. Typing `.` after `/` reveals hidden subfolders.
+    modal.handle_backspace();
+    modal.handle_backspace();
+    modal.handle_char('.');
+    let hidden_cands = modal.dir_candidates();
+    assert_eq!(hidden_cands.len(), 1);
+    assert_eq!(hidden_cands[0].path, "/home/dev/repos/.hidden");
+
+    // 5. Pressing Tab drills into the highlighted folder with a trailing `/` and triggers listing.
+    modal.handle_backspace();
+    for ch in "al".chars() {
+        modal.handle_char(ch);
+    }
+    modal.handle_tab();
+    assert_eq!(modal.dir_input, "/home/dev/repos/alpha/");
+    let (_, next_parent, next_gen) = modal
+        .take_needed_dir_listing()
+        .expect("tab drill-down should request child listing");
+    assert_eq!(next_parent, "/home/dev/repos/alpha/");
+    modal.apply_dir_listing(
+        next_gen,
+        Ok(DirListing {
+            query_parent: "/home/dev/repos/alpha/".to_string(),
+            abs_parent: "/home/dev/repos/alpha".to_string(),
+            subdirs: vec!["/home/dev/repos/alpha/src".to_string()],
+        }),
+    );
+    let alpha_subs = modal.dir_candidates();
+    assert_eq!(alpha_subs[0].path, "/home/dev/repos/alpha");
+    assert_eq!(alpha_subs[1].display, "src/");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn end_to_end_local_git_worktree_and_isolated_tmux_launch() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use atm::launch::{execute_launch, inspect_dir_for_launch, inspect_host_for_launch};
+    use atm::transport::local::LocalTransport;
+    use tempfile::TempDir;
+
+    // Skip cleanly if tmux or git is unavailable in the test environment.
+    if !Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        || !Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let socket_path = temp.path().join("atm-launch.sock");
+    let socket_str = socket_path.to_str().unwrap().to_string();
+
+    // Ensure isolated tmux server cleanup on drop.
+    struct TmuxCleanup(String);
+    impl Drop for TmuxCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .args(["-S", &self.0, "kill-server"])
+                .output();
+        }
+    }
+    let _cleanup = TmuxCleanup(socket_str.clone());
+
+    // Create a real git repo on `main`.
+    let repo_dir = temp.path().join("demo_repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    assert!(Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git init")
+        .success());
+    assert!(Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git config name")
+        .success());
+    assert!(Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git config email")
+        .success());
+    fs::write(repo_dir.join("README.md"), "# demo\n").expect("write readme");
+    assert!(Command::new("git")
+        .args(["add", "README.md"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git add")
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git commit")
+        .success());
+
+    // Fake agent script so launch doesn't require real network/credentials.
+    let fake_agent = temp.path().join("fake-agent");
+    fs::write(&fake_agent, "#!/bin/sh\nsleep 30\n").expect("write fake agent");
+    fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let transport = LocalTransport::with_options("local", None, Some(socket_str.clone()));
+
+    let host_info = inspect_host_for_launch(&transport, &[repo_dir.to_str().unwrap().to_string()])
+        .await
+        .expect("inspect local host");
+    assert!(!host_info.home_dir.is_empty());
+
+    let dir_info = inspect_dir_for_launch(&transport, repo_dir.to_str().unwrap())
+        .await
+        .expect("inspect git repo");
+    assert!(dir_info.is_git_repo);
+    assert_eq!(dir_info.current_branch.as_deref(), Some("main"));
+    assert!(dir_info.is_protected_branch);
+    assert!(!dir_info.is_dirty);
+
+    let wt_path = compute_sibling_worktree_path(
+        dir_info.repo_parent.as_deref().unwrap(),
+        dir_info.repo_name.as_deref().unwrap(),
+        "feat/worktree-test",
+    );
+
+    // 1. Launch into a new sibling git worktree + new detached tmux session.
+    let req1 = LaunchRequest {
+        host: "local".to_string(),
+        agent: AgentKind::Claude,
+        launch_command: fake_agent.to_str().unwrap().to_string(),
+        base_dir: dir_info.abs_path.clone(),
+        repo_root: dir_info.repo_root.clone(),
+        git_action: GitLaunchAction::CreateWorktree {
+            branch: "feat/worktree-test".to_string(),
+            worktree_path: wt_path.clone(),
+        },
+        tmux_placement: TmuxPlacement::NewSession {
+            session_name: "demo_repo".to_string(),
+        },
+        initial_size: Some((116, 38)),
+    };
+    let res1 = execute_launch(&transport, &req1)
+        .await
+        .expect("launch worktree session");
+    assert_eq!(res1.session_name, "demo_repo");
+    assert!(res1.pane_id.starts_with('%'));
+    assert!(std::path::Path::new(&wt_path).is_dir());
+
+    // Verify detached tmux pane actually got the requested 116x38 dimensions.
+    let dims_out = Command::new("tmux")
+        .args([
+            "-S",
+            &socket_str,
+            "display-message",
+            "-t",
+            &res1.pane_id,
+            "-p",
+            "#{pane_width}x#{pane_height}",
+        ])
+        .output()
+        .expect("tmux dims");
+    assert_eq!(String::from_utf8_lossy(&dims_out.stdout).trim(), "116x38");
+
+    // Verify git branch in sibling worktree is `feat/worktree-test` while main repo stays on `main`.
+    let wt_branch = Command::new("git")
+        .args(["-C", &wt_path, "symbolic-ref", "--short", "HEAD"])
+        .output()
+        .expect("wt branch");
+    assert_eq!(
+        String::from_utf8_lossy(&wt_branch.stdout).trim(),
+        "feat/worktree-test"
+    );
+
+    // 2. Launch a second agent as a new window inside the existing `demo_repo` session.
+    let req2 = LaunchRequest {
+        host: "local".to_string(),
+        agent: AgentKind::OpenCode,
+        launch_command: fake_agent.to_str().unwrap().to_string(),
+        base_dir: dir_info.abs_path.clone(),
+        repo_root: dir_info.repo_root.clone(),
+        git_action: GitLaunchAction::UseAsIs,
+        tmux_placement: TmuxPlacement::NewWindowInSession {
+            session_name: "demo_repo".to_string(),
+        },
+        initial_size: None,
+    };
+    let res2 = execute_launch(&transport, &req2)
+        .await
+        .expect("launch second window");
+    assert_eq!(res2.session_name, "demo_repo");
+    assert_ne!(res2.pane_id, res1.pane_id);
+}

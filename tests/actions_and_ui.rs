@@ -613,6 +613,7 @@ fn keymap_never_binds_ctrl_hjkl_in_any_mode() {
         InputMode::Browse,
         InputMode::QuickAction,
         InputMode::Compose,
+        InputMode::Launch,
         InputMode::Help,
     ];
     for mode in modes {
@@ -3119,5 +3120,30 @@ fn alt_screen_preview_seamlessly_prepends_session_history_above_live_viewport() 
     assert!(
         top_view.contains("Live terminal viewport"),
         "scrolled view must show live viewport divider:\n{top_view}"
+    );
+}
+
+#[test]
+fn wrap_styled_text_does_not_reflow_multi_column_sidebar_lines() {
+    use ratatui::text::{Line, Text};
+
+    // Two lines with a wide interior column gap (e.g. OpenCode main column + right sidebar).
+    let text = Text::from(vec![
+        Line::from(
+            "     First paragraph text on the left column that is long enough to wrap          sidebar_file_a.rs +10 -2",
+        ),
+        Line::from(
+            "     continuation on the left column on the second row                            sidebar_file_b.rs +4 -1",
+        ),
+    ]);
+    let wrapped = render::wrap_styled_text(text, 70);
+    // Line 1's sidebar must NOT be reflowed/joined with line 2's left column text.
+    assert!(
+        !wrapped
+            .plain_lines
+            .iter()
+            .any(|l| l.contains("sidebar_file_a.rs") && l.contains("continuation on the left")),
+        "multi-column lines must not be reflow-merged: {:?}",
+        wrapped.plain_lines
     );
 }

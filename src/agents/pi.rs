@@ -1,4 +1,4 @@
-use crate::agents::{AgentPlugin, AgentProbeSpec, CommandLineView};
+use crate::agents::{AgentLaunchSpec, AgentPlugin, AgentProbeSpec, CommandLineView};
 use crate::detector::parsers::pi::PiParser;
 use crate::detector::parsers::{AgentParser, HeuristicAssessment};
 use crate::model::{AgentKind, RawPane};
@@ -30,6 +30,14 @@ impl AgentPlugin for PiPlugin {
             agent_id: "pi",
             metadata_py: None,
             history_py: Some(include_str!("probes/pi_history.py")),
+        })
+    }
+
+    fn launch_spec(&self) -> Option<AgentLaunchSpec> {
+        Some(AgentLaunchSpec {
+            binaries: &["pi", "pi-coding-agent"],
+            launch_command: "pi",
+            display_name: "Pi",
         })
     }
 }

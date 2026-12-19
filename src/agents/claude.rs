@@ -1,4 +1,4 @@
-use crate::agents::{is_semver, AgentPlugin, AgentProbeSpec, CommandLineView};
+use crate::agents::{is_semver, AgentLaunchSpec, AgentPlugin, AgentProbeSpec, CommandLineView};
 use crate::detector::parsers::claude::ClaudeParser;
 use crate::detector::parsers::{AgentParser, HeuristicAssessment};
 use crate::model::{AgentKind, RawPane};
@@ -43,6 +43,14 @@ impl AgentPlugin for ClaudePlugin {
             agent_id: "claude",
             metadata_py: Some(include_str!("probes/claude_meta.py")),
             history_py: Some(include_str!("probes/claude_history.py")),
+        })
+    }
+
+    fn launch_spec(&self) -> Option<AgentLaunchSpec> {
+        Some(AgentLaunchSpec {
+            binaries: &["claude"],
+            launch_command: "claude",
+            display_name: "Claude Code",
         })
     }
 }

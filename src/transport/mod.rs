@@ -14,12 +14,24 @@ use crate::model::HostProbeResult;
 pub trait HostTransport: Send + Sync {
     fn host_name(&self) -> &str;
     fn is_local(&self) -> bool;
+    fn tmux_bin(&self) -> Option<&str> {
+        None
+    }
+    fn tmux_socket(&self) -> Option<&str> {
+        None
+    }
     async fn probe(
         &self,
         capture_panes: &[String],
         deep_capture: Option<(&str, u32)>,
     ) -> Result<HostProbeResult>;
     async fn exec_tmux(&self, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String>;
+    async fn exec_shell(&self, _script: &str) -> Result<String> {
+        bail!(
+            "shell execution is not supported by transport '{}'",
+            self.host_name()
+        )
+    }
     async fn upload_file(&self, remote_path: &str, bytes: &[u8]) -> Result<()>;
 }
 
