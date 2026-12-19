@@ -478,12 +478,25 @@ fn build_roster_item<'a>(
 ) -> ListItem<'a> {
     let (badge, badge_color) = state_badge(&pane.state, theme);
     let marker = if selected { "▸ " } else { "  " };
-    let loc = format!(
-        "{} / {}:{}.{}",
-        pane.key.host, pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index
-    );
+    let prefix_width = marker.width() + badge.width() + 1;
+    let line1_budget = if inner_width == 0 {
+        48
+    } else {
+        inner_width.saturating_sub(prefix_width)
+    };
 
-    let line1 = Line::from(vec![
+    let session_title = extract_roster_session_title(pane);
+    let detail = format_state_detail(&pane.state, &pane.agent);
+    let cwd_base = {
+        let base = path_basename(&pane.raw.pane_current_path);
+        if base.is_empty() || base == "/" || base == "." {
+            pane.raw.session_name.clone()
+        } else {
+            base
+        }
+    };
+
+    let mut line1_spans = vec![
         Span::styled(
             marker,
             Style::default()
@@ -497,62 +510,242 @@ fn build_roster_item<'a>(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(
-            format!("{:<8}", pane.agent.as_str()),
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(loc, Style::default().fg(theme.text)),
-    ]);
+    ];
 
-    let cwd_base = path_basename(&pane.raw.pane_current_path);
+    let is_alert = pane.state.is_waiting() || pane.state.is_error();
+    match (session_title, detail) {
+        (Some(title), Some(alert)) if is_alert && !alert.eq_ignore_ascii_case(&title) => {
+            let sep_w = 3; // " · "
+            if title.width() + sep_w + alert.width() <= line1_budget {
+                line1_spans.push(Span::styled(
+                    title,
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ));
+                line1_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                line1_spans.push(Span::styled(
+                    alert,
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else if line1_budget >= 20 {
+                let alert_budget = (line1_budget / 2).max(12).min(alert.width());
+                let title_budget = line1_budget.saturating_sub(sep_w + alert_budget);
+                if title_budget >= 6 {
+                    line1_spans.push(Span::styled(
+                        truncate_to_width(&title, title_budget),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    ));
+                    line1_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                    line1_spans.push(Span::styled(
+                        truncate_to_width(&alert, alert_budget),
+                        Style::default()
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    line1_spans.push(Span::styled(
+                        truncate_to_width(&alert, line1_budget),
+                        Style::default()
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+            } else {
+                line1_spans.push(Span::styled(
+                    truncate_to_width(&alert, line1_budget),
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+        (Some(title), _) => {
+            line1_spans.push(Span::styled(
+                truncate_to_width(&title, line1_budget),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ));
+        }
+        (None, Some(desc)) => {
+            let desc_color = if is_alert { badge_color } else { theme.text };
+            line1_spans.push(Span::styled(
+                truncate_to_width(&desc, line1_budget),
+                Style::default().fg(desc_color).add_modifier(Modifier::BOLD),
+            ));
+        }
+        (None, None) => {
+            line1_spans.push(Span::styled(
+                truncate_to_width(&cwd_base, line1_budget),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+
+    let agent_name = pane.agent.as_str().to_string();
+    let loc = format!(
+        "{} / {}:{}.{}",
+        pane.key.host, pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index
+    );
     let elapsed = format_elapsed(pane.state_since, now);
     let token_badge = pane
         .tokens
         .as_ref()
         .and_then(TokenUsage::format_compact_badge);
-    let detail = format_state_detail(&pane.state, &pane.agent);
+
+    // Line 2: agent · host / session:w.p · elapsed · ctx (truncating `loc` first if narrow so
+    // agent, elapsed time, and context badge stay visible).
+    let fixed_w = 4 + agent_name.width() + 3 + elapsed.width();
+    let badge_w = token_badge.as_ref().map(|b| 3 + b.width()).unwrap_or(0);
+    let include_badge =
+        token_badge.is_some() && (inner_width == 0 || fixed_w + badge_w <= inner_width);
+    let reserved_w = fixed_w + if include_badge { badge_w } else { 0 };
+    let loc_budget = if inner_width == 0 {
+        loc.width()
+    } else {
+        inner_width.saturating_sub(reserved_w + 3) // " · " before loc
+    };
 
     let mut line2_spans = vec![
         Span::raw("    "),
-        Span::styled(cwd_base.clone(), Style::default().fg(theme.muted)),
-        Span::styled(" · ", Style::default().fg(theme.muted)),
-        Span::styled(elapsed.clone(), Style::default().fg(theme.idle)),
+        Span::styled(agent_name, Style::default().fg(theme.muted)),
     ];
-    let mut used_width = 4 + cwd_base.width() + 3 + elapsed.width();
+    if loc_budget >= 6 {
+        line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+        line2_spans.push(Span::styled(
+            truncate_to_width(&loc, loc_budget),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+    line2_spans.push(Span::styled(elapsed, Style::default().fg(theme.idle)));
 
-    if let (Some(tokens), Some(badge_text)) = (pane.tokens.as_ref(), token_badge) {
-        let badge_style = token_context_style(tokens, theme);
-        let badge_w = 3 + badge_text.width();
-        if inner_width == 0 || used_width + badge_w <= inner_width {
+    if include_badge {
+        if let (Some(tokens), Some(badge_text)) = (pane.tokens.as_ref(), token_badge) {
+            let badge_style = token_context_style(tokens, theme);
             line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
             line2_spans.push(Span::styled(badge_text, badge_style));
-            used_width += badge_w;
         }
     }
 
-    if let Some(clean_detail) = detail {
-        let detail_prefix = 3;
-        let max_detail_width = if inner_width == 0 {
-            28
-        } else {
-            inner_width.saturating_sub(used_width + detail_prefix)
-        };
-        if max_detail_width >= 6 {
-            line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
-            line2_spans.push(Span::styled(
-                truncate_to_width(&clean_detail, max_detail_width),
-                Style::default().fg(badge_color),
-            ));
-        }
-    }
-
-    let item = ListItem::new(vec![line1, Line::from(line2_spans)]);
+    let item = ListItem::new(vec![Line::from(line1_spans), Line::from(line2_spans)]);
     if selected {
         item.style(Style::default().bg(theme.selected_bg))
     } else {
         item
     }
+}
+
+fn extract_roster_session_title(pane: &TrackedPane) -> Option<String> {
+    if let Some(meta_title) = pane
+        .raw
+        .metadata_for(&pane.agent)
+        .and_then(|m| m.title.as_deref())
+        .and_then(clean_session_title)
+    {
+        return Some(meta_title);
+    }
+
+    clean_pane_title(&pane.raw.pane_title, &pane.key.host, &pane.agent)
+}
+
+fn clean_session_title(raw: &str) -> Option<String> {
+    let mut s: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+
+    for prefix in [
+        "Antigravity CLI · ",
+        "Antigravity CLI - ",
+        "Antigravity · ",
+        "OpenCode | ",
+        "OpenCode · ",
+        "OC | ",
+        "OC · ",
+    ] {
+        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = s[prefix.len()..].trim().to_string();
+        }
+    }
+
+    // Strip leading status/spinner glyphs (e.g. Claude's `✳ ` or Braille spinners).
+    let trimmed = s.trim_start_matches(|c: char| {
+        matches!(
+            c,
+            '\u{2800}'
+                ..='\u{28FF}'
+                    | '✳'
+                    | '●'
+                    | '○'
+                    | '▸'
+                    | '▶'
+                    | '⚡'
+                    | '◆'
+                    | '◇'
+                    | '•'
+                    | '·'
+                    | ' '
+        )
+    });
+    let final_str = trimmed.trim();
+    if final_str.is_empty() {
+        None
+    } else {
+        Some(final_str.to_string())
+    }
+}
+
+fn clean_pane_title(raw: &str, host: &str, agent: &AgentKind) -> Option<String> {
+    let cleaned = clean_session_title(raw)?;
+    let lower = cleaned.to_ascii_lowercase();
+
+    if lower == host.to_ascii_lowercase()
+        || lower == agent.as_str().to_ascii_lowercase()
+        || lower == "localhost"
+        || lower.ends_with(".local")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home")
+        || cleaned.starts_with('/')
+        || cleaned.starts_with("~/")
+    {
+        return None;
+    }
+
+    // Skip standard shell window titles like `user@host:~/dir`.
+    if let Some((left, right)) = cleaned.split_once('@') {
+        if !left.contains(' ') && !left.is_empty() && right.contains(':') {
+            return None;
+        }
+    }
+
+    if matches!(
+        lower.as_str(),
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "tmux"
+            | "ssh"
+            | "node"
+            | "python"
+            | "python3"
+            | "claude"
+            | "claude code"
+            | "codex"
+            | "opencode"
+            | "pi"
+            | "hermes"
+            | "agy"
+            | "antigravity"
+            | "antigravity cli"
+    ) {
+        return None;
+    }
+
+    Some(cleaned)
 }
 
 fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
