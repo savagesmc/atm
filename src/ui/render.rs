@@ -700,7 +700,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
     }
 
     let inner = block.inner(area);
-    let raw_preview_text = match pane.raw.captured_ansi.as_deref() {
+    let mut raw_preview_text = match pane.raw.captured_ansi.as_deref() {
         Some(raw_ansi) if !raw_ansi.is_empty() => {
             let mut parsed = parse_ansi_preview(raw_ansi);
             adapt_preview_colors(&mut parsed, theme, state.preview_colors);
@@ -711,6 +711,17 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
             Style::default().fg(theme.muted),
         ))),
     };
+
+    if pane.raw.pane_alternate_on {
+        if let Some(history) = pane.raw.history_text.as_deref() {
+            if !history.trim().is_empty() {
+                let mut combined =
+                    build_history_preview_lines(history, inner.width as usize, theme);
+                combined.extend(raw_preview_text.lines);
+                raw_preview_text = Text::from(combined);
+            }
+        }
+    }
 
     let wrap_width = if state.preview_wrap {
         inner.width as usize
@@ -2390,6 +2401,54 @@ fn token_context_style(tokens: &TokenUsage, theme: &Theme) -> Style {
         Some(pct) if pct >= 60 => Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
         _ => Style::default().fg(theme.accent),
     }
+}
+
+fn build_history_preview_lines(history: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    lines.push(history_divider_line(
+        "Earlier session history",
+        width,
+        Style::default().fg(theme.muted),
+    ));
+    lines.push(Line::from(""));
+
+    let prompt_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let user_text_style = Style::default().fg(theme.text).add_modifier(Modifier::BOLD);
+    let body_style = Style::default().fg(theme.text);
+    let tool_style = Style::default().fg(theme.muted);
+
+    for raw_line in history.lines() {
+        if let Some(rest) = raw_line.strip_prefix("❯ ") {
+            lines.push(Line::from(vec![
+                Span::styled("❯ ".to_string(), prompt_style),
+                Span::styled(rest.to_string(), user_text_style),
+            ]));
+        } else if raw_line.starts_with("  ● ") {
+            lines.push(Line::from(Span::styled(raw_line.to_string(), tool_style)));
+        } else {
+            lines.push(Line::from(Span::styled(raw_line.to_string(), body_style)));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(history_divider_line(
+        "Live terminal viewport",
+        width,
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+    lines
+}
+
+fn history_divider_line(label: &str, width: usize, style: Style) -> Line<'static> {
+    let prefix = format!("─── {label} ");
+    let prefix_w = prefix.width();
+    let target_w = width.max(prefix_w + 3);
+    let fill = "─".repeat(target_w.saturating_sub(prefix_w));
+    Line::from(Span::styled(format!("{prefix}{fill}"), style))
 }
 
 fn build_preview_token_footer(

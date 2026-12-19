@@ -546,3 +546,173 @@ con.close()
         Some("ctx=204826 in=1843296 out=38289 cache=21876203")
     );
 }
+
+#[test]
+fn probe_script_extracts_readonly_history_for_selected_alt_screen_panes() {
+    use std::fs;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    let temp = TempDir::new().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let xdg_data = fake_home.join(".local/share");
+    let repo_dir = "/tmp/demo_alt_repo";
+
+    // 1. Seed OpenCode DB with user + assistant + tool parts
+    let oc_dir = xdg_data.join("opencode");
+    fs::create_dir_all(&oc_dir).expect("mkdir opencode");
+    let oc_db = oc_dir.join("opencode-main.db");
+    let seed_oc = r#"
+import json, sqlite3, sys
+db, repo = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(db)
+con.executescript("""
+CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, time_updated INTEGER NOT NULL, tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0, tokens_cache_read INTEGER DEFAULT 0);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+""")
+con.execute("INSERT INTO session VALUES ('ses_oc1', NULL, ?, 2000, 1000, 200, 500)", (repo,))
+con.execute("INSERT INTO message VALUES ('m1', 'ses_oc1', 100, ?)", (json.dumps({"role": "user"}),))
+con.execute("INSERT INTO part VALUES ('p1', 'm1', 'ses_oc1', 100, 100, ?)", (json.dumps({"type": "text", "text": "Fix the build"}),))
+con.execute("INSERT INTO message VALUES ('m2', 'ses_oc1', 101, ?)", (json.dumps({"role": "assistant"}),))
+con.execute("INSERT INTO part VALUES ('p2', 'm2', 'ses_oc1', 101, 101, ?)", (json.dumps({"type": "tool", "tool": "read", "state": {"title": "src/main.rs"}}),))
+con.execute("INSERT INTO part VALUES ('p3', 'm2', 'ses_oc1', 102, 102, ?)", (json.dumps({"type": "text", "text": "Build is fixed now."}),))
+con.commit()
+con.close()
+"#;
+    assert!(Command::new("python3")
+        .arg("-c")
+        .arg(seed_oc)
+        .arg(&oc_db)
+        .arg(repo_dir)
+        .status()
+        .expect("seed oc")
+        .success());
+
+    // 2. Seed Claude project JSONL
+    let claude_proj = fake_home.join(".claude/projects/-tmp-demo-alt-repo");
+    fs::create_dir_all(&claude_proj).expect("mkdir claude");
+    fs::write(
+        claude_proj.join("abc123.jsonl"),
+        concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Check tests\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\"}},{\"type\":\"text\",\"text\":\"All Claude tests passed.\"}]}}\n"
+        ),
+    )
+    .expect("write claude jsonl");
+
+    // 3. Seed Pi session JSONL
+    let pi_proj = fake_home.join(".pi/agent/sessions/--tmp-demo_alt_repo--");
+    fs::create_dir_all(&pi_proj).expect("mkdir pi");
+    fs::write(
+        pi_proj.join("2026-session-pi1.jsonl"),
+        concat!(
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Refactor parser\"}]}}\n",
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"name\":\"edit\",\"arguments\":{\"path\":\"src/lib.rs\"}},{\"type\":\"text\",\"text\":\"Parser refactored cleanly.\"}]}}\n"
+        ),
+    )
+    .expect("write pi jsonl");
+
+    let run_case = |pane_id: &str, cmd: &str, alt: &str| {
+        let fake_bin = temp.path().join(format!("bin_{cmd}_{alt}"));
+        fs::create_dir_all(&fake_bin).expect("mkdir bin");
+        let fake_tmux = fake_bin.join("tmux");
+        let pane_row = format!(
+            "proj\t1\t0\t{cmd}\t0\t{pane_id}\t0\t999\t{cmd}\t{cmd}\t{repo_dir}\t\t\t\t\t\t\t\t\t\t\t{alt}"
+        );
+        fs::write(
+            &fake_tmux,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n' '{pane_row}' ;;\n  capture-pane) printf 'args:%s\\nlive viewport line\\n' \"$*\" ;;\nesac\n"
+            ),
+        )
+        .expect("write tmux");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).expect("chmod tmux");
+        }
+
+        let sentinel = "__ATM_BOUNDARY_hist9999__";
+        let script = build_probe_script(
+            sentinel,
+            &ProbeOptions {
+                tmux_bin: Some(fake_tmux.to_str().expect("tmux path")),
+                deep_capture_pane: Some(pane_id),
+                deep_capture_lines: 2000,
+                ..ProbeOptions::default()
+            },
+        );
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .env("HOME", &fake_home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(script.as_bytes())
+            .expect("write script");
+        let out = child.wait_with_output().expect("wait sh");
+        assert!(out.status.success());
+        parse_probe_output("local", sentinel, &String::from_utf8(out.stdout).unwrap())
+            .expect("parse")
+    };
+
+    // OpenCode alt=1 -> history extracted from opencode-main.db and capture uses -S 0 (no stale shell history)
+    let oc_res = run_case("%1", "opencode", "1");
+    assert!(oc_res.panes[0].pane_alternate_on);
+    assert!(oc_res.panes[0]
+        .captured_ansi
+        .as_deref()
+        .unwrap_or("")
+        .contains("-S 0"));
+    let oc_hist = oc_res.panes[0]
+        .history_text
+        .as_deref()
+        .expect("opencode history");
+    assert!(oc_hist.contains("❯ Fix the build"), "got: {oc_hist}");
+    assert!(oc_hist.contains("● read(src/main.rs)"), "got: {oc_hist}");
+    assert!(oc_hist.contains("Build is fixed now."), "got: {oc_hist}");
+
+    // Claude alt=1 -> history extracted from ~/.claude/projects/
+    let cl_res = run_case("%2", "claude", "1");
+    assert!(cl_res.panes[0].pane_alternate_on);
+    let cl_hist = cl_res.panes[0]
+        .history_text
+        .as_deref()
+        .expect("claude history");
+    assert!(cl_hist.contains("❯ Check tests"), "got: {cl_hist}");
+    assert!(cl_hist.contains("● Bash(cargo test)"), "got: {cl_hist}");
+    assert!(
+        cl_hist.contains("All Claude tests passed."),
+        "got: {cl_hist}"
+    );
+
+    // Pi alt=1 -> history extracted from ~/.pi/agent/sessions/
+    let pi_res = run_case("%3", "pi", "1");
+    assert!(pi_res.panes[0].pane_alternate_on);
+    let pi_hist = pi_res.panes[0].history_text.as_deref().expect("pi history");
+    assert!(pi_hist.contains("❯ Refactor parser"), "got: {pi_hist}");
+    assert!(pi_hist.contains("● edit(src/lib.rs)"), "got: {pi_hist}");
+    assert!(
+        pi_hist.contains("Parser refactored cleanly."),
+        "got: {pi_hist}"
+    );
+
+    // Normal screen (alt=0) does NOT emit synthetic HISTORY (uses tmux native -S -2000 scrollback).
+    let normal_res = run_case("%4", "claude", "0");
+    assert!(!normal_res.panes[0].pane_alternate_on);
+    assert_eq!(normal_res.panes[0].history_text, None);
+    assert!(normal_res.panes[0]
+        .captured_ansi
+        .as_deref()
+        .unwrap_or("")
+        .contains("-S -2000"));
+}

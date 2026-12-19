@@ -263,6 +263,15 @@ pub async fn probe_hosts_once(
     host_filters: &[String],
     extra_hosts: &[String],
 ) -> (Vec<HostInfo>, Vec<HostProbeResult>) {
+    probe_hosts_once_with_deep(config, host_filters, extra_hosts, None).await
+}
+
+pub async fn probe_hosts_once_with_deep(
+    config: &Config,
+    host_filters: &[String],
+    extra_hosts: &[String],
+    deep_pane_id: Option<&str>,
+) -> (Vec<HostInfo>, Vec<HostProbeResult>) {
     let mut candidates = build_initial_hosts(config, extra_hosts);
 
     if config.auto_detect_ssh {
@@ -275,6 +284,8 @@ pub async fn probe_hosts_once(
     }
 
     let selected = select_candidates(candidates, host_filters, remote_poll_interval(config));
+    let deep_pane_owned = deep_pane_id.map(str::to_string);
+    let deep_lines = config.preview_scrollback_lines;
 
     let mut join_set = JoinSet::new();
     for item in selected {
@@ -283,9 +294,11 @@ pub async fn probe_hosts_once(
         let ssh_target = item.ssh_target;
         let auto_detected = item.auto_detected;
         let transport = item.transport;
+        let deep_pane = deep_pane_owned.clone();
 
         join_set.spawn(async move {
-            let outcome = transport.probe(&[], None).await;
+            let deep = deep_pane.as_deref().map(|pane| (pane, deep_lines));
+            let outcome = transport.probe(&[], deep).await;
             (name, ssh_target, is_local, auto_detected, outcome)
         });
     }

@@ -3049,3 +3049,70 @@ fn roster_shows_unmanaged_agents_footer_when_enabled_and_hides_when_disabled() {
         "unmanaged notice must be hidden when disabled:\n{rendered_hidden}"
     );
 }
+
+#[test]
+fn alt_screen_preview_seamlessly_prepends_session_history_above_live_viewport() {
+    let mut snapshot = make_sample_snapshot();
+    // Pick the highest-urgency selected pane (devbox %12) and mark it alt=1 with history.
+    for pane in &mut snapshot.panes {
+        if pane.key.pane_id == "%12" {
+            pane.raw.pane_alternate_on = true;
+            pane.raw.captured_ansi = Some(
+                (1..=20)
+                    .map(|i| format!("LIVE_VIEWPORT_LINE_{i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            pane.raw.history_text = Some(
+                [
+                    "❯ Earlier user question one",
+                    "Earlier assistant answer line A",
+                    "  ● Read(src/main.rs)",
+                    "Earlier assistant answer line B",
+                ]
+                .join("\n"),
+            );
+        }
+    }
+
+    let mut app = AppState::new();
+    app.update_snapshot(snapshot);
+    let now = Instant::now();
+
+    let backend = TestBackend::new(120, 20);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+
+    // 1. Default view (snapped to bottom) shows the live viewport immediately.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render bottom");
+    let bottom_view = buffer_to_string(terminal.backend().buffer());
+    assert!(
+        bottom_view.contains("LIVE_VIEWPORT_LINE_20"),
+        "default view must stay snapped to live viewport:\n{bottom_view}"
+    );
+    assert!(
+        app.last_preview_max_scroll > 5,
+        "history should extend scrollable preview range, got max_scroll={}",
+        app.last_preview_max_scroll
+    );
+
+    // 2. Scrolling all the way up seamlessly reveals earlier session history + viewport divider.
+    app.scroll_preview_up(100);
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render scrolled top");
+    let top_view = buffer_to_string(terminal.backend().buffer());
+    assert!(
+        top_view.contains("Earlier session history"),
+        "scrolled view must show history header:\n{top_view}"
+    );
+    assert!(
+        top_view.contains("Earlier user question one"),
+        "scrolled view must show earlier user turn:\n{top_view}"
+    );
+    assert!(
+        top_view.contains("Live terminal viewport"),
+        "scrolled view must show live viewport divider:\n{top_view}"
+    );
+}

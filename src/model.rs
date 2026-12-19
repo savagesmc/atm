@@ -519,6 +519,8 @@ pub struct RawPane {
     pub pane_current_command: String,
     pub pane_title: String,
     pub pane_current_path: String,
+    #[serde(default)]
+    pub pane_alternate_on: bool,
     pub pane_program_state: Option<String>,
     pub pane_program_name: Option<String>,
     pub pane_program_message: Option<String>,
@@ -533,6 +535,8 @@ pub struct RawPane {
     pub opencode_db_tokens: Option<String>,
     pub child_commands: Vec<String>,
     pub captured_ansi: Option<String>,
+    #[serde(default)]
+    pub history_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

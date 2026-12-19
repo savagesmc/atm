@@ -98,6 +98,12 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
         format!("-{}", opts.deep_capture_lines)
     };
 
+    let deep_history_limit = if opts.deep_capture_lines == 0 {
+        2000u32
+    } else {
+        opts.deep_capture_lines.clamp(200, 4000)
+    };
+
     let quoted_sentinel = shell_quote(sentinel);
     let quoted_known = shell_quote(&known_joined);
     let quoted_deep_pane = shell_quote(deep_pane.unwrap_or(""));
@@ -111,15 +117,18 @@ run_tmux() {{
 printf '%s VERSION\n' "$S"
 run_tmux -V 2>/dev/null || true
 TAB=$(printf '\t')
-FMT="#{{session_name}}${{TAB}}#{{session_attached}}${{TAB}}#{{window_index}}${{TAB}}#{{window_name}}${{TAB}}#{{window_bell_flag}}${{TAB}}#{{pane_id}}${{TAB}}#{{pane_index}}${{TAB}}#{{pane_pid}}${{TAB}}#{{pane_current_command}}${{TAB}}#{{pane_title}}${{TAB}}#{{pane_current_path}}${{TAB}}#{{pane_program_state}}${{TAB}}#{{pane_program_name}}${{TAB}}#{{pane_program_message}}${{TAB}}#{{pane_pb_state}}${{TAB}}#{{pane_last_output_time}}${{TAB}}#{{@atm_state}}${{TAB}}#{{@atm_agent}}${{TAB}}#{{@atm_ts}}${{TAB}}#{{@atm_detail}}${{TAB}}#{{@atm_tokens}}"
+FMT="#{{session_name}}${{TAB}}#{{session_attached}}${{TAB}}#{{window_index}}${{TAB}}#{{window_name}}${{TAB}}#{{window_bell_flag}}${{TAB}}#{{pane_id}}${{TAB}}#{{pane_index}}${{TAB}}#{{pane_pid}}${{TAB}}#{{pane_current_command}}${{TAB}}#{{pane_title}}${{TAB}}#{{pane_current_path}}${{TAB}}#{{pane_program_state}}${{TAB}}#{{pane_program_name}}${{TAB}}#{{pane_program_message}}${{TAB}}#{{pane_pb_state}}${{TAB}}#{{pane_last_output_time}}${{TAB}}#{{@atm_state}}${{TAB}}#{{@atm_agent}}${{TAB}}#{{@atm_ts}}${{TAB}}#{{@atm_detail}}${{TAB}}#{{@atm_tokens}}${{TAB}}#{{alternate_on}}"
 PANES_OUT=$(run_tmux list-panes -a -F "$FMT" 2>/dev/null || true)
 printf '%s PANES\n' "$S"
 if [ -n "$PANES_OUT" ]; then
   printf '%s\n' "$PANES_OUT"
 fi
 printf '%s UID %s\n' "$S" "$(id -u 2>/dev/null || true)"
+PS_OUT=$(ps -A -o pid=,ppid=,uid=,tty=,args= 2>/dev/null || ps -eo pid=,ppid=,uid=,tty=,args= 2>/dev/null || ps -A -o pid=,ppid=,args= 2>/dev/null || true)
 printf '%s PS\n' "$S"
-ps -A -o pid=,ppid=,uid=,tty=,args= 2>/dev/null || ps -eo pid=,ppid=,uid=,tty=,args= 2>/dev/null || ps -A -o pid=,ppid=,args= 2>/dev/null || true
+if [ -n "$PS_OUT" ]; then
+  printf '%s\n' "$PS_OUT"
+fi
 if [ -n "$PANES_OUT" ]; then
   KNOWN_PANES={quoted_known}
   DEEP_PANE_ID={quoted_deep_pane}
@@ -151,11 +160,19 @@ if [ -n "$PANES_OUT" ]; then
       }}
     }}
   ')
+  DEEP_ALT_ROW=""
+  if [ -n "$DEEP_PANE_ID" ]; then
+    DEEP_ALT_ROW=$(printf '%s\n' "$PANES_OUT" | awk -F '\t' -v target="$DEEP_PANE_ID" '$6 == target && $22 == "1" {{ print; exit }}')
+  fi
   printf '%s\n' "$PANE_IDS" | while IFS= read -r PANE_ID; do
     [ -n "$PANE_ID" ] || continue
     printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
     if [ -n "$DEEP_PANE_ID" ] && [ "$PANE_ID" = "$DEEP_PANE_ID" ]; then
-      run_tmux capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
+      if [ -n "$DEEP_ALT_ROW" ]; then
+        run_tmux capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null || true
+      else
+        run_tmux capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
+      fi
     else
       run_tmux capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
     fi
@@ -260,6 +277,228 @@ try:
 except Exception:
  pass' "$OC_DIR" 2>/dev/null || true
   fi
+  if [ -n "$DEEP_ALT_ROW" ] && command -v python3 >/dev/null 2>&1; then
+    printf '%s HISTORY %s\n' "$S" "$DEEP_PANE_ID"
+    printf '%s\n' "$PS_OUT" | python3 -c 'import glob,json,os,re,sqlite3,sys,urllib.parse
+try:
+ row_str,home,xdg_data,max_lines_s=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
+ max_lines=int(max_lines_s)
+ cols=row_str.split("\t")
+ if len(cols)<11: sys.exit(0)
+ pane_pid=int(cols[7] or 0); cmd=(cols[8] or "").strip(); title=(cols[9] or "").strip(); cwd=(cols[10] or "").strip()
+ children={{}}
+ by_pid={{}}
+ for ln in sys.stdin:
+  s=ln.lstrip()
+  if not s: continue
+  p=s.split(None,4)
+  if len(p)<3: continue
+  try: pid=int(p[0]); ppid=int(p[1])
+  except Exception: continue
+  if len(p)>=5 and p[2].isdigit(): args=p[4]
+  else: args=s.split(None,2)[2]
+  by_pid[pid]=args
+  children.setdefault(ppid,[]).append((pid,args))
+ desc=[]
+ q=[pane_pid]; seen={{pane_pid}}
+ while q and len(desc)<64:
+  cur=q.pop(0)
+  for cp,ca in children.get(cur,[]):
+   if cp not in seen:
+    seen.add(cp); desc.append(ca); q.append(cp)
+ all_cmds=[cmd,by_pid.get(pane_pid,"")]+desc
+ joined=" ".join(all_cmds).lower()
+ agent=None
+ if "opencode" in joined: agent="opencode"
+ elif re.search(r"(^|[\s/])pi(\s|$)|pi-coding-agent",joined): agent="pi"
+ elif "claude" in joined or ("✳" in title) or re.fullmatch(r"\d+\.\d+\.\d+",cmd): agent="claude"
+ if not agent or not cwd: sys.exit(0)
+ ses_id=None
+ for c in all_cmds:
+  m=re.search(r"(?:--session|-s)\s+([A-Za-z0-9._-]+)",c)
+  if m: ses_id=m.group(1); break
+ def clean(s):
+  return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]","",s)
+ def fmt_tool(name,arg=""):
+  arg=re.sub(r"\s+"," ",str(arg or "")).strip()
+  if len(arg)>70: arg=arg[:67]+"..."
+  return f"  ● {{name}}({{arg}})" if arg else f"  ● {{name}}"
+ out_lines=[]
+ def push_user(text,dst=out_lines):
+  text=clean(text).strip()
+  if not text: return
+  ls=text.splitlines()
+  if dst and dst[-1]!="": dst.append("")
+  dst.append("❯ "+ls[0])
+  for l in ls[1:]: dst.append("  "+l)
+ def push_assistant(text,dst=out_lines):
+  text=clean(text).strip()
+  if not text: return
+  if dst and dst[-1]!="": dst.append("")
+  dst.extend(text.splitlines())
+ def push_tool(line,dst=out_lines):
+  dst.append(clean(line))
+ def read_jsonl_tail(path,handler):
+  chunks=[]; total=0
+  with open(path,"rb") as f:
+   f.seek(0,2); pos=f.tell()
+   limit=max(0,pos-16*1048576); rem=b""
+   while pos>limit and total<max_lines:
+    step=min(1048576,pos-limit); pos-=step
+    f.seek(pos); buf=f.read(step)+rem
+    parts=buf.split(b"\n")
+    if pos>0: rem=parts[0]; raw_lines=parts[1:]
+    else: rem=b""; raw_lines=parts
+    cur=[]
+    for bln in raw_lines:
+     if not bln.strip(): continue
+     try: o=json.loads(bln.decode("utf-8","ignore"))
+     except Exception: continue
+     handler(o,cur)
+    if cur: chunks.append(cur); total+=len(cur)
+  for cur in reversed(chunks):
+   if out_lines and out_lines[-1]!="" and cur and cur[0]!="": out_lines.append("")
+   out_lines.extend(cur)
+ if agent=="opencode":
+  oc_dir=os.path.join(xdg_data or os.path.join(home,".local","share"),"opencode")
+  dbs=sorted(glob.glob(os.path.join(oc_dir,"opencode*.db")))
+  dirs={{cwd}}
+  rp=os.path.realpath(cwd)
+  if rp: dirs.add(rp)
+  best=None
+  best_exact=False
+  for db in dbs:
+   if not os.path.isfile(db): continue
+   try:
+    uri="file:"+urllib.parse.quote(db,safe="/:")+"?mode=ro"
+    con=sqlite3.connect(uri,uri=True,timeout=0.25)
+    con.execute("PRAGMA query_only = ON"); con.execute("PRAGMA busy_timeout = 250")
+    if ses_id:
+     row=con.execute("SELECT id,time_updated FROM session WHERE id=? LIMIT 1",(ses_id,)).fetchone()
+     if row:
+      tu=int(row[1] or 0)
+      if not best_exact or best is None or tu>best[0]:
+       best=(tu,db,row[0]); best_exact=True
+    if not best_exact:
+     ph=",".join("?" for _ in dirs)
+     row=con.execute(f"SELECT id,time_updated FROM session WHERE parent_id IS NULL AND directory IN ({{ph}}) ORDER BY time_updated DESC LIMIT 1",list(dirs)).fetchone()
+     if row:
+      tu=int(row[1] or 0)
+      if best is None or tu>best[0]: best=(tu,db,row[0])
+    con.close()
+   except Exception: continue
+  if best:
+   _,db,sid=best
+   uri="file:"+urllib.parse.quote(db,safe="/:")+"?mode=ro"
+   con=sqlite3.connect(uri,uri=True,timeout=0.25)
+   con.execute("PRAGMA query_only = ON"); con.execute("PRAGMA busy_timeout = 250")
+   msgs=list(con.execute("SELECT id,data FROM message WHERE session_id=? ORDER BY time_created DESC LIMIT 80",(sid,)))
+   msgs.reverse()
+   for mid,mraw in msgs:
+    try: mo=json.loads(mraw)
+    except Exception: continue
+    role=mo.get("role")
+    for (praw,) in con.execute("SELECT data FROM part WHERE message_id=? ORDER BY id ASC",(mid,)):
+     try: po=json.loads(praw)
+     except Exception: continue
+     pt=po.get("type")
+     if pt=="text":
+      txt=po.get("text") or ""
+      if role=="user": push_user(txt)
+      elif role=="assistant": push_assistant(txt)
+     elif pt=="tool" and role=="assistant":
+      st=po.get("state") if isinstance(po.get("state"),dict) else {{}}
+      push_tool(fmt_tool(po.get("tool") or "tool",st.get("title") or ""))
+   con.close()
+ elif agent=="claude":
+  cands=[]
+  for d in dict.fromkeys([cwd,os.path.realpath(cwd)]):
+   if not d: continue
+   enc=re.sub(r"[^A-Za-z0-9-]","-",d)
+   pdir=os.path.join(home,".claude","projects",enc)
+   if os.path.isdir(pdir):
+    if ses_id:
+     p=os.path.join(pdir,ses_id+".jsonl")
+     if os.path.isfile(p): cands.append(p)
+    cands.extend(glob.glob(os.path.join(pdir,"*.jsonl")))
+  cands=[p for p in dict.fromkeys(cands) if os.path.isfile(p)]
+  if cands:
+   target=cands[0] if (ses_id and os.path.basename(cands[0]).startswith(ses_id)) else max(cands,key=os.path.getmtime)
+   def handle_claude(o,dst):
+    t=o.get("type"); m=o.get("message")
+    if t not in ("user","assistant") or not isinstance(m,dict): return
+    content=m.get("content")
+    if t=="user":
+     if isinstance(content,str):
+      if not content.lstrip().startswith("<local-command"): push_user(content,dst)
+     elif isinstance(content,list):
+      parts=[b.get("text","") for b in content if isinstance(b,dict) and b.get("type")=="text"]
+      txt="\n".join(x for x in parts if x).strip()
+      if txt and not txt.lstrip().startswith("<local-command"): push_user(txt,dst)
+    else:
+     if isinstance(content,str): push_assistant(content,dst)
+     elif isinstance(content,list):
+      for b in content:
+       if not isinstance(b,dict): continue
+       bt=b.get("type")
+       if bt=="text": push_assistant(b.get("text") or "",dst)
+       elif bt=="tool_use":
+        inp=b.get("input") if isinstance(b.get("input"),dict) else {{}}
+        arg=inp.get("file_path") or inp.get("path") or inp.get("command") or inp.get("pattern") or ""
+        push_tool(fmt_tool(b.get("name") or "tool",arg),dst)
+   read_jsonl_tail(target,handle_claude)
+ elif agent=="pi":
+  cands=[]
+  for d in dict.fromkeys([cwd,os.path.realpath(cwd)]):
+   if not d: continue
+   enc="--"+d.lstrip("/").replace("/","-")+"--"
+   pdir=os.path.join(home,".pi","agent","sessions",enc)
+   if os.path.isdir(pdir):
+    if ses_id:
+     cands.extend(glob.glob(os.path.join(pdir,f"*{{ses_id}}*.jsonl")))
+    cands.extend(glob.glob(os.path.join(pdir,"*.jsonl")))
+  cands=[p for p in dict.fromkeys(cands) if os.path.isfile(p)]
+  if cands:
+   target=cands[0] if (ses_id and ses_id in os.path.basename(cands[0])) else max(cands,key=os.path.getmtime)
+   def handle_pi(o,dst):
+    if o.get("type")!="message": return
+    m=o.get("message")
+    if not isinstance(m,dict): return
+    role=m.get("role"); content=m.get("content")
+    if role=="user":
+     if isinstance(content,str): push_user(content,dst)
+     elif isinstance(content,list):
+      parts=[b.get("text","") for b in content if isinstance(b,dict) and b.get("type")=="text"]
+      push_user("\n".join(x for x in parts if x),dst)
+    elif role=="assistant":
+     if isinstance(content,str): push_assistant(content,dst)
+     elif isinstance(content,list):
+      for b in content:
+       if not isinstance(b,dict): continue
+       bt=b.get("type")
+       if bt=="text": push_assistant(b.get("text") or "",dst)
+       elif bt in ("toolCall","tool_use"):
+        args=b.get("arguments") or b.get("input") or {{}}
+        arg=""
+        if isinstance(args,dict):
+         arg=args.get("path") or args.get("file_path") or args.get("command") or args.get("query") or ""
+        push_tool(fmt_tool(b.get("name") or "tool",arg),dst)
+   read_jsonl_tail(target,handle_pi)
+ if len(out_lines)>max_lines:
+  out_lines=out_lines[-max_lines:]
+ payload="\n".join(out_lines)
+ if len(payload.encode("utf-8","ignore"))>120000:
+  kept=[]; total=0
+  for l in reversed(out_lines):
+   nb=len(l.encode("utf-8","ignore"))+1
+   if total+nb>120000: break
+   kept.append(l); total+=nb
+  kept.reverse(); payload="\n".join(kept)
+ if payload.strip():
+  print(payload)
+except Exception:
+ pass' "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
+  fi
 fi
 printf '%s END\n' "$S"
 "##
@@ -281,6 +520,7 @@ enum Section {
     Ps,
     Capture(String),
     OpenCodeDb,
+    History(String),
 }
 
 pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<HostProbeResult> {
@@ -298,6 +538,7 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
     let mut ps_lines: Vec<&str> = Vec::new();
     let mut opencode_db_lines: Vec<&str> = Vec::new();
     let mut captures: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut histories: HashMap<String, Vec<&str>> = HashMap::new();
 
     for line in stdout.lines() {
         if let Some(header) = line.strip_prefix(&prefix) {
@@ -341,6 +582,15 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
                     continue;
                 }
             }
+            if let Some(pane_id) = header.strip_prefix("HISTORY ") {
+                let pane_id = pane_id.trim();
+                if !pane_id.is_empty() {
+                    seen_sentinel = true;
+                    section = Section::History(pane_id.to_string());
+                    histories.entry(pane_id.to_string()).or_default();
+                    continue;
+                }
+            }
         }
 
         match &section {
@@ -354,6 +604,11 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
                 }
             }
             Section::OpenCodeDb => opencode_db_lines.push(line),
+            Section::History(pane_id) => {
+                if let Some(buf) = histories.get_mut(pane_id) {
+                    buf.push(line);
+                }
+            }
         }
     }
 
@@ -379,6 +634,12 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
             pane.child_commands = collect_descendants(pane.pane_pid, &children_by_ppid, 4);
             if let Some(captured_lines) = captures.remove(&pane.pane_id) {
                 pane.captured_ansi = Some(captured_lines.join("\n"));
+            }
+            if let Some(history_lines) = histories.remove(&pane.pane_id) {
+                let joined = history_lines.join("\n");
+                if !joined.trim().is_empty() {
+                    pane.history_text = Some(joined);
+                }
             }
             if let Some(db_tokens) = opencode_db_by_dir.get(pane.pane_current_path.trim()) {
                 pane.opencode_db_tokens = Some(db_tokens.clone());
@@ -436,6 +697,7 @@ fn parse_pane_line(line: &str) -> Option<RawPane> {
         pane_current_command: fields[8].to_string(),
         pane_title: fields[9].to_string(),
         pane_current_path: fields[10].to_string(),
+        pane_alternate_on: fields.get(21).is_some_and(|v| v.trim() == "1"),
         pane_program_state: non_empty(fields.get(11)),
         pane_program_name: non_empty(fields.get(12)),
         pane_program_message: non_empty(fields.get(13)),
@@ -449,6 +711,7 @@ fn parse_pane_line(line: &str) -> Option<RawPane> {
         opencode_db_tokens: None,
         child_commands: Vec::new(),
         captured_ansi: None,
+        history_text: None,
     })
 }
 

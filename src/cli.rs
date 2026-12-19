@@ -11,7 +11,7 @@ use crate::detector::detect_pane;
 use crate::detector::parsers::strip_ansi_lines;
 use crate::hooks::{run_install_hooks, HookActionKind, HookAgent, InstallOptions};
 use crate::model::{DetectionResult, HostHealth, RawPane};
-use crate::supervisor::{probe_all_once, probe_hosts_once};
+use crate::supervisor::{probe_all_once, probe_hosts_once, probe_hosts_once_with_deep};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -311,7 +311,9 @@ async fn cmd_explain(
     pane_id: &str,
     extra_hosts: &[String],
 ) -> Result<()> {
-    let (host_infos, probes) = probe_all_once(config, Some(host), extra_hosts).await;
+    let filters = vec![host.trim().to_string()];
+    let (host_infos, probes) =
+        probe_hosts_once_with_deep(config, &filters, extra_hosts, Some(pane_id)).await;
 
     let Some(probe) = probes.into_iter().next() else {
         if let Some(info) = host_infos.first() {
@@ -355,6 +357,18 @@ async fn cmd_explain(
     println!("Command: {}", pane.pane_current_command);
     println!("Title: {}", pane.pane_title);
     println!("Path: {}", pane.pane_current_path);
+    println!(
+        "Screen: alternate_on={} captured_lines={} history_lines={}",
+        pane.pane_alternate_on,
+        pane.captured_ansi
+            .as_deref()
+            .map(|c| c.lines().count())
+            .unwrap_or(0),
+        pane.history_text
+            .as_deref()
+            .map(|h| h.lines().count())
+            .unwrap_or(0)
+    );
     println!("Child processes ({}):", pane.child_commands.len());
     for child in &pane.child_commands {
         println!("  - {child}");
