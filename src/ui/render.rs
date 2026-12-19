@@ -1971,7 +1971,7 @@ fn prepare_line(logical_line: Line<'static>) -> PreparedLine {
 }
 
 fn detect_bullet_hanging_indent(leading_spaces: usize, trimmed: &str) -> Option<usize> {
-    for marker in ["- ", "* ", "• ", "◦ ", "▪ ", "❯ ", "> "] {
+    for marker in ["- ", "* ", "+ ", "• ", "◦ ", "▪ ", "– ", "❯ ", "> "] {
         if let Some(rest) = trimmed.strip_prefix(marker) {
             if !rest.is_empty() {
                 return Some(leading_spaces + marker.width());
@@ -2006,7 +2006,7 @@ fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<Prep
         let mut active = slots[i].take().expect("slot exists");
         let base_eligible = !active.is_blank
             && !active.is_horizontal_rule
-            && active.leading_spaces <= 12
+            && active.leading_spaces <= 16
             && is_reflowable_prose_start(&active);
 
         if !base_eligible {
@@ -2015,12 +2015,29 @@ fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<Prep
             continue;
         }
 
-        let expected_indent = active
-            .bullet_hanging_indent
-            .unwrap_or(active.leading_spaces);
+        let (expected_indent, is_hanging_bullet) = match active.bullet_hanging_indent {
+            Some(hanging) => match slots.get(i + 1).and_then(|s| s.as_ref()) {
+                Some(next)
+                    if next.leading_spaces == hanging && is_reflowable_continuation(next) =>
+                {
+                    (hanging, true)
+                }
+                Some(next)
+                    if next.leading_spaces == active.leading_spaces
+                        && is_reflowable_continuation(next)
+                        && (!ends_with_sentence_punct(&active)
+                            || active.visual_width > max_width
+                            || active.visual_width + 1 + first_word_width(next) > max_width) =>
+                {
+                    (active.leading_spaces, false)
+                }
+                _ => (hanging, true),
+            },
+            None => (active.leading_spaces, false),
+        };
 
         // Start reflowing only when this paragraph actually overflows `max_width`
-        // (this line exceeds `max_width`, the next continuation exceeds `max_width`,
+        // (this line exceeds `max_width`, a continuation line overflows `max_width`,
         // or this line broke early before a long first word on the next line).
         let can_start = if active.visual_width > max_width {
             true
@@ -2028,7 +2045,17 @@ fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<Prep
             next.leading_spaces == expected_indent
                 && is_reflowable_continuation(next)
                 && (next.visual_width > max_width
-                    || active.visual_width + 1 + first_word_width(next) > max_width)
+                    || active.visual_width + 1 + first_word_width(next) > max_width
+                    || (is_hanging_bullet
+                        && slots[i + 1..]
+                            .iter()
+                            .take_while(|slot| {
+                                slot.as_ref().is_some_and(|l| {
+                                    l.leading_spaces == expected_indent
+                                        && is_reflowable_continuation(l)
+                                })
+                            })
+                            .any(|slot| slot.as_ref().is_some_and(|l| l.visual_width > max_width))))
         } else {
             false
         };
@@ -2080,18 +2107,25 @@ fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<Prep
                 break;
             }
 
-            // Decide whether `next` could have wrapped onto `slots[j]` (the
-            // following line) in the source pane: either `next` plus the
-            // following line's first word approaches `source_wrap_width`, or
-            // `next` clearly ended mid-sentence into a lowercase continuation.
+            // Decide whether `next` continues onto `slots[j]`:
+            // - For hanging-indented bullet items (`leading_spaces == bullet_hanging_indent >
+            //   base_indent`), every consecutive continuation line at that deeper indent belongs
+            //   to the same bullet item (even across sentence boundaries or early wraps before
+            //   long tokens).
+            // - For flush-aligned bullets and plain prose, require either a line-fill threshold
+            //   or a mid-sentence continuation cue so distinct paragraphs stay separated.
             let should_continue = match slots.get(j).and_then(|s| s.as_ref()) {
                 Some(following)
                     if following.leading_spaces == expected_indent
                         && is_reflowable_continuation(following) =>
                 {
-                    let combined = next_width + 1 + first_word_width(following);
-                    combined * 100 >= source_wrap_width * 80
-                        || (!next_ends_sentence && starts_with_lowercase(following))
+                    if is_hanging_bullet {
+                        true
+                    } else {
+                        let combined = next_width + 1 + first_word_width(following);
+                        combined * 100 >= source_wrap_width * 65
+                            || (!next_ends_sentence && starts_with_continuation_char(following))
+                    }
                 }
                 _ => false,
             };
@@ -2121,12 +2155,16 @@ fn ends_with_sentence_punct(line: &PreparedLine) -> bool {
     )
 }
 
-fn starts_with_lowercase(line: &PreparedLine) -> bool {
+fn starts_with_continuation_char(line: &PreparedLine) -> bool {
     line.plain
         .trim_start_matches(' ')
         .chars()
         .next()
-        .is_some_and(|c| c.is_lowercase())
+        .is_some_and(|c| {
+            c.is_lowercase()
+                || matches!(c, '`' | '(' | '[' | '"' | '\'' | '/' | '.' | '-' | '~')
+                || c.is_ascii_digit()
+        })
 }
 
 fn is_reflowable_prose_start(line: &PreparedLine) -> bool {
