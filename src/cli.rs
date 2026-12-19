@@ -371,6 +371,9 @@ async fn cmd_explain(
         "Hook options: @atm_agent={:?} @atm_state={:?} @atm_ts={:?} @atm_detail={:?} @atm_tokens={:?}",
         pane.hook_agent, pane.hook_state, pane.hook_ts, pane.hook_detail, pane.hook_tokens
     );
+    if let Some(db_tokens) = &pane.opencode_db_tokens {
+        println!("OpenCode DB tokens: {db_tokens}");
+    }
 
     match detection {
         Some(det) => {

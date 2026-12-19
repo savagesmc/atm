@@ -160,6 +160,106 @@ if [ -n "$PANES_OUT" ]; then
       run_tmux capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
     fi
   done
+  OC_DIR="${{XDG_DATA_HOME:-$HOME/.local/share}}/opencode"
+  if [ -d "$OC_DIR" ] && command -v python3 >/dev/null 2>&1; then
+    printf '%s OPENCODE_DB\n' "$S"
+    printf '%s\n' "$PANES_OUT" | python3 -c 'import glob,json,os,sqlite3,sys,urllib.parse
+try:
+ oc_dir=sys.argv[1]
+ dbs=sorted(glob.glob(os.path.join(oc_dir,"opencode*.db")))
+ if not dbs: sys.exit(0)
+ raw_dirs=[]
+ seen=set()
+ alias_map={{}}
+ for ln in sys.stdin:
+  cols=ln.rstrip("\r\n").split("\t")
+  if len(cols)>10:
+   d=cols[10].strip()
+   if d and d not in seen:
+    seen.add(d); raw_dirs.append(d)
+    alias_map[d]=d
+    rp=os.path.realpath(d)
+    if rp and rp not in alias_map:
+     alias_map[rp]=d
+ if not raw_dirs: sys.exit(0)
+ query_dirs=list(alias_map.keys())
+ ph=",".join("?" for _ in query_dirs)
+ best={{}}
+ for db in dbs:
+  if not os.path.isfile(db): continue
+  try:
+   uri="file:"+urllib.parse.quote(db,safe="/:")+"?mode=ro"
+   con=sqlite3.connect(uri,uri=True,timeout=0.25)
+   con.execute("PRAGMA query_only = ON")
+   con.execute("PRAGMA busy_timeout = 250")
+   cols={{r[1] for r in con.execute("PRAGMA table_info(session)")}}
+   if "directory" not in cols or "id" not in cols:
+    con.close(); continue
+   has_tok="tokens_input" in cols and "tokens_output" in cols
+   if has_tok:
+    q=f"SELECT id,directory,time_updated,tokens_input,tokens_output,tokens_cache_read FROM session WHERE parent_id IS NULL AND directory IN ({{ph}}) ORDER BY time_updated DESC"
+   else:
+    q=f"SELECT id,directory,time_updated,0,0,0 FROM session WHERE parent_id IS NULL AND directory IN ({{ph}}) ORDER BY time_updated DESC"
+   for row in con.execute(q,query_dirs):
+    sid,d,tu,ti,to,tc=row
+    orig=alias_map.get(d,d)
+    tu=int(tu or 0)
+    prev=best.get(orig)
+    if prev is None or tu>prev[0]:
+     best[orig]=(tu,db,has_tok,sid,int(ti or 0),int(to or 0),int(tc or 0))
+   con.close()
+  except Exception:
+   continue
+ by_db={{}}
+ for orig,info in best.items():
+  by_db.setdefault(info[1],[]).append((orig,info))
+ for db,entries in by_db.items():
+  try:
+   uri="file:"+urllib.parse.quote(db,safe="/:")+"?mode=ro"
+   con=sqlite3.connect(uri,uri=True,timeout=0.25)
+   con.execute("PRAGMA query_only = ON")
+   con.execute("PRAGMA busy_timeout = 250")
+   for orig,(_,_,has_tok,sid,ti,to,tc) in entries:
+    ctx=0
+    if not has_tok:
+     for (raw,) in con.execute("SELECT data FROM message WHERE session_id=? ORDER BY time_created DESC",(sid,)):
+      try: o=json.loads(raw)
+      except Exception: continue
+      t=o.get("tokens")
+      if isinstance(t,dict):
+       i=int(t.get("input") or 0); o2=int(t.get("output") or 0)
+       r=int(t.get("reasoning") or 0)
+       c=t.get("cache") if isinstance(t.get("cache"),dict) else {{}}
+       cr=int(c.get("read") or 0); cw=int(c.get("write") or 0)
+       ti+=i; to+=o2; tc+=cr
+       if ctx==0:
+        tot=int(t.get("total") or 0)
+        ctx=tot if tot>0 else (i+o2+r+cr+cw)
+    else:
+     for (raw,) in con.execute("SELECT data FROM message WHERE session_id=? ORDER BY time_created DESC LIMIT 10",(sid,)):
+      try: o=json.loads(raw)
+      except Exception: continue
+      t=o.get("tokens")
+      if isinstance(t,dict):
+       tot=int(t.get("total") or 0)
+       if tot==0:
+        c=t.get("cache") if isinstance(t.get("cache"),dict) else {{}}
+        tot=int(t.get("input") or 0)+int(t.get("output") or 0)+int(t.get("reasoning") or 0)+int(c.get("read") or 0)+int(c.get("write") or 0)
+       if tot>0:
+        ctx=tot; break
+    parts=[]
+    if ctx>0: parts.append(f"ctx={{ctx}}")
+    if ti>0: parts.append(f"in={{ti}}")
+    if to>0: parts.append(f"out={{to}}")
+    if tc>0: parts.append(f"cache={{tc}}")
+    if parts:
+     print(orig+"\t"+" ".join(parts))
+   con.close()
+  except Exception:
+   continue
+except Exception:
+ pass' "$OC_DIR" 2>/dev/null || true
+  fi
 fi
 printf '%s END\n' "$S"
 "##
@@ -180,6 +280,7 @@ enum Section {
     Panes,
     Ps,
     Capture(String),
+    OpenCodeDb,
 }
 
 pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<HostProbeResult> {
@@ -195,6 +296,7 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
     let mut version_lines: Vec<&str> = Vec::new();
     let mut pane_lines: Vec<&str> = Vec::new();
     let mut ps_lines: Vec<&str> = Vec::new();
+    let mut opencode_db_lines: Vec<&str> = Vec::new();
     let mut captures: HashMap<String, Vec<&str>> = HashMap::new();
 
     for line in stdout.lines() {
@@ -218,6 +320,11 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
             if header == "PS" {
                 seen_sentinel = true;
                 section = Section::Ps;
+                continue;
+            }
+            if header == "OPENCODE_DB" {
+                seen_sentinel = true;
+                section = Section::OpenCodeDb;
                 continue;
             }
             if header == "END" {
@@ -246,6 +353,7 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
                     buf.push(line);
                 }
             }
+            Section::OpenCodeDb => opencode_db_lines.push(line),
         }
     }
 
@@ -260,6 +368,8 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
     let has_uid_tty_cols = probe_uid.is_some();
     let (procs, children_by_ppid) = parse_process_table(&ps_lines, has_uid_tty_cols);
 
+    let opencode_db_by_dir = parse_opencode_db_lines(&opencode_db_lines);
+
     let mut panes = Vec::new();
     for line in pane_lines {
         if line.trim().is_empty() {
@@ -269,6 +379,9 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
             pane.child_commands = collect_descendants(pane.pane_pid, &children_by_ppid, 4);
             if let Some(captured_lines) = captures.remove(&pane.pane_id) {
                 pane.captured_ansi = Some(captured_lines.join("\n"));
+            }
+            if let Some(db_tokens) = opencode_db_by_dir.get(pane.pane_current_path.trim()) {
+                pane.opencode_db_tokens = Some(db_tokens.clone());
             }
             panes.push(pane);
         }
@@ -333,9 +446,25 @@ fn parse_pane_line(line: &str) -> Option<RawPane> {
         hook_ts: parse_optional_i64(fields.get(18)),
         hook_detail: non_empty(fields.get(19)),
         hook_tokens: non_empty(fields.get(20)),
+        opencode_db_tokens: None,
         child_commands: Vec::new(),
         captured_ansi: None,
     })
+}
+
+fn parse_opencode_db_lines(lines: &[&str]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in lines {
+        let Some((dir, wire)) = line.split_once('\t') else {
+            continue;
+        };
+        let dir = dir.trim();
+        let wire = wire.trim();
+        if !dir.is_empty() && !wire.is_empty() {
+            map.insert(dir.to_string(), wire.to_string());
+        }
+    }
+    map
 }
 
 #[derive(Debug, Clone)]

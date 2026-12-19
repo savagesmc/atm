@@ -1,44 +1,60 @@
 use std::sync::OnceLock;
 
-use chrono::{DateTime, Utc};
 use regex::Regex;
 
-use crate::config::Config;
 use crate::detector::parsers::tail_non_empty;
 use crate::model::{parse_human_token_count, AgentKind, RawPane, TokenUsage};
 
-/// Resolves token usage by combining Tier-1 `@atm_tokens` hook data (when fresh)
-/// with Tier-2 footer parsing from captured pane text.
+/// Resolves token usage by combining Tier-1 `@atm_tokens` hook data with
+/// Tier-2 footer parsing from captured pane text.
+///
+/// Unlike `@atm_state`, `@atm_tokens` does not expire after `hook_stale_secs`:
+/// an idle agent retains its context and cumulative token counts across long
+/// idle periods and `atm`/SSH reconnects. Mismatched `@atm_agent` metadata is
+/// rejected so a newly launched agent in the same pane never inherits stale
+/// counts from a different agent.
 pub fn resolve_tokens(
     pane: &RawPane,
     agent: &AgentKind,
-    config: &Config,
-    now: DateTime<Utc>,
     plain_lines: Option<&[String]>,
 ) -> Option<TokenUsage> {
-    let hook_usage = parse_hook_tokens(pane, config, now);
+    let hook_usage = parse_hook_tokens(pane, agent);
     let footer_usage = plain_lines.and_then(|lines| parse_footer_tokens(agent, lines));
+    let db_usage = (*agent == AgentKind::OpenCode)
+        .then(|| {
+            pane.opencode_db_tokens
+                .as_deref()
+                .and_then(TokenUsage::parse_wire)
+        })
+        .flatten();
 
-    match (hook_usage, footer_usage) {
-        (Some(hook), Some(footer)) => {
-            let merged = hook.merge_fallback(&footer);
-            (!merged.is_empty()).then_some(merged)
-        }
-        (Some(hook), None) => Some(hook),
-        (None, Some(footer)) => Some(footer),
+    let combined_fallback = match (footer_usage, db_usage) {
+        (Some(footer), Some(db)) => Some(footer.merge_fallback(&db)),
+        (Some(footer), None) => Some(footer),
+        (None, Some(db)) => Some(db),
         (None, None) => None,
-    }
+    };
+
+    let merged = match (hook_usage, combined_fallback) {
+        (Some(hook), Some(fallback)) => Some(hook.merge_fallback(&fallback)),
+        (Some(hook), None) => Some(hook),
+        (None, Some(fallback)) => Some(fallback),
+        (None, None) => None,
+    };
+
+    merged.filter(|u| !u.is_empty())
 }
 
-fn parse_hook_tokens(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Option<TokenUsage> {
+fn parse_hook_tokens(pane: &RawPane, agent: &AgentKind) -> Option<TokenUsage> {
     let raw = pane.hook_tokens.as_deref()?.trim();
     if raw.is_empty() {
         return None;
     }
-    if let Some(hook_ts) = pane.hook_ts {
-        let age_secs = now.timestamp().saturating_sub(hook_ts);
-        if age_secs > config.hook_stale_secs as i64 {
-            return None;
+    if let Some(hook_agent) = pane.hook_agent.as_deref() {
+        if let Some(hint) = AgentKind::from_hint(hook_agent) {
+            if hint != *agent {
+                return None;
+            }
         }
     }
     TokenUsage::parse_wire(raw)

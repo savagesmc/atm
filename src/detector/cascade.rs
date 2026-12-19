@@ -9,7 +9,7 @@ use crate::model::{AgentKind, AgentState, DetectionResult, DetectionSource, RawP
 pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Option<DetectionResult> {
     let agent = identify_agent_at(pane, config, now)?;
     let plain_lines = pane.captured_ansi.as_deref().map(strip_ansi_lines);
-    let tokens = resolve_tokens(pane, &agent, config, now, plain_lines.as_deref());
+    let tokens = resolve_tokens(pane, &agent, plain_lines.as_deref());
 
     if let Some((state, reason)) = eval_osc7501(pane) {
         return Some(DetectionResult {

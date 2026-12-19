@@ -529,6 +529,8 @@ pub struct RawPane {
     pub hook_ts: Option<i64>,
     pub hook_detail: Option<String>,
     pub hook_tokens: Option<String>,
+    #[serde(default)]
+    pub opencode_db_tokens: Option<String>,
     pub child_commands: Vec<String>,
     pub captured_ansi: Option<String>,
 }

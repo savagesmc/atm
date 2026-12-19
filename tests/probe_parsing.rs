@@ -420,3 +420,129 @@ tmux 3.6a
     assert_eq!(result.unmanaged_agents[1].pid, 301);
     assert_eq!(result.unmanaged_agents[1].tty, "ttys003");
 }
+
+#[test]
+fn probe_script_reads_opencode_sqlite_db_readonly_and_parses_section() {
+    use std::fs;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    let temp = TempDir::new().expect("tempdir");
+    let xdg_data = temp.path().join("xdg_data");
+    let oc_dir = xdg_data.join("opencode");
+    fs::create_dir_all(&oc_dir).expect("mkdir opencode");
+    let db_path = oc_dir.join("opencode.db");
+    let main_db_path = oc_dir.join("opencode-main.db");
+    let repo_dir = "/tmp/demo-opencode-repo";
+
+    // Seed an older opencode.db AND a newer channel opencode-main.db matching OpenCode's schema.
+    let seed_py = r#"
+import json, sqlite3, sys
+old_db, main_db, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+schema = """
+CREATE TABLE session (
+    id TEXT PRIMARY KEY,
+    parent_id TEXT,
+    directory TEXT NOT NULL,
+    time_updated INTEGER NOT NULL,
+    tokens_input INTEGER DEFAULT 0 NOT NULL,
+    tokens_output INTEGER DEFAULT 0 NOT NULL,
+    tokens_cache_read INTEGER DEFAULT 0 NOT NULL
+);
+CREATE TABLE message (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    time_created INTEGER NOT NULL,
+    data TEXT NOT NULL
+);
+"""
+con_old = sqlite3.connect(old_db)
+con_old.executescript(schema)
+con_old.execute("INSERT INTO session VALUES ('ses_old', NULL, ?, 1000, 100, 10, 50)", (repo,))
+con_old.commit()
+con_old.close()
+
+con = sqlite3.connect(main_db)
+con.executescript(schema)
+# Newer top-level session in channel DB (expected winner across both DBs)
+con.execute("INSERT INTO session VALUES ('ses_new', NULL, ?, 2000, 1843296, 38289, 21876203)", (repo,))
+# Even newer subagent session (parent_id IS NOT NULL -> must be ignored)
+con.execute("INSERT INTO session VALUES ('ses_sub', 'ses_new', ?, 3000, 999, 99, 99)", (repo,))
+msg_data = json.dumps({
+    "role": "assistant",
+    "tokens": {"total": 204826, "input": 5530, "output": 155, "reasoning": 0, "cache": {"write": 0, "read": 199141}}
+})
+con.execute("INSERT INTO message VALUES ('msg_1', 'ses_new', 2001, ?)", (msg_data,))
+con.commit()
+con.close()
+"#;
+    let seed_status = Command::new("python3")
+        .arg("-c")
+        .arg(seed_py)
+        .arg(&db_path)
+        .arg(&main_db_path)
+        .arg(repo_dir)
+        .status()
+        .expect("run python3 seed");
+    assert!(seed_status.success(), "failed to seed opencode.db");
+
+    // Stub tmux returning one OpenCode pane in `repo_dir`.
+    let fake_bin = temp.path().join("bin");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake bin");
+    let fake_tmux = fake_bin.join("tmux");
+    let pane_row = format!(
+        "proj\t1\t0\topencode\t0\t%5\t0\t999\topencode\topencode\t{repo_dir}\t\t\t\t\t\t\t\t\t\t"
+    );
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n' '{pane_row}' ;;\n  capture-pane) printf '❯ \\n' ;;\nesac\n"
+        ),
+    )
+    .expect("write fake tmux");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake tmux");
+    }
+
+    let sentinel = "__ATM_BOUNDARY_ocdb1234__";
+    let script = build_probe_script(
+        sentinel,
+        &ProbeOptions {
+            tmux_bin: Some(fake_tmux.to_str().expect("tmux path")),
+            ..ProbeOptions::default()
+        },
+    );
+
+    let mut child = Command::new("sh")
+        .arg("-s")
+        .env("XDG_DATA_HOME", &xdg_data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn probe sh");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(script.as_bytes())
+        .expect("write probe script");
+    let out = child.wait_with_output().expect("wait probe sh");
+    assert!(
+        out.status.success(),
+        "probe script failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+    let parsed = parse_probe_output("devbox", sentinel, &stdout).expect("parse probe output");
+    assert_eq!(parsed.panes.len(), 1);
+    assert_eq!(
+        parsed.panes[0].opencode_db_tokens.as_deref(),
+        Some("ctx=204826 in=1843296 out=38289 cache=21876203")
+    );
+}

@@ -788,12 +788,25 @@ fn parses_footer_tokens_across_agents_and_merges_with_hook_tokens() {
         Some("ctx 22% (45k) · in 48.2k · out 9.1k")
     );
 
-    // Stale @atm_tokens past hook_stale_secs falls back cleanly to footer-only tokens.
-    claude.hook_ts = Some(now.timestamp() - 1200);
-    let d_stale = detect_pane(&claude, &cfg, now).expect("claude stale hook");
-    let s_tok = d_stale.tokens.expect("footer fallback tokens");
-    assert_eq!(s_tok.effective_context_percent(), Some(22));
-    assert_eq!(s_tok.input_tokens, None);
+    // Idle session past hook_stale_secs still retains @atm_tokens for the same agent.
+    claude.hook_agent = Some("claude".into());
+    claude.hook_ts = Some(now.timestamp() - 3600);
+    let d_idle_long = detect_pane(&claude, &cfg, now).expect("claude long idle");
+    let long_tok = d_idle_long.tokens.expect("persistent hook tokens");
+    assert_eq!(long_tok.effective_context_percent(), Some(22));
+    assert_eq!(long_tok.input_tokens, Some(48_200));
+    assert_eq!(long_tok.output_tokens, Some(9_100));
+
+    // A different agent running in the same pane ignores mismatched @atm_agent/@atm_tokens.
+    let mut swapped = base_pane("python3");
+    swapped.child_commands = vec!["python3 -m hermes_cli".into()];
+    swapped.hook_agent = Some("claude".into());
+    swapped.hook_ts = Some(now.timestamp() - 3600);
+    swapped.hook_tokens = Some("ctx=45000 in=48200 out=9100".into());
+    swapped.captured_ansi = Some("hermes> ".into());
+    let d_swapped = detect_pane(&swapped, &cfg, now).expect("swapped hermes");
+    assert_eq!(d_swapped.agent, AgentKind::Hermes);
+    assert_eq!(d_swapped.tokens, None);
 
     // 5. Codex remaining-percent footer
     let mut codex = base_pane("node");
@@ -813,4 +826,40 @@ fn parses_footer_tokens_across_agents_and_merges_with_hook_tokens() {
     plain.captured_ansi = Some("Reviewed 3/5 files on 12/18.\n❯ ".into());
     let d_plain = detect_pane(&plain, &cfg, now).expect("claude plain");
     assert_eq!(d_plain.tokens, None);
+
+    // 7. OpenCode merges live footer context with read-only opencode.db in/out totals,
+    // falls back to DB context when footer is obscured, and never leaks to non-OpenCode panes.
+    let mut oc_merged = base_pane("opencode");
+    oc_merged.captured_ansi = Some("❯ \n  521.2K (50%)  ctrl+p commands".into());
+    oc_merged.opencode_db_tokens = Some("ctx=204826 in=1843296 out=38289 cache=21876203".into());
+    let d_oc_merged = detect_pane(&oc_merged, &cfg, now).expect("opencode merged");
+    let oc_m_tok = d_oc_merged.tokens.expect("opencode merged tokens");
+    assert_eq!(oc_m_tok.context_used, Some(521_200));
+    assert_eq!(oc_m_tok.effective_context_percent(), Some(50));
+    assert_eq!(oc_m_tok.input_tokens, Some(1_843_296));
+    assert_eq!(oc_m_tok.output_tokens, Some(38_289));
+    assert_eq!(
+        oc_m_tok.format_full_summary().as_deref(),
+        Some("ctx 50% (521k) · in 1.8M · out 38.3k")
+    );
+
+    // Permission modal obscures footer -> DB provides ctx/in/out cleanly.
+    oc_merged.captured_ansi = Some("Permission required: edit src/main.rs\nAllow once".into());
+    let d_oc_modal = detect_pane(&oc_merged, &cfg, now).expect("opencode modal");
+    let oc_modal_tok = d_oc_modal.tokens.expect("opencode db fallback tokens");
+    assert_eq!(oc_modal_tok.context_used, Some(204_826));
+    assert_eq!(oc_modal_tok.input_tokens, Some(1_843_296));
+    assert_eq!(oc_modal_tok.output_tokens, Some(38_289));
+    assert_eq!(
+        oc_modal_tok.format_full_summary().as_deref(),
+        Some("ctx 205k · in 1.8M · out 38.3k")
+    );
+
+    // A Claude pane sharing the same directory must ignore opencode_db_tokens.
+    let mut claude_same_dir = base_pane("claude");
+    claude_same_dir.captured_ansi = Some("❯ ".into());
+    claude_same_dir.opencode_db_tokens =
+        Some("ctx=204826 in=1843296 out=38289 cache=21876203".into());
+    let d_claude_dir = detect_pane(&claude_same_dir, &cfg, now).expect("claude same dir");
+    assert_eq!(d_claude_dir.tokens, None);
 }
