@@ -1047,3 +1047,109 @@ fn agy_heuristic_detects_active_turn_checklist_and_background_tasks_without_hook
         idle_det.state
     );
 }
+
+#[test]
+fn agy_command_permission_dialog_overrides_working_hook_and_heuristic_cancel_footer() {
+    let cfg = Config::default();
+    let now = Utc::now();
+
+    let permission_screen = "\
+Command
+────────────────────────────────────────────────────────────────────────
+Requesting permission for:
+  .venv/bin/python -m pytest -q tests/test_example.py --tb=short
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with
+     '.venv/bin/python -m pytest -q tests/test_example.py --tb=short'
+  3. Yes, and always allow for commands that start with '.venv/bin/python -m pytest -q
+     tests/test_example.py --tb=short' (Persist to settings.json)
+  4. No, cancel
+
+↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel
+                                              accept-edits · Gemini Neon · high
+";
+
+    // 1. With active PreInvocation `@atm_state=working` hook installed ([HOOK]).
+    let mut hooked = base_pane("agy");
+    hooked.hook_agent = Some("agy".into());
+    hooked.hook_state = Some("working".into());
+    hooked.hook_ts = Some(now.timestamp());
+    hooked.hook_detail = Some("invocation started".into());
+    hooked.captured_ansi = Some(permission_screen.into());
+
+    let hooked_det = detect_pane(&hooked, &cfg, now).expect("agy detected");
+    assert_eq!(hooked_det.agent, AgentKind::Agy);
+    assert!(
+        matches!(
+            &hooked_det.state,
+            AgentState::Waiting {
+                kind: WaitKind::Permission,
+                detail: Some(d),
+            } if d.contains("pytest -q tests/test_example.py")
+        ),
+        "expected Waiting(Permission) overriding working hook, got {:?}",
+        hooked_det.state
+    );
+
+    // 2. Without hooks ([HEUR]) — must not fall through to `esc to cancel` Working.
+    let mut unhooked = base_pane("agy");
+    unhooked.captured_ansi = Some(permission_screen.into());
+    let unhooked_det = detect_pane(&unhooked, &cfg, now).expect("agy detected");
+    assert!(
+        matches!(
+            &unhooked_det.state,
+            AgentState::Waiting {
+                kind: WaitKind::Permission,
+                ..
+            }
+        ),
+        "expected Waiting(Permission) in heuristic mode, got {:?}",
+        unhooked_det.state
+    );
+
+    // 3. Interactive choice prompt (`↑/↓ Navigate`) with active working hook -> Waiting(Question).
+    let mut question = base_pane("agy");
+    question.hook_agent = Some("agy".into());
+    question.hook_state = Some("working".into());
+    question.hook_ts = Some(now.timestamp());
+    question.captured_ansi = Some(
+        "Which deployment target?\n\
+         > 1. staging\n\
+           2. production\n\
+         ↑/↓ Navigate · Enter Select\n\
+         esc to cancel\n"
+            .into(),
+    );
+    let q_det = detect_pane(&question, &cfg, now).expect("agy question detected");
+    assert!(
+        matches!(
+            &q_det.state,
+            AgentState::Waiting {
+                kind: WaitKind::Question,
+                ..
+            }
+        ),
+        "expected Waiting(Question), got {:?}",
+        q_det.state
+    );
+
+    // 4. Idle agy pane mentioning permission wording in prose above `>` stays Idle.
+    let mut idle = base_pane("agy");
+    idle.captured_ansi = Some(
+        "Fixed detection for 'Requesting permission for:' and 'Run this command?'.\n\
+         ────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+         ? for shortcuts          auto · Gemini Neon · high\n"
+            .into(),
+    );
+    let idle_det = detect_pane(&idle, &cfg, now).expect("idle agy detected");
+    assert!(
+        idle_det.state.is_idle(),
+        "expected Idle when ? for shortcuts is shown, got {:?}",
+        idle_det.state
+    );
+}

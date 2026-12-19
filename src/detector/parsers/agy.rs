@@ -7,6 +7,10 @@ use crate::model::{AgentState, RawPane, WaitKind};
 pub struct AgyParser;
 
 const PERMISSION_NEEDLES: &[&str] = &[
+    "requesting permission for",
+    "run this command?",
+    "yes, run command",
+    "yes, and always allow",
     "confirm action",
     "permission required",
     "allow once",
@@ -20,7 +24,12 @@ const PERMISSION_NEEDLES: &[&str] = &[
 
 const AUTH_NEEDLES: &[&str] = &["sign in", "authenticate", "token expired"];
 
-const QUESTION_NEEDLES: &[&str] = &["select an option", "choose an option", "waiting for input"];
+const QUESTION_NEEDLES: &[&str] = &[
+    "select an option",
+    "choose an option",
+    "waiting for input",
+    "↑/↓ navigate",
+];
 
 const ERROR_NEEDLES: &[&str] = &["quota exceeded", "internal error"];
 
@@ -90,19 +99,48 @@ fn find_active_tasks_footer<'a>(footer_tail: &[&'a str]) -> Option<&'a str> {
     None
 }
 
+fn find_agy_permission_detail(dialog_tail: &[&str]) -> Option<String> {
+    for (idx, line) in dialog_tail.iter().enumerate().rev() {
+        if line
+            .to_ascii_lowercase()
+            .contains("requesting permission for")
+        {
+            if let Some(next) = dialog_tail.get(idx + 1) {
+                let next_trimmed = next.trim();
+                let next_lower = next_trimmed.to_ascii_lowercase();
+                if !next_trimmed.is_empty()
+                    && !next_lower.starts_with("run this command")
+                    && !next_lower.starts_with("> 1.")
+                    && !next_lower.starts_with("1.")
+                {
+                    return Some(truncate_detail(next_trimmed, 80));
+                }
+            }
+            return Some(truncate_detail(line, 80));
+        }
+    }
+
+    find_matching_line(dialog_tail, PERMISSION_NEEDLES).map(|line| truncate_detail(line, 80))
+}
+
 impl AgentParser for AgyParser {
     fn parse(&self, pane: &RawPane, plain_lines: &[String]) -> HeuristicAssessment {
-        let tail = tail_non_empty(plain_lines, 18);
-        let dialog_tail = last_n(&tail, 8);
+        let tail = tail_non_empty(plain_lines, 20);
         let task_bar_tail = last_n(&tail, 6);
         let status_tail = last_n(&tail, 5);
         let footer_tail = last_n(&tail, 3);
+        let idle_footer = is_idle_shortcuts_footer(footer_tail);
+        let dialog_tail = if idle_footer {
+            last_n(&tail, 4)
+        } else {
+            last_n(&tail, 16)
+        };
 
-        if let Some(line) = find_matching_line(dialog_tail, PERMISSION_NEEDLES) {
+        if let Some(detail) = find_agy_permission_detail(dialog_tail) {
             return HeuristicAssessment::confident(
                 AgentState::Waiting {
                     kind: WaitKind::Permission,
-                    detail: Some(truncate_detail(line, 80)),
+                    detail: Some(detail),
                 },
                 "agy permission prompt detected",
             );
@@ -169,8 +207,6 @@ impl AgentParser for AgyParser {
                 "agy active background task count in footer",
             );
         }
-
-        let idle_footer = is_idle_shortcuts_footer(footer_tail);
 
         if !idle_footer {
             if let Some(line) = status_tail.iter().rev().find(|l| has_spinner_char(l)) {

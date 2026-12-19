@@ -213,6 +213,13 @@ pub trait AgentPlugin: Send + Sync {
     fn launch_spec(&self) -> Option<AgentLaunchSpec> {
         None
     }
+
+    /// Whether this agent's installed lifecycle hooks emit waiting/permission events.
+    /// When `false` (for example `agy`, which hooks only `PreInvocation` and `Stop`),
+    /// a confident heuristic `Waiting` prompt overrides an active `working` hook.
+    fn hooks_emit_waiting(&self) -> bool {
+        true
+    }
 }
 
 static CLAUDE_PLUGIN: claude::ClaudePlugin = claude::ClaudePlugin;
