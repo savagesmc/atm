@@ -656,10 +656,8 @@ pub fn parse_dir_inspect_output(sentinel: &str, stdout: &str) -> Result<DirGitIn
             "REPO_PARENT" if !val.is_empty() => repo_parent = Some(val.to_string()),
             "BRANCH" if !val.is_empty() => current_branch = Some(val.to_string()),
             "DIRTY" => is_dirty = val == "1",
-            "SESSION" if !val.is_empty() => {
-                if !existing_sessions.iter().any(|s| s == val) {
-                    existing_sessions.push(val.to_string());
-                }
+            "SESSION" if !val.is_empty() && !existing_sessions.iter().any(|s| s == val) => {
+                existing_sessions.push(val.to_string());
             }
             _ => {}
         }
