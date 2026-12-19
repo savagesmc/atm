@@ -3212,3 +3212,92 @@ fn wrap_styled_text_reflows_three_and_four_line_bullets_across_sentences_and_flu
         );
     }
 }
+
+#[test]
+fn roster_shows_task_title_on_line_one_and_agent_metadata_on_line_two() {
+    use atm::model::{AgentMetadata, TokenUsage};
+
+    let mut snapshot = make_sample_snapshot();
+    // Configure panes explicitly in urgency order: Waiting (item 0), Done (item 1), Idle (item 2).
+    let mut waiting_agent = String::new();
+    let mut done_agent = String::new();
+    for pane in &mut snapshot.panes {
+        if pane.state.is_waiting() {
+            waiting_agent = pane.agent.as_str().to_string();
+            pane.raw.agent_metadata.push(AgentMetadata {
+                agent: waiting_agent.clone(),
+                title: Some("Refactor auth flow".into()),
+                ..AgentMetadata::default()
+            });
+            pane.tokens = Some(TokenUsage {
+                context_percent: Some(34),
+                ..TokenUsage::default()
+            });
+        } else if pane.state.is_done() {
+            done_agent = pane.agent.as_str().to_string();
+            pane.raw.pane_title = "OC | Build parser module".into();
+        } else {
+            pane.state = AgentState::Idle;
+            pane.raw.pane_title = "workstation.local".into();
+            pane.raw.pane_current_path = "/home/dev/repos/my-project".into();
+        }
+    }
+
+    let mut app = AppState::new();
+    app.update_snapshot(snapshot);
+    let now = Instant::now();
+
+    let backend = TestBackend::new(150, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render reordered roster");
+
+    let buf = terminal.backend().buffer();
+    let roster_end_x = app.layout.split_divider_x;
+    let mut rows = Vec::new();
+    for y in app.layout.roster_inner.y..(app.layout.roster_inner.y + app.layout.roster_inner.height)
+    {
+        let mut row = String::new();
+        for x in app.layout.roster_inner.x..roster_end_x {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        rows.push(row);
+    }
+
+    // Item 0: Line 1 shows task title + waiting detail (not leading with agent), Line 2 shows agent + location + ctx.
+    assert!(
+        rows[0].contains("[WAIT]") && rows[0].contains("Refactor auth flow"),
+        "item 0 line 1 should show task title: {:?}",
+        rows[0]
+    );
+    assert!(
+        !rows[0].contains(&waiting_agent),
+        "item 0 line 1 should not lead with agent type: {:?}",
+        rows[0]
+    );
+    assert!(
+        rows[1].contains(&waiting_agent) && rows[1].contains("ctx 34%"),
+        "item 0 line 2 should show agent and stats: {:?}",
+        rows[1]
+    );
+
+    // Item 1: Line 1 shows cleaned pane title ("Build parser module", stripping "OC | "), Line 2 shows agent.
+    assert!(
+        rows[2].contains("Build parser module") && !rows[2].contains("OC |"),
+        "item 1 line 1 should show cleaned pane title: {:?}",
+        rows[2]
+    );
+    assert!(
+        rows[3].contains(&done_agent),
+        "item 1 line 2 should show agent type: {:?}",
+        rows[3]
+    );
+
+    // Item 2: Generic hostname pane_title falls back to directory basename on Line 1.
+    assert!(
+        rows[4].contains("my-project") && !rows[4].contains("workstation.local"),
+        "item 2 line 1 should fall back to cwd basename: {:?}",
+        rows[4]
+    );
+}
