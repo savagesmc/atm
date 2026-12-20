@@ -225,6 +225,7 @@ fn make_sample_snapshot() -> DashboardSnapshot {
             ),
         ],
         unmanaged_agents: Vec::new(),
+        worktree_conflicts: Vec::new(),
         updated_at: Utc::now(),
     }
 }
@@ -4799,4 +4800,35 @@ fn favorites_pin_near_top_groups_collapse_and_notes_render_and_search() {
 
     assert_eq!(app.expand_all_groups(), 1);
     assert_eq!(app.visible_panes().len(), 3);
+}
+
+#[test]
+fn worktree_conflict_indicator_renders_in_roster_and_preview_banner() {
+    use atm::git_diff::WorktreeConflict;
+
+    let mut snap = make_sample_snapshot();
+    snap.worktree_conflicts.push(WorktreeConflict {
+        host: "devbox".to_string(),
+        common_dir: "/srv/repo/.git".to_string(),
+        path: "src/auth.rs".to_string(),
+        panes: vec![PaneKey::new("devbox", "%12"), PaneKey::new("devbox", "%13")],
+    });
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(140, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render worktree conflicts");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(
+        rendered.contains("[!1 conflict]") || rendered.contains("conflict"),
+        "roster should show worktree conflict badge: {rendered}"
+    );
+    assert!(
+        rendered.contains("Worktree conflict: src/auth.rs"),
+        "preview should show worktree conflict banner: {rendered}"
+    );
 }

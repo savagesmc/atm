@@ -11,6 +11,10 @@ use tracing::debug;
 
 use crate::config::Config;
 use crate::detector::detect_pane;
+use crate::git_diff::{
+    compute_worktree_conflicts, scan_host_worktree_dirty_files, WorktreeConflict,
+    WorktreeDirtyState,
+};
 use crate::model::{
     HostHealth, HostProbeResult, PaneKey, TmuxVersion, TrackedPane, UnmanagedAgent,
 };
@@ -21,6 +25,7 @@ use crate::transport::ssh_detect::{detect_active_ssh_hosts, DetectedSshHost};
 use crate::transport::HostTransport;
 
 const SSH_DETECT_INTERVAL: Duration = Duration::from_secs(5);
+const WORKTREE_CONFLICT_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 const MIN_POLL_INTERVAL_MS: u64 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +46,8 @@ pub struct DashboardSnapshot {
     pub panes: Vec<TrackedPane>,
     #[serde(default)]
     pub unmanaged_agents: Vec<UnmanagedAgent>,
+    #[serde(default)]
+    pub worktree_conflicts: Vec<WorktreeConflict>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -50,6 +57,7 @@ impl Default for DashboardSnapshot {
             hosts: Vec::new(),
             panes: Vec::new(),
             unmanaged_agents: Vec::new(),
+            worktree_conflicts: Vec::new(),
             updated_at: Utc::now(),
         }
     }
@@ -176,6 +184,7 @@ impl Supervisor {
                     known_panes_tx,
                     ssh_present: true,
                     unmanaged_agents: Vec::new(),
+                    dirty_worktrees: Vec::new(),
                 },
             );
         }
@@ -184,9 +193,26 @@ impl Supervisor {
             hosts: sorted_host_infos(&managed_hosts),
             panes: Vec::new(),
             unmanaged_agents: Vec::new(),
+            worktree_conflicts: Vec::new(),
             updated_at: Utc::now(),
         };
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+
+        {
+            let scan_snapshot_rx = snapshot_rx.clone();
+            let scan_transports = Arc::clone(&transports);
+            let scan_cmd_tx = cmd_tx.clone();
+            let scan_shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                run_worktree_conflict_scanner(
+                    scan_snapshot_rx,
+                    scan_transports,
+                    scan_cmd_tx,
+                    scan_shutdown_rx,
+                )
+                .await;
+            });
+        }
 
         if config.auto_detect_ssh {
             let ignore_hosts = config.ssh_ignore_hosts.clone();
@@ -366,6 +392,10 @@ enum CoordinatorMsg {
         error: String,
     },
     SshDetected(Vec<DetectedSshHost>),
+    WorktreeDirtyStates {
+        host: String,
+        states: Vec<WorktreeDirtyState>,
+    },
     Acknowledge(PaneKey),
     Shutdown,
 }
@@ -376,6 +406,7 @@ struct ManagedHost {
     known_panes_tx: watch::Sender<Vec<String>>,
     ssh_present: bool,
     unmanaged_agents: Vec<UnmanagedAgent>,
+    dirty_worktrees: Vec<WorktreeDirtyState>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -416,6 +447,14 @@ async fn run_coordinator(
             CoordinatorMsg::Acknowledge(key) => {
                 tracker.acknowledge(&key);
                 publish_snapshot(&snapshot_tx, &hosts, &tracker);
+            }
+            CoordinatorMsg::WorktreeDirtyStates { host, states } => {
+                if let Some(managed) = hosts.get_mut(&host) {
+                    if managed.dirty_worktrees != states {
+                        managed.dirty_worktrees = states;
+                        publish_snapshot(&snapshot_tx, &hosts, &tracker);
+                    }
+                }
             }
             CoordinatorMsg::ProbeSucceeded { host, result } => {
                 if !hosts.contains_key(&host) {
@@ -472,6 +511,7 @@ async fn run_coordinator(
                     let was_offline = matches!(managed.info.health, HostHealth::Offline(_));
                     managed.info.health = HostHealth::Offline(error.clone());
                     managed.unmanaged_agents.clear();
+                    managed.dirty_worktrees.clear();
                     if !was_offline {
                         let _ = events_tx.send(SupervisorEvent::HostOffline {
                             host: host.clone(),
@@ -546,6 +586,7 @@ async fn run_coordinator(
                             known_panes_tx,
                             ssh_present: true,
                             unmanaged_agents: Vec::new(),
+                            dirty_worktrees: Vec::new(),
                         },
                     );
                     changed = true;
@@ -990,13 +1031,83 @@ fn publish_snapshot(
     hosts: &HashMap<String, ManagedHost>,
     tracker: &StateTracker,
 ) {
+    let panes: Vec<TrackedPane> = tracker.panes().into_iter().cloned().collect();
+    let host_dirty: HashMap<String, Vec<WorktreeDirtyState>> = hosts
+        .iter()
+        .filter(|(_, m)| !m.dirty_worktrees.is_empty())
+        .map(|(name, m)| (name.clone(), m.dirty_worktrees.clone()))
+        .collect();
+    let worktree_conflicts = compute_worktree_conflicts(&panes, &host_dirty);
     let snapshot = DashboardSnapshot {
         hosts: sorted_host_infos(hosts),
-        panes: tracker.panes().into_iter().cloned().collect(),
+        panes,
         unmanaged_agents: sorted_unmanaged_agents(hosts),
+        worktree_conflicts,
         updated_at: Utc::now(),
     };
     let _ = snapshot_tx.send(snapshot);
+}
+
+async fn run_worktree_conflict_scanner(
+    snapshot_rx: watch::Receiver<DashboardSnapshot>,
+    transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
+    cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(WORKTREE_CONFLICT_SCAN_INTERVAL) => {}
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let mut cwds_by_host: HashMap<String, HashSet<String>> = HashMap::new();
+        {
+            let snap = snapshot_rx.borrow();
+            for pane in &snap.panes {
+                let cwd = pane.raw.pane_current_path.trim();
+                if !cwd.is_empty() {
+                    cwds_by_host
+                        .entry(pane.key.host.clone())
+                        .or_default()
+                        .insert(cwd.to_string());
+                }
+            }
+        }
+
+        let host_list: Vec<(String, Arc<dyn HostTransport>)> = match transports.read() {
+            Ok(guard) => guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect(),
+            Err(_) => continue,
+        };
+
+        for (host, transport) in host_list {
+            let cwds: Vec<String> = cwds_by_host
+                .remove(&host)
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default();
+            if cwds.len() < 2 {
+                let _ = cmd_tx.send(CoordinatorMsg::WorktreeDirtyStates {
+                    host,
+                    states: Vec::new(),
+                });
+                continue;
+            }
+            if let Ok(states) = scan_host_worktree_dirty_files(transport.as_ref(), &cwds).await {
+                let _ = cmd_tx.send(CoordinatorMsg::WorktreeDirtyStates { host, states });
+            }
+        }
+    }
 }
 
 fn sorted_unmanaged_agents(hosts: &HashMap<String, ManagedHost>) -> Vec<UnmanagedAgent> {
@@ -1322,6 +1433,7 @@ mod tests {
                 known_panes_tx: known_tx,
                 ssh_present: true,
                 unmanaged_agents: Vec::new(),
+                dirty_worktrees: Vec::new(),
             },
         );
         assert!(host_already_managed(&managed, "alice@devbox"));

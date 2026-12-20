@@ -68,6 +68,7 @@ fn make_pane_snapshot(cwd: &str) -> DashboardSnapshot {
             tokens: None,
         }],
         unmanaged_agents: Vec::new(),
+        worktree_conflicts: Vec::new(),
         updated_at: now,
     }
 }
@@ -419,4 +420,138 @@ fn diff_view_renders_unified_and_side_by_side_with_navigation_summary_and_visual
         .draw(|frame| render::draw(frame, &mut app, Instant::now()))
         .expect("render live terminal after closing diff");
     assert!(buffer_to_string(terminal.backend().buffer()).contains("live terminal output"));
+}
+
+#[test]
+fn parse_worktree_dirty_scan_and_compute_cross_worktree_conflicts() {
+    use std::collections::HashMap;
+
+    use atm::git_diff::{
+        compute_worktree_conflicts, parse_worktree_dirty_scan_output, WorktreeDirtyState,
+    };
+
+    let sentinel = "__ATM_WT_TEST__";
+    let stdout = format!(
+        "MOTD noise\n\
+         {sentinel}_START\n\
+         CWD\t/repo\n\
+         COMMON\t/repo/.git\n\
+         TOP\t/repo\n\
+         FILE\tsrc/auth.rs\n\
+         FILE\tsrc/main.rs\n\
+         END_CWD\n\
+         CWD\t/repo-wt-b\n\
+         COMMON\t/repo/.git\n\
+         TOP\t/repo-wt-b\n\
+         FILE\tsrc/auth.rs\n\
+         FILE\tsrc/billing.rs\n\
+         END_CWD\n\
+         {sentinel}_END\n"
+    );
+
+    let states = parse_worktree_dirty_scan_output(&stdout, sentinel).expect("parse dirty scan");
+    assert_eq!(states.len(), 2);
+    assert_eq!(
+        states[0],
+        WorktreeDirtyState {
+            cwd: "/repo".to_string(),
+            common_dir: "/repo/.git".to_string(),
+            worktree_root: "/repo".to_string(),
+            modified_files: vec!["src/auth.rs".to_string(), "src/main.rs".to_string()],
+        }
+    );
+
+    let mut p1 = make_pane_snapshot("/repo").panes.pop().unwrap();
+    p1.key = PaneKey::new("local", "%1");
+    let mut p2 = make_pane_snapshot("/repo-wt-b").panes.pop().unwrap();
+    p2.key = PaneKey::new("local", "%2");
+    let mut p3_same_wt = make_pane_snapshot("/repo").panes.pop().unwrap();
+    p3_same_wt.key = PaneKey::new("local", "%3");
+
+    let mut by_host = HashMap::new();
+    by_host.insert("local".to_string(), states.clone());
+
+    // Two panes in DIFFERENT worktrees touching `src/auth.rs` produce a conflict.
+    let conflicts = compute_worktree_conflicts(&[p1.clone(), p2], &by_host);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].path, "src/auth.rs");
+    assert_eq!(
+        conflicts[0].panes,
+        vec![PaneKey::new("local", "%1"), PaneKey::new("local", "%2")]
+    );
+
+    // Two panes in the SAME worktree root do NOT produce a cross-worktree conflict.
+    let same_wt_conflicts = compute_worktree_conflicts(&[p1, p3_same_wt], &by_host);
+    assert!(same_wt_conflicts.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scan_host_worktree_dirty_files_end_to_end_local_sibling_worktrees() {
+    use std::collections::HashMap;
+    use std::process::Command;
+
+    use atm::git_diff::{compute_worktree_conflicts, scan_host_worktree_dirty_files};
+    use atm::transport::local::LocalTransport;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let main_repo = tmp.path().join("repo");
+    let wt_b = tmp.path().join("repo-wt-b");
+    std::fs::create_dir_all(&main_repo).expect("mkdir");
+
+    let run_git_cmd = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed", args);
+    };
+
+    run_git_cmd(&main_repo, &["init", "-b", "main"]);
+    std::fs::create_dir_all(main_repo.join("src")).expect("src dir");
+    std::fs::write(main_repo.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").expect("write");
+    run_git_cmd(&main_repo, &["add", "."]);
+    run_git_cmd(&main_repo, &["commit", "-m", "init"]);
+    run_git_cmd(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/b",
+            wt_b.to_str().expect("wt_b"),
+        ],
+    );
+
+    // Edit `src/lib.rs` in BOTH worktrees, plus `wt_only.rs` in wt_b only.
+    std::fs::write(main_repo.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").expect("edit main");
+    std::fs::write(wt_b.join("src/lib.rs"), "pub fn v() -> u32 { 3 }\n").expect("edit wt");
+    std::fs::write(wt_b.join("wt_only.rs"), "// only in b\n").expect("write wt_only");
+
+    let main_str = main_repo.to_str().expect("main").to_string();
+    let wt_str = wt_b.to_str().expect("wt").to_string();
+
+    let transport = LocalTransport::new();
+    let states = scan_host_worktree_dirty_files(&transport, &[main_str.clone(), wt_str.clone()])
+        .await
+        .expect("scan worktrees");
+    assert_eq!(states.len(), 2);
+
+    let mut p1 = make_pane_snapshot(&main_str).panes.pop().unwrap();
+    p1.key = PaneKey::new("local", "%1");
+    let mut p2 = make_pane_snapshot(&wt_str).panes.pop().unwrap();
+    p2.key = PaneKey::new("local", "%2");
+
+    let mut by_host = HashMap::new();
+    by_host.insert("local".to_string(), states);
+
+    let conflicts = compute_worktree_conflicts(&[p1, p2], &by_host);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].path, "src/lib.rs");
 }

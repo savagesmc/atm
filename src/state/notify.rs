@@ -563,6 +563,7 @@ mod tests {
             hosts: Vec::new(),
             panes: vec![pane],
             unmanaged_agents: Vec::new(),
+            worktree_conflicts: Vec::new(),
             updated_at: Utc::now(),
         }
     }
