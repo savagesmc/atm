@@ -1,19 +1,48 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::actions::QuickKey;
-use crate::ui::app::InputMode;
+use crate::ui::app::{FocusedPane, InputMode, SelectionMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
     None,
     Quit,
+    FocusRoster,
+    FocusPreview,
     SelectNext,
     SelectPrev,
     SelectNextAttention,
     ScrollPreviewUp(u16),
     ScrollPreviewDown(u16),
+    ScrollPreviewPageUp,
+    ScrollPreviewPageDown,
+    ScrollPreviewHalfPageUp,
+    ScrollPreviewHalfPageDown,
+    SnapPreviewTop,
     SnapPreviewBottom,
+    PreviewChordG,
+    PreviewEscape,
+    ToggleDiffView,
+    ToggleDiffScope,
+    ToggleDiffLayout,
+    ToggleDiffFileSummary,
+    DiffNextFile,
+    DiffPrevFile,
+    DiffNextHunk,
+    DiffPrevHunk,
     EnterCompose,
+    ExitCompose,
+    EnterRename,
+    RenameChar(char),
+    RenameBackspace,
+    RenameDelete,
+    RenameLeft,
+    RenameRight,
+    RenameHome,
+    RenameEnd,
+    RenameClear,
+    RenameDeleteWord,
+    RenameSubmit,
     EnterQuickAction,
     EnterLaunch,
     CancelModal,
@@ -30,6 +59,24 @@ pub enum UiCommand {
     ToggleMouseCapture,
     CopyPreviewSelection,
     ClearPreviewSelection,
+    EnterVisual(SelectionMode),
+    ToggleVisualMode(SelectionMode),
+    ExitVisual,
+    VisualMoveLeft,
+    VisualMoveRight,
+    VisualMoveUp,
+    VisualMoveDown,
+    VisualLineStart,
+    VisualLineEnd,
+    VisualWordNext,
+    VisualWordPrev,
+    VisualPageUp,
+    VisualPageDown,
+    VisualHalfPageUp,
+    VisualHalfPageDown,
+    VisualChordG,
+    VisualBottom,
+    VisualYank,
     SendQuickKey(QuickKey),
     ComposeChar(char),
     ComposeNewline,
@@ -56,13 +103,20 @@ pub enum UiCommand {
 }
 
 const PREVIEW_LINE_STEP: u16 = 3;
-const PREVIEW_PAGE_STEP: u16 = 12;
 
-/// Pure key event mapper.
+/// Pure key event mapper defaulting to Agents (Roster) pane focus.
 ///
 /// Explicitly never binds `Ctrl+h`, `Ctrl+j`, `Ctrl+k`, or `Ctrl+l` so tmux and
 /// Neovim pane navigation keys pass through undisturbed.
 pub fn map_key_event(mode: InputMode, key: KeyEvent) -> UiCommand {
+    map_key_event_for_context(mode, FocusedPane::Roster, key)
+}
+
+/// Pure key event mapper aware of the active pane focus and mode.
+///
+/// Explicitly never binds `Ctrl+h`, `Ctrl+j`, `Ctrl+k`, or `Ctrl+l` in any mode
+/// or focus state.
+pub fn map_key_event_for_context(mode: InputMode, focus: FocusedPane, key: KeyEvent) -> UiCommand {
     if key.kind == KeyEventKind::Release {
         return UiCommand::None;
     }
@@ -72,9 +126,11 @@ pub fn map_key_event(mode: InputMode, key: KeyEvent) -> UiCommand {
     }
 
     match mode {
-        InputMode::Browse => map_browse_key(key),
+        InputMode::Browse => map_browse_key(focus, key),
+        InputMode::Visual => map_visual_key(key),
         InputMode::QuickAction => map_quick_action_key(key),
         InputMode::Compose => map_compose_key(key),
+        InputMode::Rename => map_rename_key(key),
         InputMode::Launch => map_launch_key(key),
         InputMode::Help => map_help_key(key),
     }
@@ -90,25 +146,51 @@ fn is_reserved_pane_nav_key(key: &KeyEvent) -> bool {
     )
 }
 
-fn map_browse_key(key: KeyEvent) -> UiCommand {
+fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
             KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::Quit,
+            KeyCode::Char('b') | KeyCode::Char('B') => UiCommand::ScrollPreviewPageUp,
+            KeyCode::Char('f') | KeyCode::Char('F') => UiCommand::ScrollPreviewPageDown,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::ScrollPreviewHalfPageUp,
+            KeyCode::Char('d') | KeyCode::Char('D') => UiCommand::ScrollPreviewHalfPageDown,
+            KeyCode::Char('v') | KeyCode::Char('V') if focus == FocusedPane::Preview => {
+                UiCommand::EnterVisual(SelectionMode::Block)
+            }
             _ => UiCommand::None,
         };
     }
 
     match key.code {
         KeyCode::Char('q') => UiCommand::Quit,
-        KeyCode::Char('j') | KeyCode::Down => UiCommand::SelectNext,
-        KeyCode::Char('k') | KeyCode::Up => UiCommand::SelectPrev,
+        KeyCode::Char('h') | KeyCode::Left => UiCommand::FocusRoster,
+        KeyCode::Char('l') | KeyCode::Right => UiCommand::FocusPreview,
+        KeyCode::Char('j') | KeyCode::Down => match focus {
+            FocusedPane::Roster => UiCommand::SelectNext,
+            FocusedPane::Preview => UiCommand::ScrollPreviewDown(1),
+        },
+        KeyCode::Char('k') | KeyCode::Up => match focus {
+            FocusedPane::Roster => UiCommand::SelectPrev,
+            FocusedPane::Preview => UiCommand::ScrollPreviewUp(1),
+        },
+        KeyCode::Enter if focus == FocusedPane::Roster => UiCommand::FocusPreview,
         KeyCode::Tab | KeyCode::Char('n') => UiCommand::SelectNextAttention,
         KeyCode::Char('J') => UiCommand::ScrollPreviewDown(PREVIEW_LINE_STEP),
-        KeyCode::PageDown => UiCommand::ScrollPreviewDown(PREVIEW_PAGE_STEP),
+        KeyCode::PageDown => UiCommand::ScrollPreviewPageDown,
         KeyCode::Char('K') => UiCommand::ScrollPreviewUp(PREVIEW_LINE_STEP),
-        KeyCode::PageUp => UiCommand::ScrollPreviewUp(PREVIEW_PAGE_STEP),
-        KeyCode::Char('G') => UiCommand::SnapPreviewBottom,
+        KeyCode::PageUp => UiCommand::ScrollPreviewPageUp,
+        KeyCode::Home => UiCommand::SnapPreviewTop,
+        KeyCode::Char('G') | KeyCode::End => UiCommand::SnapPreviewBottom,
         KeyCode::Char('i') => UiCommand::EnterCompose,
+        KeyCode::Char(',') | KeyCode::Char('R') => UiCommand::EnterRename,
+        KeyCode::Char('D') => UiCommand::ToggleDiffView,
+        KeyCode::Char('b') => UiCommand::ToggleDiffScope,
+        KeyCode::Char('S') => UiCommand::ToggleDiffLayout,
+        KeyCode::Char('F') => UiCommand::ToggleDiffFileSummary,
+        KeyCode::Char(')') => UiCommand::DiffNextFile,
+        KeyCode::Char('(') => UiCommand::DiffPrevFile,
+        KeyCode::Char('}') => UiCommand::DiffNextHunk,
+        KeyCode::Char('{') => UiCommand::DiffPrevHunk,
         KeyCode::Char('a') => UiCommand::EnterQuickAction,
         KeyCode::Char('N') | KeyCode::Char('+') => UiCommand::EnterLaunch,
         KeyCode::Char('f') => UiCommand::CycleFilter,
@@ -116,14 +198,62 @@ fn map_browse_key(key: KeyEvent) -> UiCommand {
         KeyCode::Char('t') => UiCommand::CycleTheme,
         KeyCode::Char('w') => UiCommand::TogglePreviewWrap,
         KeyCode::Char('r') => UiCommand::ForceRefresh,
-        KeyCode::Char('g') => UiCommand::JumpLocal,
+        KeyCode::Char('g') => match focus {
+            FocusedPane::Roster => UiCommand::JumpLocal,
+            FocusedPane::Preview => UiCommand::PreviewChordG,
+        },
+        KeyCode::Char('v') if focus == FocusedPane::Preview => {
+            UiCommand::EnterVisual(SelectionMode::Char)
+        }
+        KeyCode::Char('V') if focus == FocusedPane::Preview => {
+            UiCommand::EnterVisual(SelectionMode::Line)
+        }
         KeyCode::Char('c') => UiCommand::CopyLocator,
         KeyCode::Char('[') => UiCommand::ResizeSplitLeft,
         KeyCode::Char(']') => UiCommand::ResizeSplitRight,
         KeyCode::Char('m') => UiCommand::ToggleMouseCapture,
         KeyCode::Char('y') => UiCommand::CopyPreviewSelection,
-        KeyCode::Esc => UiCommand::ClearPreviewSelection,
+        KeyCode::Esc => match focus {
+            FocusedPane::Roster => UiCommand::ClearPreviewSelection,
+            FocusedPane::Preview => UiCommand::PreviewEscape,
+        },
         KeyCode::Char('?') => UiCommand::ToggleHelp,
+        _ => UiCommand::None,
+    }
+}
+
+fn map_visual_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::ExitVisual,
+            KeyCode::Char('v') | KeyCode::Char('V') => {
+                UiCommand::ToggleVisualMode(SelectionMode::Block)
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => UiCommand::VisualPageUp,
+            KeyCode::Char('f') | KeyCode::Char('F') => UiCommand::VisualPageDown,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::VisualHalfPageUp,
+            KeyCode::Char('d') | KeyCode::Char('D') => UiCommand::VisualHalfPageDown,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => UiCommand::ExitVisual,
+        KeyCode::Char('h') | KeyCode::Left => UiCommand::VisualMoveLeft,
+        KeyCode::Char('l') | KeyCode::Right => UiCommand::VisualMoveRight,
+        KeyCode::Char('j') | KeyCode::Down => UiCommand::VisualMoveDown,
+        KeyCode::Char('k') | KeyCode::Up => UiCommand::VisualMoveUp,
+        KeyCode::Char('0') | KeyCode::Home => UiCommand::VisualLineStart,
+        KeyCode::Char('$') | KeyCode::End => UiCommand::VisualLineEnd,
+        KeyCode::Char('w') => UiCommand::VisualWordNext,
+        KeyCode::Char('b') => UiCommand::VisualWordPrev,
+        KeyCode::PageUp => UiCommand::VisualPageUp,
+        KeyCode::PageDown => UiCommand::VisualPageDown,
+        KeyCode::Char('g') => UiCommand::VisualChordG,
+        KeyCode::Char('G') => UiCommand::VisualBottom,
+        KeyCode::Char('v') => UiCommand::ToggleVisualMode(SelectionMode::Char),
+        KeyCode::Char('V') => UiCommand::ToggleVisualMode(SelectionMode::Line),
+        KeyCode::Char('y') | KeyCode::Enter => UiCommand::VisualYank,
         _ => UiCommand::None,
     }
 }
@@ -168,7 +298,7 @@ fn map_compose_key(key: KeyEvent) -> UiCommand {
     }
 
     match key.code {
-        KeyCode::Esc => UiCommand::CancelModal,
+        KeyCode::Esc => UiCommand::ExitCompose,
         KeyCode::Enter
             if key.modifiers.contains(KeyModifiers::ALT)
                 || key.modifiers.contains(KeyModifiers::SHIFT) =>
@@ -186,6 +316,34 @@ fn map_compose_key(key: KeyEvent) -> UiCommand {
         KeyCode::End => UiCommand::ComposeEnd,
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
             UiCommand::ComposeChar(ch)
+        }
+        _ => UiCommand::None,
+    }
+}
+
+fn map_rename_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::RenameClear,
+            KeyCode::Char('w') | KeyCode::Char('W') => UiCommand::RenameDeleteWord,
+            KeyCode::Char('a') | KeyCode::Char('A') => UiCommand::RenameHome,
+            KeyCode::Char('e') | KeyCode::Char('E') => UiCommand::RenameEnd,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc => UiCommand::CancelModal,
+        KeyCode::Enter => UiCommand::RenameSubmit,
+        KeyCode::Backspace => UiCommand::RenameBackspace,
+        KeyCode::Delete => UiCommand::RenameDelete,
+        KeyCode::Left => UiCommand::RenameLeft,
+        KeyCode::Right => UiCommand::RenameRight,
+        KeyCode::Home => UiCommand::RenameHome,
+        KeyCode::End => UiCommand::RenameEnd,
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+            UiCommand::RenameChar(ch)
         }
         _ => UiCommand::None,
     }

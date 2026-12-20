@@ -24,6 +24,9 @@ const IMAGE_PASTE_DELAY: Duration = Duration::from_millis(300);
 const IMAGE_PROMPT_ENTER_DELAY: Duration = Duration::from_millis(200);
 const HERMES_IMAGE_CMD_ENTER_DELAY: Duration = Duration::from_millis(150);
 const HERMES_IMAGE_POST_ENTER_DELAY: Duration = Duration::from_millis(200);
+#[cfg(target_os = "windows")]
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(target_os = "windows"))]
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 
@@ -379,6 +382,72 @@ async fn bracketed_paste_to_pane(
     Ok(())
 }
 
+const MAX_AGENT_NAME_CHARS: usize = 80;
+
+/// Sanitizes a user-supplied agent display / tmux window name by stripping control
+/// characters, collapsing whitespace runs to single spaces, trimming, and capping length.
+pub fn sanitize_agent_name(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_AGENT_NAME_CHARS));
+    let mut last_was_space = true;
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' {
+            if !last_was_space {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        cleaned.push(ch);
+        last_was_space = false;
+        if cleaned.chars().count() >= MAX_AGENT_NAME_CHARS {
+            break;
+        }
+    }
+    cleaned.trim_end().to_string()
+}
+
+/// Renames an agent pane by updating both `@atm_name` on the tmux pane and the
+/// containing tmux window title (`rename-window`).
+///
+/// Passing an empty/whitespace name clears `@atm_name` and re-enables tmux
+/// `automatic-rename` on the window.
+pub async fn rename_agent_pane(
+    transport: &dyn HostTransport,
+    pane_id: &str,
+    new_name: &str,
+) -> Result<Option<String>, ActionError> {
+    let sanitized = sanitize_agent_name(new_name);
+    if sanitized.is_empty() {
+        transport
+            .exec_tmux(&["set-option", "-pu", "-t", pane_id, "@atm_name"], None)
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+        let _ = transport
+            .exec_tmux(
+                &["set-window-option", "-t", pane_id, "automatic-rename", "on"],
+                None,
+            )
+            .await;
+        Ok(None)
+    } else {
+        transport
+            .exec_tmux(
+                &["set-option", "-p", "-t", pane_id, "@atm_name", &sanitized],
+                None,
+            )
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+        transport
+            .exec_tmux(&["rename-window", "-t", pane_id, &sanitized], None)
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+        Ok(Some(sanitized))
+    }
+}
+
 /// Switches the active local tmux client to the target session, window, and pane.
 ///
 /// Only runs when `$TMUX` is set and never runs `attach-session` or any layout-
@@ -436,8 +505,8 @@ pub fn format_pane_locator(pane: &TrackedPane, ssh_target: Option<&str>) -> Stri
     }
 }
 
-/// Copies `text` to the system clipboard using platform utilities (`pbcopy`,
-/// `wl-copy`, `xclip`, or `xsel`).
+/// Copies `text` to the system clipboard using platform utilities
+/// (`pbcopy`, `clip.exe`, `wl-copy`, `xclip`, or `xsel`).
 pub async fn copy_to_clipboard(text: &str) -> Result<(), ActionError> {
     #[cfg(target_os = "macos")]
     {
@@ -449,7 +518,17 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), ActionError> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if pipe_to_command("clip.exe", &[], text.as_bytes())
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let candidates: &[(&str, &[&str])] = &[
             ("wl-copy", &[]),
@@ -464,12 +543,12 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), ActionError> {
     }
 
     Err(ActionError::ClipboardUnavailable(
-        "no clipboard utility succeeded (pbcopy/wl-copy/xclip/xsel)".to_string(),
+        "no clipboard utility succeeded (pbcopy/clip.exe/wl-copy/xclip/xsel)".to_string(),
     ))
 }
 
 /// Reads UTF-8 text from the system clipboard using platform utilities
-/// (`pbpaste`, `wl-paste`, `xclip`, or `xsel`).
+/// (`pbpaste`, PowerShell `Get-Clipboard`, `wl-paste`, `xclip`, or `xsel`).
 pub async fn read_from_clipboard() -> Result<String, ActionError> {
     #[cfg(target_os = "macos")]
     {
@@ -478,7 +557,20 @@ pub async fn read_from_clipboard() -> Result<String, ActionError> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let args = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $t=Get-Clipboard -Raw -ErrorAction SilentlyContinue; if ($null -ne $t) { [Console]::Out.Write($t) }",
+        ];
+        if let Ok(text) = read_from_command("powershell.exe", &args).await {
+            return Ok(text);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let candidates: &[(&str, &[&str])] = &[
             ("wl-paste", &["--no-newline"]),
@@ -493,7 +585,7 @@ pub async fn read_from_clipboard() -> Result<String, ActionError> {
     }
 
     Err(ActionError::ClipboardUnavailable(
-        "no clipboard reader succeeded (pbpaste/wl-paste/xclip/xsel)".to_string(),
+        "no clipboard reader succeeded (pbpaste/powershell/wl-paste/xclip/xsel)".to_string(),
     ))
 }
 
@@ -509,7 +601,14 @@ pub async fn read_clipboard_content() -> Result<ClipboardContent, ActionError> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(content) = read_windows_clipboard_content().await? {
+            return Ok(content);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if let Some(content) = read_linux_clipboard_image().await? {
             return Ok(content);
@@ -730,7 +829,68 @@ if (!pb || pb.isNil()) {
     Ok(None)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+async fn read_windows_clipboard_content() -> Result<Option<ClipboardContent>, ActionError> {
+    // Use single quotes only on one line so Windows CreateProcessW quoting
+    // cannot strip double quotes inside `powershell.exe -Command`.
+    let script = concat!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ",
+        "try { ",
+        "Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop; ",
+        "Add-Type -AssemblyName System.Drawing -ErrorAction Stop; ",
+        "$img=[System.Windows.Forms.Clipboard]::GetImage(); ",
+        "if ($null -ne $img) { ",
+        "$ms=New-Object System.IO.MemoryStream; ",
+        "$img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); ",
+        "[Console]::Out.Write('IMG:'+[Convert]::ToBase64String($ms.ToArray())); ",
+        "exit 0 } ",
+        "} catch {} ",
+        "$txt=Get-Clipboard -Raw -ErrorAction SilentlyContinue; ",
+        "if ($null -ne $txt -and $txt.Length -gt 0) { ",
+        "[Console]::Out.Write('TXT:'+$txt) ",
+        "} else { ",
+        "[Console]::Out.Write('EMPTY:') ",
+        "}"
+    );
+
+    let raw = read_from_command(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+    )
+    .await?;
+
+    if let Some(b64) = raw.strip_prefix("IMG:") {
+        let bytes = base64_decode(b64.trim())?;
+        if bytes.is_empty() {
+            return Ok(Some(ClipboardContent::Empty));
+        }
+        if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(ActionError::InvalidImage(format!(
+                "clipboard image exceeds {} MiB limit",
+                MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        let (width, height) = match parse_png_dimensions(&bytes) {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        };
+        return Ok(Some(ClipboardContent::Image(ImageAttachment {
+            filename: "clipboard.png".to_string(),
+            extension: "png".to_string(),
+            bytes,
+            width,
+            height,
+        })));
+    }
+
+    if let Some(txt) = raw.strip_prefix("TXT:") {
+        return Ok(Some(ClipboardContent::Text(txt.to_string())));
+    }
+
+    Ok(Some(ClipboardContent::Empty))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn read_linux_clipboard_image() -> Result<Option<ClipboardContent>, ActionError> {
     let candidates: Vec<(&str, &[&str])> = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         vec![
@@ -994,20 +1154,20 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
     }
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return Err(ActionError::InvalidImage(
             "clipboard base64 payload has invalid length".to_string(),
         ));
     }
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let v0 = b64_val(chunk[0])?;
         let v1 = b64_val(chunk[1])?;
         out.push((v0 << 2) | (v1 >> 4));
@@ -1028,7 +1188,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
     Ok(out)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn b64_val(byte: u8) -> Result<u8, ActionError> {
     match byte {
         b'A'..=b'Z' => Ok(byte - b'A'),

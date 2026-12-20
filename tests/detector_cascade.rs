@@ -958,3 +958,225 @@ fn ignores_atm_self_pane_probe_scripts_and_inline_script_arguments() {
         Some(AgentKind::Hermes)
     );
 }
+
+#[test]
+fn agy_heuristic_detects_active_turn_checklist_and_background_tasks_without_hooks() {
+    let cfg = Config::default();
+    let now = Utc::now();
+
+    // 1. Active foreground agy turn with checklist pushing the spinner above the last 5 lines.
+    let mut fg_pane = base_pane("agy");
+    fg_pane.captured_ansi = Some(
+        "● Ran (cargo test)\n\
+         ⣻  1/4 steps · Running command... 12s\n\
+           ⎿  ● Step one\n\
+              ○ Step two\n\
+              ○ Step three\n\
+              ○ Step four\n\
+         ────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+         esc to cancel          auto · Gemini Neon · high\n"
+            .into(),
+    );
+    let fg_det = detect_pane(&fg_pane, &cfg, now).expect("agy detected");
+    assert_eq!(fg_det.agent, AgentKind::Agy);
+    assert_eq!(fg_det.source, DetectionSource::Heuristic);
+    assert!(
+        matches!(
+            &fg_det.state,
+            AgentState::Working { detail: Some(d) } if d.contains("Running command...")
+        ),
+        "expected Working with spinner detail, got {:?}",
+        fg_det.state
+    );
+
+    // 2. Remote agy waiting on an active background task shown below the prompt box.
+    let mut bg_pane = base_pane("agy");
+    bg_pane.captured_ansi = Some(
+        "Phase 6 is running now; waiting for completion.\n\
+         ────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+           ● [11:09:54] .venv/bin/python -m demo.worker --workers 16 running\n\
+         ────────────────────────────────────────\n\
+         ? for shortcuts   accept-edits · Gemini Neon · high · 1 task(s) · /tasks\n"
+            .into(),
+    );
+    let bg_det = detect_pane(&bg_pane, &cfg, now).expect("agy detected");
+    assert_eq!(bg_det.source, DetectionSource::Heuristic);
+    assert!(
+        matches!(
+            &bg_det.state,
+            AgentState::Working { detail: Some(d) } if d.contains("demo.worker")
+        ),
+        "expected Working for background task, got {:?}",
+        bg_det.state
+    );
+
+    // 3. Footer-only active task count still detects Working.
+    let mut count_pane = base_pane("agy");
+    count_pane.captured_ansi = Some(
+        "────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+         ? for shortcuts   auto · Gemini Neon · high · 2 task(s) · /tasks\n"
+            .into(),
+    );
+    let count_det = detect_pane(&count_pane, &cfg, now).expect("agy detected");
+    assert!(
+        count_det.state.is_working(),
+        "expected Working for active task count footer, got {:?}",
+        count_det.state
+    );
+
+    // 4. Idle agy with '? for shortcuts' stays Idle even if prose right above mentions spinners or 'running...'.
+    let mut idle_pane = base_pane("agy");
+    idle_pane.captured_ansi = Some(
+        "Fixed spinner ⣻ detection and running... status heuristics.\n\
+         ────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+         ? for shortcuts          auto · Gemini Neon · high\n"
+            .into(),
+    );
+    let idle_det = detect_pane(&idle_pane, &cfg, now).expect("agy detected");
+    assert!(
+        idle_det.state.is_idle(),
+        "expected Idle for idle agy with prose keywords, got {:?}",
+        idle_det.state
+    );
+}
+
+#[test]
+fn agy_command_permission_dialog_overrides_working_hook_and_heuristic_cancel_footer() {
+    let cfg = Config::default();
+    let now = Utc::now();
+
+    let permission_screen = "\
+Command
+────────────────────────────────────────────────────────────────────────
+Requesting permission for:
+  .venv/bin/python -m pytest -q tests/test_example.py --tb=short
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with
+     '.venv/bin/python -m pytest -q tests/test_example.py --tb=short'
+  3. Yes, and always allow for commands that start with '.venv/bin/python -m pytest -q
+     tests/test_example.py --tb=short' (Persist to settings.json)
+  4. No, cancel
+
+↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel
+                                              accept-edits · Gemini Neon · high
+";
+
+    // 1. With active PreInvocation `@atm_state=working` hook installed ([HOOK]).
+    let mut hooked = base_pane("agy");
+    hooked.hook_agent = Some("agy".into());
+    hooked.hook_state = Some("working".into());
+    hooked.hook_ts = Some(now.timestamp());
+    hooked.hook_detail = Some("invocation started".into());
+    hooked.captured_ansi = Some(permission_screen.into());
+
+    let hooked_det = detect_pane(&hooked, &cfg, now).expect("agy detected");
+    assert_eq!(hooked_det.agent, AgentKind::Agy);
+    assert!(
+        matches!(
+            &hooked_det.state,
+            AgentState::Waiting {
+                kind: WaitKind::Permission,
+                detail: Some(d),
+            } if d.contains("pytest -q tests/test_example.py")
+        ),
+        "expected Waiting(Permission) overriding working hook, got {:?}",
+        hooked_det.state
+    );
+
+    // 2. Without hooks ([HEUR]) — must not fall through to `esc to cancel` Working.
+    let mut unhooked = base_pane("agy");
+    unhooked.captured_ansi = Some(permission_screen.into());
+    let unhooked_det = detect_pane(&unhooked, &cfg, now).expect("agy detected");
+    assert!(
+        matches!(
+            &unhooked_det.state,
+            AgentState::Waiting {
+                kind: WaitKind::Permission,
+                ..
+            }
+        ),
+        "expected Waiting(Permission) in heuristic mode, got {:?}",
+        unhooked_det.state
+    );
+
+    // 3. Interactive choice prompt (`↑/↓ Navigate`) with active working hook -> Waiting(Question).
+    let mut question = base_pane("agy");
+    question.hook_agent = Some("agy".into());
+    question.hook_state = Some("working".into());
+    question.hook_ts = Some(now.timestamp());
+    question.captured_ansi = Some(
+        "Which deployment target?\n\
+         > 1. staging\n\
+           2. production\n\
+         ↑/↓ Navigate · Enter Select\n\
+         esc to cancel\n"
+            .into(),
+    );
+    let q_det = detect_pane(&question, &cfg, now).expect("agy question detected");
+    assert!(
+        matches!(
+            &q_det.state,
+            AgentState::Waiting {
+                kind: WaitKind::Question,
+                ..
+            }
+        ),
+        "expected Waiting(Question), got {:?}",
+        q_det.state
+    );
+
+    // 4. Idle agy pane mentioning permission wording in prose above `>` stays Idle.
+    let mut idle = base_pane("agy");
+    idle.captured_ansi = Some(
+        "Fixed detection for 'Requesting permission for:' and 'Run this command?'.\n\
+         ────────────────────────────────────────\n\
+         >\n\
+         ────────────────────────────────────────\n\
+         ? for shortcuts          auto · Gemini Neon · high\n"
+            .into(),
+    );
+    let idle_det = detect_pane(&idle, &cfg, now).expect("idle agy detected");
+    assert!(
+        idle_det.state.is_idle(),
+        "expected Idle when ? for shortcuts is shown, got {:?}",
+        idle_det.state
+    );
+}
+
+#[test]
+fn osc94_accepts_tmux_3_8_named_progress_bar_states() {
+    let cfg = Config::default();
+    let now = Utc::now();
+
+    for (raw, check) in [
+        ("normal", "working"),
+        ("error", "error"),
+        ("indeterminate", "working"),
+        ("paused", "waiting"),
+    ] {
+        let mut pane = base_pane("codex");
+        pane.pane_pb_state = Some(raw.to_string());
+        let det = detect_pane(&pane, &cfg, now).expect("detected");
+        assert_eq!(det.source, DetectionSource::Osc94);
+        assert_eq!(det.state.label(), check);
+    }
+
+    // "hidden" falls through to heuristics.
+    let mut hidden = base_pane("codex");
+    hidden.pane_pb_state = Some("hidden".to_string());
+    hidden.captured_ansi = Some("› ".to_string());
+    let det = detect_pane(&hidden, &cfg, now).expect("detected");
+    assert_eq!(det.source, DetectionSource::Heuristic);
+    assert!(det.state.is_idle());
+}

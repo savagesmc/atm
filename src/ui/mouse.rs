@@ -19,9 +19,10 @@ pub enum MouseAction {
 pub fn map_mouse_event(app: &mut AppState, mouse: MouseEvent) -> MouseAction {
     match app.mode {
         InputMode::Help => map_help_mouse(app, mouse),
-        InputMode::Launch => MouseAction::None,
+        InputMode::Launch | InputMode::Rename => MouseAction::None,
         InputMode::QuickAction => map_quick_action_mouse(app, mouse),
         InputMode::Compose => map_compose_mouse(app, mouse),
+        InputMode::Visual => map_browse_mouse(app, mouse),
         InputMode::Browse => map_browse_mouse(app, mouse),
     }
 }
@@ -119,6 +120,7 @@ fn handle_browse_left_down(app: &mut AppState, col: u16, row: u16) -> MouseActio
     }
 
     if rect_contains(app.layout.roster_inner, col, row) {
+        app.focus_roster();
         let rel_row = (row - app.layout.roster_inner.y) as usize;
         let idx = app.layout.roster_scroll_offset + (rel_row / 2);
         if let Some(key) = app.select_visible_index(idx) {
@@ -131,10 +133,38 @@ fn handle_browse_left_down(app: &mut AppState, col: u16, row: u16) -> MouseActio
         return MouseAction::Redraw;
     }
 
+    if rect_contains(app.layout.roster_area, col, row) {
+        app.focus_roster();
+        app.clear_preview_selection();
+        return MouseAction::Redraw;
+    }
+
+    if let Some(summary) = app.diff_view.summary_area {
+        if rect_contains(summary, col, row) {
+            app.focus_preview();
+            let rel_row = row.saturating_sub(summary.y) as usize;
+            // Row 0 is the "Changed Files" header; file rows start at rel_row >= 1.
+            if rel_row >= 1 {
+                let file_idx = app.diff_view.summary_scroll_offset + (rel_row - 1);
+                app.diff_jump_to_file_index(file_idx);
+            }
+            return MouseAction::Redraw;
+        }
+    }
+
     if rect_contains(app.layout.preview_inner, col, row) {
+        app.focus_preview();
+        if app.mode == InputMode::Visual {
+            app.exit_visual();
+        }
         if app.start_preview_selection(col, row) {
             app.drag_state = DragState::SelectingPreview;
         }
+        return MouseAction::Redraw;
+    }
+
+    if rect_contains(app.layout.preview_area, col, row) {
+        app.focus_preview();
         return MouseAction::Redraw;
     }
 

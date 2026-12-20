@@ -9,9 +9,10 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use atm::actions::{
-    format_pane_locator, parse_png_dimensions, sanitize_prompt_for_paste, send_prompt,
-    send_prompt_with_attachments, send_quick_key, try_load_image_from_pasted_path,
-    verify_pane_is_agent, ActionError, ImageAttachment, QuickKey, MAX_IMAGE_ATTACHMENT_BYTES,
+    format_pane_locator, parse_png_dimensions, rename_agent_pane, sanitize_agent_name,
+    sanitize_prompt_for_paste, send_prompt, send_prompt_with_attachments, send_quick_key,
+    try_load_image_from_pasted_path, verify_pane_is_agent, ActionError, ImageAttachment, QuickKey,
+    MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use atm::config::Config;
 use atm::model::{
@@ -22,10 +23,11 @@ use atm::state::sanitize_osc_text;
 use atm::supervisor::{DashboardSnapshot, HostInfo};
 use atm::transport::HostTransport;
 use atm::ui::app::{
-    extract_selected_text, AppState, DragState, FilterMode, InputMode, PreviewSelection, SortMode,
-    TextPos, MAX_SPLIT_PERCENT, MIN_SPLIT_PERCENT,
+    extract_selected_text, extract_selected_text_with_mode, AppState, DragState, FilterMode,
+    FocusedPane, InputMode, PreviewSelection, SelectionMode, SortMode, TextPos, MAX_SPLIT_PERCENT,
+    MIN_SPLIT_PERCENT,
 };
-use atm::ui::keymap::{map_key_event, UiCommand};
+use atm::ui::keymap::{map_key_event, map_key_event_for_context, UiCommand};
 use atm::ui::mouse::{map_mouse_event, MouseAction};
 use atm::ui::render;
 use atm::ui::theme::{adapt_preview_colors, PreviewColorMode, Theme, ThemeName};
@@ -804,9 +806,9 @@ fn ratatui_test_backend_renders_all_modes_without_panicking() {
     assert!(quick_text.contains("devbox / api-server:1.0"));
     assert!(quick_text.contains("[y]"));
 
-    // 3. Compose mode (including horizontal scrolling on a line wider than the terminal).
+    // 3. Compose mode (including wrapping/scrolling on a line wider than the Working pane).
     assert!(app.enter_compose());
-    for ch in "x".repeat(140).chars().chain("TAIL_MARKER".chars()) {
+    for ch in "x".repeat(140).chars().chain(" TAIL_MARKER".chars()) {
         app.composer_insert_char(ch);
     }
     terminal
@@ -1344,7 +1346,9 @@ fn preview_selection_highlight_renders_ansi_and_unicode_cleanly() {
     app.preview_selection = Some(PreviewSelection {
         anchor: TextPos { line: 0, col: 3 },
         cursor: TextPos { line: 1, col: 4 },
+        mode: SelectionMode::Char,
         active: false,
+        keyboard: false,
     });
 
     let backend = TestBackend::new(100, 20);
@@ -1821,7 +1825,7 @@ fn render_smoke_test_wrapped_preview_wrapped_composer_and_image_chips() {
     assert!(rendered.contains("Images:"));
     assert!(rendered.contains("[1: screenshot.png 1280x720"));
     assert!(rendered.contains("Ctrl+X drop img"));
-    assert!(rendered.contains("dynamic composer box."));
+    assert!(rendered.contains("dynamic") && rendered.contains("composer box."));
     assert!(app.preview_soft_wrapped.iter().any(|&s| s));
 
     // Removing last attachment clears it cleanly.
@@ -3146,4 +3150,852 @@ fn wrap_styled_text_does_not_reflow_multi_column_sidebar_lines() {
         "multi-column lines must not be reflow-merged: {:?}",
         wrapped.plain_lines
     );
+}
+
+#[test]
+fn wrap_styled_text_reflows_three_and_four_line_bullets_across_sentences_and_flush_indents() {
+    use ratatui::text::{Line, Text};
+
+    // 1. Hanging-indented 4-line bullet where line 2 ends a sentence early before a
+    //    capitalized line 3 and backtick-prefixed line 4 (Issue #12).
+    let hanging = Text::from(vec![
+        Line::from(
+            "  - First line of a detailed bullet item that runs long across the wide source terminal pane",
+        ),
+        Line::from("    and finishes its first sentence early."),
+        Line::from(
+            "    Second sentence starts capitalized on line three and explains more context before wrapping",
+        ),
+        Line::from("    `src/ui/render.rs` cleanly on line four."),
+        Line::from("  - Next bullet item stays separate."),
+    ]);
+    let wrapped = render::wrap_styled_text(hanging, 60);
+    // Find the bullet rows before "- Next bullet item stays separate.".
+    let next_idx = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.contains("Next bullet item"))
+        .expect("second bullet present");
+    assert!(next_idx >= 4);
+    // Every continuation row of the first bullet must be soft-wrapped (no orphaned hard break on line 3/4)
+    // and maintain 4-space hanging indentation.
+    for row in 1..next_idx {
+        assert!(
+            wrapped.soft_wrapped[row],
+            "row {row} of first bullet should be soft-wrapped (not orphaned): {:?}",
+            wrapped.plain_lines
+        );
+        assert!(
+            wrapped.plain_lines[row].starts_with("    "),
+            "row {row} should preserve 4-space hanging indent: {:?}",
+            wrapped.plain_lines[row]
+        );
+    }
+    assert!(!wrapped.soft_wrapped[next_idx]);
+
+    // 2. Flush-aligned 3-line bullet (e.g. agy style where continuations align with bullet indent).
+    let flush = Text::from(vec![
+        Line::from(
+            "  • Upgraded the launch pad layout with coastal dunes, horizon mist blending, and wider framing",
+        ),
+        Line::from("  that captures the full stack and incandescent liftoff plume before reaching"),
+        Line::from("  `orbit/stage_two.rs` in the third wrapped line of the bullet."),
+    ]);
+    let wrapped_flush = render::wrap_styled_text(flush, 58);
+    assert!(wrapped_flush.plain_lines.len() >= 4);
+    for row in 1..wrapped_flush.plain_lines.len() {
+        assert!(
+            wrapped_flush.soft_wrapped[row],
+            "flush bullet row {row} should be reflowed seamlessly: {:?}",
+            wrapped_flush.plain_lines
+        );
+        assert!(
+            wrapped_flush.plain_lines[row].starts_with("    "),
+            "flush bullet continuation row {row} should hang-indent under bullet text: {:?}",
+            wrapped_flush.plain_lines[row]
+        );
+    }
+}
+
+#[test]
+fn roster_shows_task_title_on_line_one_and_agent_metadata_on_line_two() {
+    use atm::model::{AgentMetadata, TokenUsage};
+
+    let mut snapshot = make_sample_snapshot();
+    // Configure panes explicitly in urgency order: Waiting (item 0), Done (item 1), Idle (item 2).
+    let mut waiting_agent = String::new();
+    let mut done_agent = String::new();
+    for pane in &mut snapshot.panes {
+        if pane.state.is_waiting() {
+            waiting_agent = pane.agent.as_str().to_string();
+            pane.raw.agent_metadata.push(AgentMetadata {
+                agent: waiting_agent.clone(),
+                title: Some("Refactor auth flow".into()),
+                ..AgentMetadata::default()
+            });
+            pane.tokens = Some(TokenUsage {
+                context_percent: Some(34),
+                ..TokenUsage::default()
+            });
+        } else if pane.state.is_done() {
+            done_agent = pane.agent.as_str().to_string();
+            pane.raw.pane_title = "OC | Build parser module".into();
+        } else {
+            pane.state = AgentState::Idle;
+            pane.raw.pane_title = "workstation.local".into();
+            pane.raw.pane_current_path = "/home/dev/repos/my-project".into();
+        }
+    }
+
+    let mut app = AppState::new();
+    app.update_snapshot(snapshot);
+    let now = Instant::now();
+
+    let backend = TestBackend::new(150, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render reordered roster");
+
+    let buf = terminal.backend().buffer();
+    let roster_end_x = app.layout.split_divider_x;
+    let mut rows = Vec::new();
+    for y in app.layout.roster_inner.y..(app.layout.roster_inner.y + app.layout.roster_inner.height)
+    {
+        let mut row = String::new();
+        for x in app.layout.roster_inner.x..roster_end_x {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        rows.push(row);
+    }
+
+    // Item 0: Line 1 shows task title + waiting detail (not leading with agent), Line 2 shows agent + location + ctx.
+    assert!(
+        rows[0].contains("[WAIT]") && rows[0].contains("Refactor auth flow"),
+        "item 0 line 1 should show task title: {:?}",
+        rows[0]
+    );
+    assert!(
+        !rows[0].contains(&waiting_agent),
+        "item 0 line 1 should not lead with agent type: {:?}",
+        rows[0]
+    );
+    assert!(
+        rows[1].contains(&waiting_agent) && rows[1].contains("ctx 34%"),
+        "item 0 line 2 should show agent and stats: {:?}",
+        rows[1]
+    );
+
+    // Item 1: Line 1 shows cleaned pane title ("Build parser module", stripping "OC | "), Line 2 shows agent.
+    assert!(
+        rows[2].contains("Build parser module") && !rows[2].contains("OC |"),
+        "item 1 line 1 should show cleaned pane title: {:?}",
+        rows[2]
+    );
+    assert!(
+        rows[3].contains(&done_agent),
+        "item 1 line 2 should show agent type: {:?}",
+        rows[3]
+    );
+
+    // Item 2: Generic hostname pane_title falls back to directory basename on Line 1.
+    assert!(
+        rows[4].contains("my-project") && !rows[4].contains("workstation.local"),
+        "item 2 line 1 should fall back to cwd basename: {:?}",
+        rows[4]
+    );
+}
+
+#[test]
+fn wrap_styled_text_reformats_wide_open_grid_table_with_aligned_columns() {
+    use ratatui::text::{Line, Text};
+    use unicode_width::UnicodeWidthStr;
+
+    let top_rule = format!("  {}", "─".repeat(138));
+    let header = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "Category", "Notable Examples", "How They Differ"
+    );
+    let divider = format!("  {}┼{}┼{}", "─".repeat(36), "─".repeat(50), "─".repeat(50));
+    let r1_a = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "Desktop / Web GUIs",
+        "ToolA (17.5k), ToolB (16k), ToolC (6.4k),",
+        "Heavy web apps with rich GUIs, diff viewers, and"
+    );
+    let r1_b = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "", "ToolD (2.6k), ToolE (1.3k)", "mobile companions that replace your terminal."
+    );
+    let r2_a = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "Autonomous Orchestrators",
+        "OrchA (2.1k), OrchB (1.2k), OrchC (353),",
+        "Focus on automated planning and dispatch rather"
+    );
+    // Continuation row where both col 0 and col 2 are empty (trailing spaces trimmed by prepare_line).
+    let r2_b = format!("   {:<34} │ {:<48} │", "", "OrchD (231), OrchE (213)");
+    let r3_a = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "Terminal-First TUIs",
+        "TuiA (741, TS), TuiB (204, TS), TuiC (171, Go +",
+        "Closest peers, but require a remote server daemon"
+    );
+    let r3_b = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "", "tmux)", "or own the entire runtime lifecycle."
+    );
+    // Continuation row where col 0 and col 1 are both empty.
+    let r3_c = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "", "", "Extra trailing detail in column three."
+    );
+    let bot_rule = format!("  {}", "─".repeat(138));
+
+    let text = Text::from(vec![
+        Line::from("  1. Landscape Breakdown"),
+        Line::from(""),
+        Line::from(top_rule),
+        Line::from(header),
+        Line::from(divider),
+        Line::from(r1_a),
+        Line::from(r1_b),
+        Line::from(r2_a),
+        Line::from(r2_b),
+        Line::from(r3_a),
+        Line::from(r3_b),
+        Line::from(r3_c),
+        Line::from(bot_rule),
+        Line::from(""),
+        Line::from("  2. Key Takeaways"),
+    ]);
+
+    let max_width = 96;
+    let wrapped = render::wrap_styled_text(text, max_width);
+
+    for (idx, row) in wrapped.plain_lines.iter().enumerate() {
+        assert!(
+            row.width() <= max_width,
+            "row {idx} exceeded max_width {max_width} (width {}): {row:?}",
+            row.width()
+        );
+    }
+
+    let table_start = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.trim_start().starts_with('─') && !l.contains('┼'))
+        .expect("top rule present");
+    let divider_idx = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.contains('┼'))
+        .expect("header divider present");
+    let table_end = wrapped
+        .plain_lines
+        .iter()
+        .rposition(|l| l.trim_start().starts_with('─') && !l.contains('┼'))
+        .expect("bottom rule present");
+
+    assert!(divider_idx > table_start);
+    assert!(table_end > divider_idx + 3);
+
+    // Every table row has identical width and aligned interior separators, with no outer box glyphs.
+    let table_width = wrapped.plain_lines[divider_idx].width();
+    let expected_cols: Vec<usize> = wrapped.plain_lines[divider_idx]
+        .chars()
+        .enumerate()
+        .filter_map(|(pos, ch)| (ch == '┼').then_some(pos))
+        .collect();
+    assert_eq!(
+        expected_cols.len(),
+        2,
+        "3-column open-grid table must have 2 interior junctions"
+    );
+
+    assert_eq!(wrapped.plain_lines[table_start].width(), table_width);
+    assert_eq!(wrapped.plain_lines[table_end].width(), table_width);
+
+    for idx in table_start..=table_end {
+        let row = &wrapped.plain_lines[idx];
+        assert!(
+            !wrapped.soft_wrapped[idx],
+            "reformatted open-grid table row {idx} must not be soft-wrapped: {row:?}"
+        );
+        assert_eq!(
+            row.width(),
+            table_width,
+            "row {idx} width mismatch ({} vs {table_width}): {row:?}",
+            row.width()
+        );
+        assert!(
+            !row.contains('┌') && !row.contains('└') && !row.contains('├'),
+            "open-grid table must not gain synthetic outer borders: {row:?}"
+        );
+        if idx != table_start && idx != divider_idx && idx != table_end {
+            let bar_cols: Vec<usize> = row
+                .chars()
+                .enumerate()
+                .filter_map(|(pos, ch)| (ch == '│').then_some(pos))
+                .collect();
+            assert_eq!(
+                bar_cols, expected_cols,
+                "row {idx} vertical separators misaligned: {row:?}"
+            );
+        }
+    }
+
+    // Verify merged continuation content per column (including empty-col-0/empty-col-2 row).
+    let mut col_texts = [
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+    ];
+    for line in &wrapped.plain_lines[(divider_idx + 1)..table_end] {
+        let parts: Vec<&str> = line.split('│').collect();
+        assert_eq!(parts.len(), 3);
+        for (col, part) in parts.iter().enumerate() {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                col_texts[col].push(trimmed.to_string());
+            }
+        }
+    }
+    let col0 = col_texts[0].join(" ");
+    let col1 = col_texts[1].join(" ");
+    let col2 = col_texts[2].join(" ");
+
+    for (col_idx, col_text, expected) in [
+        (0, &col0, "Desktop / Web GUIs"),
+        (0, &col0, "Autonomous Orchestrators"),
+        (0, &col0, "Terminal-First TUIs"),
+        (1, &col1, "ToolE (1.3k)"),
+        (1, &col1, "OrchD (231), OrchE (213)"),
+        (1, &col1, "TuiC (171, Go + tmux)"),
+        (2, &col2, "mobile companions that replace your terminal."),
+        (2, &col2, "Extra trailing detail in column three."),
+    ] {
+        assert!(
+            col_text.contains(expected),
+            "column {col_idx} lost {expected:?}; got {col_text:?}\n{}",
+            wrapped.plain_lines[table_start..=table_end].join("\n")
+        );
+    }
+}
+
+#[test]
+fn wrap_styled_text_leaves_fitting_open_grid_table_untouched_and_handles_ruleless_open_tables() {
+    use ratatui::text::{Line, Text};
+    use unicode_width::UnicodeWidthStr;
+
+    // 1. An open-grid table narrower than max_width stays untouched.
+    let fitting = vec![
+        "  Col A │ Col B".to_string(),
+        "  ──────┼──────".to_string(),
+        "  one   │ two".to_string(),
+    ];
+    let wrapped_fit = render::wrap_styled_text(
+        Text::from(fitting.iter().cloned().map(Line::from).collect::<Vec<_>>()),
+        60,
+    );
+    assert_eq!(wrapped_fit.plain_lines, fitting);
+
+    // 2. A wide open-grid table without top or bottom horizontal rules still reformats cleanly.
+    let wide_ruleless = Text::from(vec![
+        Line::from(format!(" {:<18} │ {}", "Feature", "Description")),
+        Line::from(format!("{}┼{}", "─".repeat(20), "─".repeat(80))),
+        Line::from(format!(
+            " {:<18} │ {}",
+            "Open-grid reflow",
+            "Reformats borderless-sides tables cleanly to fit narrow preview panes without breaking columns."
+        )),
+    ]);
+    let wrapped = render::wrap_styled_text(wide_ruleless, 64);
+    assert!(wrapped.plain_lines.iter().all(|l| l.width() <= 64));
+    let div = wrapped
+        .plain_lines
+        .iter()
+        .find(|l| l.contains('┼'))
+        .expect("divider row preserved");
+    let expected_pos = div.chars().position(|c| c == '┼').unwrap();
+    for row in &wrapped.plain_lines {
+        if !row.contains('┼') {
+            assert_eq!(
+                row.chars().position(|c| c == '│'),
+                Some(expected_pos),
+                "data row column divider should match header divider: {row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vim_pane_focus_navigation_and_ctrl_hjkl_invariant() {
+    // 1. Ctrl+h/j/k/l must NEVER bind in any InputMode or FocusedPane (including Visual).
+    for mode in [
+        InputMode::Browse,
+        InputMode::Visual,
+        InputMode::QuickAction,
+        InputMode::Compose,
+        InputMode::Rename,
+        InputMode::Launch,
+        InputMode::Help,
+    ] {
+        for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+            for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+                let cmd = map_key_event_for_context(
+                    mode,
+                    focus,
+                    key(KeyCode::Char(ch), KeyModifiers::CONTROL),
+                );
+                assert_eq!(
+                    cmd,
+                    UiCommand::None,
+                    "Ctrl+{ch} must never bind in ({mode:?}, {focus:?})"
+                );
+            }
+        }
+    }
+
+    // 2. Pane focus keybindings and context-sensitive j/k/g/Esc/v/V/Ctrl+V.
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Roster,
+            key(KeyCode::Char('l'), KeyModifiers::NONE)
+        ),
+        UiCommand::FocusPreview
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Roster,
+            key(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        UiCommand::FocusPreview
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('h'), KeyModifiers::NONE)
+        ),
+        UiCommand::FocusRoster
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('j'), KeyModifiers::NONE)
+        ),
+        UiCommand::ScrollPreviewDown(1)
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('k'), KeyModifiers::NONE)
+        ),
+        UiCommand::ScrollPreviewUp(1)
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('b'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ScrollPreviewPageUp
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('f'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ScrollPreviewPageDown
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ScrollPreviewHalfPageUp
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ScrollPreviewHalfPageDown
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('v'), KeyModifiers::NONE)
+        ),
+        UiCommand::EnterVisual(SelectionMode::Char)
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('V'), KeyModifiers::SHIFT)
+        ),
+        UiCommand::EnterVisual(SelectionMode::Line)
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::EnterVisual(SelectionMode::Block)
+    );
+
+    // 3. Render border focus shift + mode pills + mouse focus switch.
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(
+        (0..60)
+            .map(|i| format!("history line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(110, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let theme = Theme::from_name(app.theme_name);
+
+    // Default focus is Roster -> Agents border focused, AGENTS badge shown.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("draw roster focus");
+    let buf = terminal.backend().buffer();
+    assert_eq!(
+        buf[(app.layout.roster_area.x, app.layout.roster_area.y)].fg,
+        theme.border_focus
+    );
+    assert_eq!(
+        buf[(app.layout.preview_area.x, app.layout.preview_area.y)].fg,
+        theme.border
+    );
+    assert!(buffer_to_string(buf).contains(" AGENTS "));
+
+    // Focus Preview -> Preview border focused, NORMAL badge shown, viewport-sized paging works.
+    app.focus_preview();
+    let page = app.preview_page_step();
+    assert!(
+        page >= 15,
+        "viewport page step should scale with preview height, got {page}"
+    );
+    app.scroll_preview_up(page);
+    assert!(app.preview_scroll.is_some());
+
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("draw preview focus");
+    let buf = terminal.backend().buffer();
+    assert_eq!(
+        buf[(app.layout.roster_area.x, app.layout.roster_area.y)].fg,
+        theme.border
+    );
+    assert_eq!(
+        buf[(app.layout.preview_area.x, app.layout.preview_area.y)].fg,
+        theme.border_focus
+    );
+    assert!(buffer_to_string(buf).contains(" NORMAL "));
+
+    // Clicking inside roster returns focus to Roster.
+    let click_roster = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: app.layout.roster_inner.x + 2,
+        row: app.layout.roster_inner.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = map_mouse_event(&mut app, click_roster);
+    assert_eq!(app.focus, FocusedPane::Roster);
+}
+
+#[test]
+fn scoped_composer_renders_inside_working_pane_and_preserves_draft_on_esc() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some("Agent output line 1\nAgent output line 2".to_string());
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    assert_eq!(
+        map_key_event(InputMode::Compose, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::ExitCompose
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Compose,
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::CancelModal
+    );
+
+    assert!(app.enter_compose());
+    assert_eq!(app.mode, InputMode::Compose);
+    assert_eq!(app.focus, FocusedPane::Preview);
+    app.composer_insert_str("draft prompt line");
+
+    let backend = TestBackend::new(110, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render scoped composer");
+
+    // Composer is docked exclusively inside the right-hand Working column while Agents stays full height.
+    let composer_rect = app
+        .layout
+        .composer_area
+        .expect("composer_area populated in Compose mode");
+    assert_eq!(composer_rect.x, app.layout.preview_area.x);
+    assert_eq!(composer_rect.width, app.layout.preview_area.width);
+    assert_eq!(app.layout.roster_area.height, app.layout.main_area.height);
+    assert_eq!(
+        app.layout.preview_area.height + composer_rect.height,
+        app.layout.main_area.height
+    );
+
+    let out = buffer_to_string(terminal.backend().buffer());
+    assert!(out.contains(" INSERT "));
+    assert!(out.contains("Send prompt to devbox:%12"));
+    assert!(out.contains("draft prompt line"));
+
+    // Esc exits to Working-pane NORMAL mode and preserves the draft.
+    app.exit_compose_preserve_draft();
+    assert_eq!(app.mode, InputMode::Browse);
+    assert_eq!(app.focus, FocusedPane::Preview);
+    assert!(app.has_draft_for_selected());
+
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render draft badge");
+    assert!(buffer_to_string(terminal.backend().buffer()).contains("[DRAFT - i resume]"));
+
+    // Pressing `i` again restores the saved draft.
+    assert!(app.enter_compose());
+    assert_eq!(app.composer_text(), "draft prompt line");
+
+    // Ctrl+C (cancel_modal) discards the draft completely.
+    app.cancel_modal();
+    assert!(!app.has_draft_for_selected());
+    assert!(app.enter_compose());
+    assert_eq!(app.composer_text(), "");
+}
+
+#[test]
+fn visual_selection_char_line_and_block_modes_navigate_highlight_and_yank() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(
+        [
+            "01 │ alpha   │ first",
+            "02 │ beta    │ second",
+            "03 │ gamma   │ third",
+            "04 │ 日本語  │ fourth",
+        ]
+        .join("\n"),
+    );
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(100, 18);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("initial draw populates preview_plain_lines");
+
+    // 1. Characterwise visual mode (`v`) + arrow/hjkl movement.
+    assert!(app.enter_visual(SelectionMode::Char));
+    assert_eq!(app.mode, InputMode::Visual);
+    assert_eq!(app.visual_mode(), Some(SelectionMode::Char));
+    app.visual_jump_top();
+    app.visual_line_start();
+    // Reset anchor to (0, 5) to test clean charwise slice.
+    if let Some(sel) = &mut app.preview_selection {
+        sel.anchor = TextPos { line: 0, col: 5 };
+        sel.cursor = TextPos { line: 0, col: 5 };
+    }
+    for _ in 0..4 {
+        app.visual_move_right();
+    }
+    assert_eq!(app.selected_preview_text().as_deref(), Some("alpha"));
+
+    // 2. Switch seamlessly to Linewise visual mode (`V`) and move down one line.
+    app.toggle_visual_mode(SelectionMode::Line);
+    assert_eq!(app.visual_mode(), Some(SelectionMode::Line));
+    app.visual_move_down(1);
+    assert_eq!(
+        app.selected_preview_text().as_deref(),
+        Some("01 │ alpha   │ first\n02 │ beta    │ second")
+    );
+
+    // 3. Switch to Column/Block visual mode (`Ctrl+v`) and copy just the middle column across all 4 rows.
+    app.toggle_visual_mode(SelectionMode::Block);
+    assert_eq!(app.visual_mode(), Some(SelectionMode::Block));
+    if let Some(sel) = &mut app.preview_selection {
+        sel.anchor = TextPos { line: 0, col: 5 };
+        sel.cursor = TextPos { line: 3, col: 10 };
+    }
+    assert_eq!(
+        app.selected_preview_text().as_deref(),
+        Some("alpha\nbeta\ngamma\n日本語")
+    );
+
+    // Render V-BLOCK mode and verify badge + cursor highlight render cleanly.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("draw V-BLOCK selection");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains(" V-BLOCK "));
+    assert!(rendered.contains("y yank"));
+
+    // Pressing Ctrl+v again toggles Visual mode off cleanly.
+    app.toggle_visual_mode(SelectionMode::Block);
+    assert_eq!(app.mode, InputMode::Browse);
+    assert_eq!(app.focus, FocusedPane::Preview);
+    assert!(app.preview_selection.is_none());
+
+    // Direct check of extract_selected_text_with_mode for reverse block coordinates.
+    let lines = vec![
+        "aa | 111 | xx".to_string(),
+        "bb | 222 | yy".to_string(),
+        "cc | 333 | zz".to_string(),
+    ];
+    let block = extract_selected_text_with_mode(
+        &lines,
+        &[],
+        &[],
+        TextPos { line: 2, col: 7 },
+        TextPos { line: 0, col: 5 },
+        SelectionMode::Block,
+    );
+    assert_eq!(block, "111\n222\n333");
+}
+
+#[tokio::test]
+async fn rename_agent_pane_sets_and_resets_tmux_option_and_window_name() {
+    assert_eq!(
+        sanitize_agent_name("  auth\trefactor\n\x1b[31m  "),
+        "auth refactor [31m"
+    );
+    assert_eq!(sanitize_agent_name("   \n\t  "), "");
+
+    let transport = MockTransport::new("devbox", vec![make_sample_snapshot().panes[1].raw.clone()]);
+
+    let renamed = rename_agent_pane(&transport, "%12", "  API   Refactor  ")
+        .await
+        .expect("rename succeeds");
+    assert_eq!(renamed.as_deref(), Some("API Refactor"));
+    let calls = transport.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].args,
+        vec!["set-option", "-p", "-t", "%12", "@atm_name", "API Refactor"]
+    );
+    assert_eq!(
+        calls[1].args,
+        vec!["rename-window", "-t", "%12", "API Refactor"]
+    );
+
+    // Empty name clears @atm_name and restores automatic-rename.
+    let reset = rename_agent_pane(&transport, "%12", "   ")
+        .await
+        .expect("reset succeeds");
+    assert_eq!(reset, None);
+    let calls = transport.recorded_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls[2].args,
+        vec!["set-option", "-pu", "-t", "%12", "@atm_name"]
+    );
+    assert_eq!(
+        calls[3].args,
+        vec!["set-window-option", "-t", "%12", "automatic-rename", "on"]
+    );
+}
+
+#[test]
+fn rename_modal_keybindings_editing_rendering_and_title_override() {
+    // Both `,` and `R` open Rename mode from either pane.
+    for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char(','), KeyModifiers::NONE)
+            ),
+            UiCommand::EnterRename
+        );
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('R'), KeyModifiers::SHIFT)
+            ),
+            UiCommand::EnterRename
+        );
+    }
+
+    assert_eq!(
+        map_key_event(InputMode::Rename, key(KeyCode::Enter, KeyModifiers::NONE)),
+        UiCommand::RenameSubmit
+    );
+    assert_eq!(
+        map_key_event(InputMode::Rename, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::CancelModal
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Rename,
+            key(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::RenameClear
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Rename,
+            key(KeyCode::Char('w'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::RenameDeleteWord
+    );
+
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    assert!(app.enter_rename());
+    assert_eq!(app.mode, InputMode::Rename);
+
+    app.rename_clear();
+    app.rename_insert_str("Auth Fix");
+    app.rename_delete_word();
+    app.rename_insert_str("Service");
+    assert_eq!(app.rename_input, "Auth Service");
+
+    let backend = TestBackend::new(110, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render rename modal");
+    let modal_out = buffer_to_string(terminal.backend().buffer());
+    assert!(modal_out.contains("Rename Agent ->"));
+    assert!(modal_out.contains("Auth Service"));
+    assert!(modal_out.contains(" RENAME "));
+
+    // Applying optimistic rename displays custom name in both Agents list and Preview header.
+    let target = app.modal_target.clone().expect("modal target");
+    app.apply_optimistic_rename(&target, Some("Auth Service".to_string()));
+    app.cancel_modal();
+    assert_eq!(app.mode, InputMode::Browse);
+
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render custom name");
+    let renamed_out = buffer_to_string(terminal.backend().buffer());
+    assert!(renamed_out.contains("Auth Service"));
 }

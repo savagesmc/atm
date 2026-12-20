@@ -561,6 +561,8 @@ pub struct RawPane {
     pub pane_height: u16,
     #[serde(default)]
     pub atm_launched: bool,
+    #[serde(default)]
+    pub custom_name: Option<String>,
     pub pane_program_state: Option<String>,
     pub pane_program_name: Option<String>,
     pub pane_program_message: Option<String>,

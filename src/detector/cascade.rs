@@ -32,6 +32,26 @@ pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Optio
         plain_lines.as_deref(),
         &mut heuristic_cache,
     ) {
+        // Agents whose hooks do not emit waiting/permission events (such as `agy`) keep
+        // `@atm_state=working` while paused on an interactive permission or question dialog.
+        // Promote confident heuristic Waiting states above the `working` hook directly.
+        if state.is_working()
+            && pane.captured_ansi.is_some()
+            && !plugin_for(&agent, &config.custom_agents).hooks_emit_waiting()
+        {
+            let heuristic = heuristic_cache.get_or_insert_with(|| {
+                compute_heuristic(pane, &agent, config, plain_lines.as_deref())
+            });
+            if heuristic.confident && heuristic.state.is_waiting() {
+                return Some(DetectionResult {
+                    agent,
+                    state: heuristic.state.clone(),
+                    source: DetectionSource::Heuristic,
+                    reason: heuristic.reason.clone(),
+                    tokens,
+                });
+            }
+        }
         return Some(DetectionResult {
             agent,
             state,
@@ -125,33 +145,33 @@ fn eval_hook_option(
 
 fn eval_osc94(pane: &RawPane) -> Option<(AgentState, String)> {
     let pb = pane.pane_pb_state.as_deref()?.trim();
-    match pb {
-        "1" => Some((
+    match pb.to_ascii_lowercase().as_str() {
+        "1" | "normal" => Some((
             AgentState::Working {
                 detail: Some("progress active".to_string()),
             },
-            "OSC 9;4 pane_pb_state=1 (normal progress)".to_string(),
+            format!("OSC 9;4 pane_pb_state={pb} (normal progress)"),
         )),
-        "2" => Some((
+        "2" | "error" => Some((
             AgentState::Error {
                 detail: Some("progress error".to_string()),
             },
-            "OSC 9;4 pane_pb_state=2 (error)".to_string(),
+            format!("OSC 9;4 pane_pb_state={pb} (error)"),
         )),
-        "3" => Some((
+        "3" | "indeterminate" => Some((
             AgentState::Working {
                 detail: Some("progress indeterminate".to_string()),
             },
-            "OSC 9;4 pane_pb_state=3 (indeterminate)".to_string(),
+            format!("OSC 9;4 pane_pb_state={pb} (indeterminate)"),
         )),
-        "4" => Some((
+        "4" | "paused" => Some((
             AgentState::Waiting {
                 kind: WaitKind::Input,
                 detail: Some("progress paused".to_string()),
             },
-            "OSC 9;4 pane_pb_state=4 (paused)".to_string(),
+            format!("OSC 9;4 pane_pb_state={pb} (paused)"),
         )),
-        // "0" means cleared/inactive progress bar; fall through to heuristics.
+        // "0" / "hidden" means cleared/inactive progress bar; fall through to heuristics.
         _ => None,
     }
 }

@@ -12,6 +12,7 @@ use crate::detector::parsers::strip_ansi_lines;
 use crate::hooks::{run_install_hooks, HookActionKind, HookAgent, InstallOptions};
 use crate::model::{DetectionResult, HostHealth, RawPane};
 use crate::supervisor::{probe_all_once, probe_hosts_once, probe_hosts_once_with_deep};
+use crate::update::{run_update_command, UpdateOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -106,6 +107,25 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Check GitHub Releases for a newer version of atm and optionally self-update.
+    Update {
+        /// Check for updates without downloading or modifying the installed binary.
+        #[arg(long)]
+        check: bool,
+
+        /// Install a specific release tag (for example: "v0.2.0").
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
+
+        /// Reinstall even when already up to date or installed via Homebrew.
+        #[arg(long)]
+        force: bool,
+
+        /// Output update status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -125,6 +145,10 @@ struct ListEntry<'a> {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
+    if let Some(Command::Init { force }) = cli.command {
+        return cmd_init(cli.config, force);
+    }
+
     let config = load_config(cli.config.as_deref())?;
 
     match cli.command {
@@ -141,7 +165,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Some(Command::Explain { host, pane_id }) => {
             cmd_explain(&config, &host, &pane_id, &cli.hosts).await
         }
-        Some(Command::Init { force }) => cmd_init(cli.config, force),
+        Some(Command::Init { .. }) => unreachable!("handled before config load"),
         Some(Command::InstallHooks {
             host,
             agents,
@@ -160,6 +184,20 @@ pub async fn run(cli: Cli) -> Result<()> {
         }) => {
             let effective_host = resolve_single_host_arg(host, &cli.hosts, "uninstall-hooks")?;
             cmd_install_hooks(&config, effective_host, agents, all, dry_run, true).await
+        }
+        Some(Command::Update {
+            check,
+            version,
+            force,
+            json,
+        }) => {
+            let opts = UpdateOptions {
+                check_only: check,
+                target_version: version,
+                force,
+                json,
+            };
+            run_update_command(&opts).await
         }
     }
 }
@@ -382,8 +420,8 @@ async fn cmd_explain(
         pane.pane_pb_state, pane.pane_last_output_time
     );
     println!(
-        "Hook options: @atm_agent={:?} @atm_state={:?} @atm_ts={:?} @atm_detail={:?} @atm_tokens={:?}",
-        pane.hook_agent, pane.hook_state, pane.hook_ts, pane.hook_detail, pane.hook_tokens
+        "Hook options: @atm_agent={:?} @atm_state={:?} @atm_ts={:?} @atm_detail={:?} @atm_tokens={:?} @atm_name={:?}",
+        pane.hook_agent, pane.hook_state, pane.hook_ts, pane.hook_detail, pane.hook_tokens, pane.custom_name
     );
     for meta in &pane.agent_metadata {
         println!(
@@ -612,5 +650,31 @@ mod tests {
             }
             other => panic!("expected UninstallHooks command, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cli_run_init_with_nonexistent_explicit_config_path_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("nested").join("config.toml");
+
+        let cli = Cli::try_parse_from(["atm", "--config", cfg_path.to_str().unwrap(), "init"])
+            .expect("parse init");
+        run(cli).await.expect("init should create missing config");
+        assert!(cfg_path.is_file());
+
+        let cli_no_force =
+            Cli::try_parse_from(["atm", "--config", cfg_path.to_str().unwrap(), "init"])
+                .expect("parse second init");
+        assert!(run(cli_no_force).await.is_err());
+
+        let cli_force = Cli::try_parse_from([
+            "atm",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "init",
+            "--force",
+        ])
+        .expect("parse force init");
+        run(cli_force).await.expect("init --force should overwrite");
     }
 }

@@ -27,4 +27,8 @@ impl AgentPlugin for AgyPlugin {
             display_name: "Antigravity (agy)",
         })
     }
+
+    fn hooks_emit_waiting(&self) -> bool {
+        false
+    }
 }

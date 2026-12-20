@@ -16,7 +16,11 @@ use crate::model::{
     WaitKind,
 };
 use crate::supervisor::HostInfo;
-use crate::ui::app::{AppState, DragState, FilterMode, InputMode, SoftWrapKind, TextPos};
+use crate::ui::app::{
+    AppState, DragState, FilterMode, FocusedPane, InputMode, PreviewSelection, SelectionMode,
+    SoftWrapKind,
+};
+use crate::ui::diff_view;
 use crate::ui::launch_modal::{GitChoice, LaunchStep};
 use crate::ui::table;
 use crate::ui::theme::{adapt_preview_colors, Theme};
@@ -54,49 +58,25 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         );
     }
 
-    let bottom_height = if state.mode == InputMode::Compose {
-        let inner_width = area.width.saturating_sub(2) as usize;
-        let wrapped = wrap_composer_lines(
-            &state.composer_lines,
-            inner_width,
-            state.composer_row,
-            state.composer_col,
-        );
-        let text_rows = wrapped.visual_lines.len().clamp(3, 7) as u16;
-        let attachment_rows = u16::from(!state.composer_attachments.is_empty());
-        let desired_outer = text_rows + attachment_rows + 2;
-        let max_composer_outer = area.height.saturating_sub(2 + 5).max(3);
-        desired_outer.min(max_composer_outer)
-    } else if state.mode == InputMode::QuickAction {
-        4.min(area.height.saturating_sub(5).max(3))
-    } else {
-        1
-    };
-
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
             Constraint::Min(3),
-            Constraint::Length(bottom_height),
+            Constraint::Length(1),
         ])
         .split(area);
 
     render_top_bar(frame, state, chunks[0], &theme);
-    render_main_split(frame, state, chunks[1], &theme);
-
-    match state.mode {
-        InputMode::Compose => render_composer(frame, state, chunks[2], &theme),
-        InputMode::QuickAction => render_quick_action_bar(frame, state, chunks[2], now, &theme),
-        InputMode::Browse | InputMode::Help | InputMode::Launch => {
-            render_bottom_bar(frame, state, chunks[2], now, &theme)
-        }
-    }
+    render_main_split(frame, state, chunks[1], now, &theme);
+    render_bottom_bar(frame, state, chunks[2], now, &theme);
 
     if state.mode == InputMode::Help {
         render_help_modal(frame, area, &theme);
     } else if state.mode == InputMode::Launch {
         render_launch_modal(frame, state, area, &theme);
+    } else if state.mode == InputMode::Rename {
+        render_rename_modal(frame, state, area, &theme);
     }
 }
 
@@ -135,10 +115,35 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(host_spans)).style(bg_style),
-        rows[0],
-    );
+    if let Some(tag) = state.available_update.as_deref() {
+        let badge_text = format!(" update {tag} (atm update) ");
+        let badge_w = (badge_text.width() as u16).min(rows[0].width / 2);
+        let line1_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(badge_w)])
+            .split(rows[0]);
+        frame.render_widget(
+            Paragraph::new(Line::from(host_spans)).style(bg_style),
+            line1_chunks[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                badge_text,
+                Style::default()
+                    .fg(theme.done)
+                    .bg(theme.header_bg)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .alignment(Alignment::Right)
+            .style(bg_style),
+            line1_chunks[1],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(host_spans)).style(bg_style),
+            rows[0],
+        );
+    }
 
     // Line 2: Attention counts + theme/filter/sort indicator.
     let counts = state.state_counts();
@@ -298,7 +303,13 @@ fn host_pill_spans(host: &HostInfo, theme: &Theme) -> Vec<Span<'static>> {
     }
 }
 
-fn render_main_split(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
+fn render_main_split(
+    frame: &mut Frame,
+    state: &mut AppState,
+    area: Rect,
+    now: Instant,
+    theme: &Theme,
+) {
     let min_left = 18.min(area.width / 2);
     let max_left = area.width.saturating_sub(20).max(min_left);
     let target = ((area.width as u32) * (state.split_percent as u32) / 100) as u16;
@@ -311,11 +322,58 @@ fn render_main_split(frame: &mut Frame, state: &mut AppState, area: Rect, theme:
 
     state.layout.main_area = area;
     state.layout.roster_area = split[0];
-    state.layout.preview_area = split[1];
     state.layout.split_divider_x = split[1].x;
 
     render_roster(frame, state, split[0], theme);
-    render_preview(frame, state, split[1], theme);
+
+    let work_area = split[1];
+    match state.mode {
+        InputMode::Compose => {
+            let inner_width = work_area.width.saturating_sub(2) as usize;
+            let wrapped = wrap_composer_lines(
+                &state.composer_lines,
+                inner_width,
+                state.composer_row,
+                state.composer_col,
+            );
+            let text_rows = wrapped.visual_lines.len().clamp(3, 7) as u16;
+            let attachment_rows = u16::from(!state.composer_attachments.is_empty());
+            let desired_outer = text_rows + attachment_rows + 2;
+            let max_composer_outer = work_area.height.saturating_sub(4).max(3);
+            let composer_h = desired_outer.min(max_composer_outer);
+
+            let right_split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(composer_h)])
+                .split(work_area);
+
+            state.layout.preview_area = right_split[0];
+            state.layout.composer_area = Some(right_split[1]);
+
+            render_preview(frame, state, right_split[0], theme);
+            render_composer(frame, state, right_split[1], theme);
+        }
+        InputMode::QuickAction => {
+            let desired_h = if work_area.width >= 96 { 4 } else { 5 };
+            let qa_h = desired_h.min(work_area.height.saturating_sub(4).max(3));
+
+            let right_split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(qa_h)])
+                .split(work_area);
+
+            state.layout.preview_area = right_split[0];
+            state.layout.composer_area = Some(right_split[1]);
+
+            render_preview(frame, state, right_split[0], theme);
+            render_quick_action_bar(frame, state, right_split[1], now, theme);
+        }
+        _ => {
+            state.layout.preview_area = work_area;
+            state.layout.composer_area = None;
+            render_preview(frame, state, work_area, theme);
+        }
+    }
 }
 
 fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
@@ -329,7 +387,7 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
 
     let border_color = if state.drag_state == DragState::ResizingSplit {
         theme.accent
-    } else if state.mode == InputMode::Browse {
+    } else if state.mode == InputMode::Browse && state.focus == FocusedPane::Roster {
         theme.border_focus
     } else {
         theme.border
@@ -478,12 +536,25 @@ fn build_roster_item<'a>(
 ) -> ListItem<'a> {
     let (badge, badge_color) = state_badge(&pane.state, theme);
     let marker = if selected { "▸ " } else { "  " };
-    let loc = format!(
-        "{} / {}:{}.{}",
-        pane.key.host, pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index
-    );
+    let prefix_width = marker.width() + badge.width() + 1;
+    let line1_budget = if inner_width == 0 {
+        48
+    } else {
+        inner_width.saturating_sub(prefix_width)
+    };
 
-    let line1 = Line::from(vec![
+    let session_title = extract_roster_session_title(pane);
+    let detail = format_state_detail(&pane.state, &pane.agent);
+    let cwd_base = {
+        let base = path_basename(&pane.raw.pane_current_path);
+        if base.is_empty() || base == "/" || base == "." {
+            pane.raw.session_name.clone()
+        } else {
+            base
+        }
+    };
+
+    let mut line1_spans = vec![
         Span::styled(
             marker,
             Style::default()
@@ -497,57 +568,124 @@ fn build_roster_item<'a>(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::styled(
-            format!("{:<8}", pane.agent.as_str()),
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(loc, Style::default().fg(theme.text)),
-    ]);
+    ];
 
-    let cwd_base = path_basename(&pane.raw.pane_current_path);
+    let is_alert = pane.state.is_waiting() || pane.state.is_error();
+    match (session_title, detail) {
+        (Some(title), Some(alert)) if is_alert && !alert.eq_ignore_ascii_case(&title) => {
+            let sep_w = 3; // " · "
+            if title.width() + sep_w + alert.width() <= line1_budget {
+                line1_spans.push(Span::styled(
+                    title,
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ));
+                line1_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                line1_spans.push(Span::styled(
+                    alert,
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else if line1_budget >= 20 {
+                let alert_budget = (line1_budget / 2).max(12).min(alert.width());
+                let title_budget = line1_budget.saturating_sub(sep_w + alert_budget);
+                if title_budget >= 6 {
+                    line1_spans.push(Span::styled(
+                        truncate_to_width(&title, title_budget),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    ));
+                    line1_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                    line1_spans.push(Span::styled(
+                        truncate_to_width(&alert, alert_budget),
+                        Style::default()
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    line1_spans.push(Span::styled(
+                        truncate_to_width(&alert, line1_budget),
+                        Style::default()
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+            } else {
+                line1_spans.push(Span::styled(
+                    truncate_to_width(&alert, line1_budget),
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+        (Some(title), _) => {
+            line1_spans.push(Span::styled(
+                truncate_to_width(&title, line1_budget),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ));
+        }
+        (None, Some(desc)) => {
+            let desc_color = if is_alert { badge_color } else { theme.text };
+            line1_spans.push(Span::styled(
+                truncate_to_width(&desc, line1_budget),
+                Style::default().fg(desc_color).add_modifier(Modifier::BOLD),
+            ));
+        }
+        (None, None) => {
+            line1_spans.push(Span::styled(
+                truncate_to_width(&cwd_base, line1_budget),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+
+    let agent_name = pane.agent.as_str().to_string();
+    let loc = format!(
+        "{} / {}:{}.{}",
+        pane.key.host, pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index
+    );
     let elapsed = format_elapsed(pane.state_since, now);
     let token_badge = pane
         .tokens
         .as_ref()
         .and_then(TokenUsage::format_compact_badge);
-    let detail = format_state_detail(&pane.state, &pane.agent);
+
+    // Line 2: agent · host / session:w.p · elapsed · ctx (truncating `loc` first if narrow so
+    // agent, elapsed time, and context badge stay visible).
+    let fixed_w = 4 + agent_name.width() + 3 + elapsed.width();
+    let badge_w = token_badge.as_ref().map(|b| 3 + b.width()).unwrap_or(0);
+    let include_badge =
+        token_badge.is_some() && (inner_width == 0 || fixed_w + badge_w <= inner_width);
+    let reserved_w = fixed_w + if include_badge { badge_w } else { 0 };
+    let loc_budget = if inner_width == 0 {
+        loc.width()
+    } else {
+        inner_width.saturating_sub(reserved_w + 3) // " · " before loc
+    };
 
     let mut line2_spans = vec![
         Span::raw("    "),
-        Span::styled(cwd_base.clone(), Style::default().fg(theme.muted)),
-        Span::styled(" · ", Style::default().fg(theme.muted)),
-        Span::styled(elapsed.clone(), Style::default().fg(theme.idle)),
+        Span::styled(agent_name, Style::default().fg(theme.muted)),
     ];
-    let mut used_width = 4 + cwd_base.width() + 3 + elapsed.width();
+    if loc_budget >= 6 {
+        line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+        line2_spans.push(Span::styled(
+            truncate_to_width(&loc, loc_budget),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+    line2_spans.push(Span::styled(elapsed, Style::default().fg(theme.idle)));
 
-    if let (Some(tokens), Some(badge_text)) = (pane.tokens.as_ref(), token_badge) {
-        let badge_style = token_context_style(tokens, theme);
-        let badge_w = 3 + badge_text.width();
-        if inner_width == 0 || used_width + badge_w <= inner_width {
+    if include_badge {
+        if let (Some(tokens), Some(badge_text)) = (pane.tokens.as_ref(), token_badge) {
+            let badge_style = token_context_style(tokens, theme);
             line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
             line2_spans.push(Span::styled(badge_text, badge_style));
-            used_width += badge_w;
         }
     }
 
-    if let Some(clean_detail) = detail {
-        let detail_prefix = 3;
-        let max_detail_width = if inner_width == 0 {
-            28
-        } else {
-            inner_width.saturating_sub(used_width + detail_prefix)
-        };
-        if max_detail_width >= 6 {
-            line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
-            line2_spans.push(Span::styled(
-                truncate_to_width(&clean_detail, max_detail_width),
-                Style::default().fg(badge_color),
-            ));
-        }
-    }
-
-    let item = ListItem::new(vec![line1, Line::from(line2_spans)]);
+    let item = ListItem::new(vec![Line::from(line1_spans), Line::from(line2_spans)]);
     if selected {
         item.style(Style::default().bg(theme.selected_bg))
     } else {
@@ -555,13 +693,148 @@ fn build_roster_item<'a>(
     }
 }
 
-fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
-    let selected = state.selected_pane().cloned();
-    let border_color = if state.drag_state == DragState::ResizingSplit {
-        theme.accent
+fn extract_roster_session_title(pane: &TrackedPane) -> Option<String> {
+    if let Some(custom) = pane
+        .raw
+        .custom_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(custom.to_string());
+    }
+
+    if let Some(meta_title) = pane
+        .raw
+        .metadata_for(&pane.agent)
+        .and_then(|m| m.title.as_deref())
+        .and_then(clean_session_title)
+    {
+        return Some(meta_title);
+    }
+
+    clean_pane_title(&pane.raw.pane_title, &pane.key.host, &pane.agent)
+}
+
+fn clean_session_title(raw: &str) -> Option<String> {
+    let mut s: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+
+    for prefix in [
+        "Antigravity CLI · ",
+        "Antigravity CLI - ",
+        "Antigravity · ",
+        "OpenCode | ",
+        "OpenCode · ",
+        "OC | ",
+        "OC · ",
+    ] {
+        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = s[prefix.len()..].trim().to_string();
+        }
+    }
+
+    // Strip leading status/spinner glyphs (e.g. Claude's `✳ ` or Braille spinners).
+    let trimmed = s.trim_start_matches(|c: char| {
+        matches!(
+            c,
+            '\u{2800}'
+                ..='\u{28FF}'
+                    | '✳'
+                    | '●'
+                    | '○'
+                    | '▸'
+                    | '▶'
+                    | '⚡'
+                    | '◆'
+                    | '◇'
+                    | '•'
+                    | '·'
+                    | ' '
+        )
+    });
+    let final_str = trimmed.trim();
+    if final_str.is_empty() {
+        None
     } else {
-        theme.border
-    };
+        Some(final_str.to_string())
+    }
+}
+
+fn clean_pane_title(raw: &str, host: &str, agent: &AgentKind) -> Option<String> {
+    let cleaned = clean_session_title(raw)?;
+    let lower = cleaned.to_ascii_lowercase();
+
+    if lower == host.to_ascii_lowercase()
+        || lower == agent.as_str().to_ascii_lowercase()
+        || lower == "localhost"
+        || lower.ends_with(".local")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home")
+        || cleaned.starts_with('/')
+        || cleaned.starts_with("~/")
+    {
+        return None;
+    }
+
+    // Skip standard shell window titles like `user@host:~/dir`.
+    if let Some((left, right)) = cleaned.split_once('@') {
+        if !left.contains(' ') && !left.is_empty() && right.contains(':') {
+            return None;
+        }
+    }
+
+    if matches!(
+        lower.as_str(),
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "tmux"
+            | "ssh"
+            | "node"
+            | "python"
+            | "python3"
+            | "claude"
+            | "claude code"
+            | "codex"
+            | "opencode"
+            | "pi"
+            | "hermes"
+            | "agy"
+            | "antigravity"
+            | "antigravity cli"
+    ) {
+        return None;
+    }
+
+    Some(cleaned)
+}
+
+fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
+    if state.diff_view.open {
+        diff_view::render_diff_preview(frame, state, area, theme);
+        return;
+    }
+    let selected = state.selected_pane().cloned();
+    let border_color =
+        if state.drag_state == DragState::ResizingSplit || state.mode == InputMode::Visual {
+            theme.accent
+        } else if state.focus == FocusedPane::Preview
+            && matches!(
+                state.mode,
+                InputMode::Browse | InputMode::Compose | InputMode::QuickAction
+            )
+        {
+            theme.border_focus
+        } else {
+            theme.border
+        };
 
     let Some(pane) = selected else {
         let mut block = Block::default()
@@ -597,17 +870,35 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
     };
     let (tier_tag, tier_color) = source_badge(pane.source, theme);
 
-    let raw_title = format!(
-        " {} | {}:{}.{} ({}) | {} | {} | {} ",
-        pane.key.host,
-        pane.raw.session_name,
-        pane.raw.window_index,
-        pane.raw.pane_index,
-        pane.raw.pane_id,
-        pane.agent,
-        compact_path(&pane.raw.pane_current_path),
-        state_desc,
+    let pane_loc = format!(
+        "{}:{}.{} ({})",
+        pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index, pane.raw.pane_id
     );
+    let raw_title = match pane
+        .raw
+        .custom_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => format!(
+            " {} | {} | {} | {} | {} | {} ",
+            pane.key.host,
+            custom,
+            pane_loc,
+            pane.agent,
+            compact_path(&pane.raw.pane_current_path),
+            state_desc,
+        ),
+        None => format!(
+            " {} | {} | {} | {} | {} ",
+            pane.key.host,
+            pane_loc,
+            pane.agent,
+            compact_path(&pane.raw.pane_current_path),
+            state_desc,
+        ),
+    };
     let source_width = tier_tag.width() + 4; // " [TAG] "
     let max_left_width = (area.width as usize).saturating_sub(2 + source_width);
     let title = if raw_title.width() > max_left_width && max_left_width > 1 {
@@ -647,19 +938,35 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         block = block.style(Style::default().bg(theme.preview_bg));
     }
 
+    let visual_mode = state.visual_mode();
     let has_selection = state.preview_selection.is_some_and(|s| s.is_non_empty());
+    let has_draft = state.mode != InputMode::Compose && state.has_draft_for_selected();
     let is_scrolled = state.preview_scroll.is_some();
-    let sel_badge = " [SELECTED - y to copy / Esc clear] ";
-    let scroll_badge = " [SCROLLED - press G / scroll down] ";
+    let sel_badge = match visual_mode {
+        Some(mode) => format!(
+            " [{} - arrows/hjkl move, y yank, Esc cancel] ",
+            mode.badge()
+        ),
+        None => " [SELECTED - y to copy / Esc clear] ".to_string(),
+    };
+    let scroll_badge = if has_draft {
+        " [DRAFT: i | SCROLLED: G] "
+    } else {
+        " [SCROLLED - press G / scroll down] "
+    };
 
     if has_selection
         && is_scrolled
         && (area.width.saturating_sub(2) as usize) < sel_badge.len() + scroll_badge.len()
     {
+        let short_sel = match visual_mode {
+            Some(mode) => format!(" [{}: y/Esc ", mode.badge()),
+            None => " [SELECTED: y/Esc ".to_string(),
+        };
         block = block.title_bottom(
             Line::from(vec![
                 Span::styled(
-                    " [SELECTED: y/Esc ",
+                    short_sel,
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -683,7 +990,14 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
                 .alignment(Alignment::Left),
             );
         } else if let Some(tokens) = pane.tokens.as_ref() {
-            let right_reserved = if is_scrolled { scroll_badge.len() } else { 0 };
+            let draft_badge = " [DRAFT - i resume] ";
+            let right_reserved = if is_scrolled {
+                scroll_badge.len()
+            } else if has_draft {
+                draft_badge.len()
+            } else {
+                0
+            };
             let avail_bottom =
                 (area.width.saturating_sub(2) as usize).saturating_sub(right_reserved);
             if let Some(token_line) = build_preview_token_footer(tokens, avail_bottom, theme) {
@@ -696,6 +1010,16 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
                 Line::from(Span::styled(
                     scroll_badge,
                     Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Right),
+            );
+        } else if has_draft {
+            block = block.title_bottom(
+                Line::from(Span::styled(
+                    " [DRAFT - i resume] ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .alignment(Alignment::Right),
             );
@@ -752,11 +1076,14 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
 
     if let Some(sel) = state.preview_selection {
         if sel.is_non_empty() {
-            let (start, end) = sel.normalized_range();
             let sel_style = Style::default()
                 .bg(theme.preview_sel_bg)
                 .fg(theme.preview_sel_fg);
-            apply_selection_highlight(&mut preview_text, start, end, sel_style);
+            let cursor_style = Style::default()
+                .bg(theme.accent)
+                .fg(theme.badge_fg)
+                .add_modifier(Modifier::BOLD);
+            apply_selection_highlight(&mut preview_text, sel, sel_style, cursor_style);
         }
     }
 
@@ -771,7 +1098,62 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
 
 fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant, theme: &Theme) {
     let bg = Style::default().bg(theme.header_bg).fg(theme.muted);
-    let hints = " j/k nav  Tab next  N/+ new  a act  i prompt  [/] split  w wrap  m mouse  c copy  f filter  s sort  t theme  ? help  q quit";
+    let (badge_label, badge_bg, hints) = match state.mode {
+        InputMode::Compose => (
+            " INSERT ",
+            theme.accent,
+            " Enter send  Alt+Enter newline  Ctrl+V paste/img  Esc navigate (keeps draft)  Ctrl+C discard",
+        ),
+        InputMode::Rename => (
+            " RENAME ",
+            theme.accent,
+            " Enter save (empty resets to auto)  Ctrl+U clear  Ctrl+W del word  Esc cancel",
+        ),
+        InputMode::QuickAction => (
+            " ACTION ",
+            theme.accent,
+            " Arrows/Tab/Space navigate  y/n/1-9/Enter confirm  e Esc  c Ctrl+C  Esc close",
+        ),
+        InputMode::Visual => {
+            let mode = state.visual_mode().unwrap_or(SelectionMode::Char);
+            let label = match mode {
+                SelectionMode::Char => " VISUAL ",
+                SelectionMode::Line => " V-LINE ",
+                SelectionMode::Block => " V-BLOCK ",
+            };
+            (
+                label,
+                theme.accent,
+                " hjkl/Arrows select  w/b word  0/$ line  Ctrl+u/d/b/f page  v/V/Ctrl+V mode  y yank  Esc cancel",
+            )
+        }
+        InputMode::Browse if state.diff_view.open => (
+            " DIFF ",
+            theme.accent,
+            " D live  b scope  S split  F files  (/) file  {/} hunk  j/k scroll  v select  r refresh  h agents  ? help",
+        ),
+        InputMode::Browse if state.focus == FocusedPane::Preview => (
+            " NORMAL ",
+            theme.border_focus,
+            " h agents  j/k scroll  Ctrl+b/f page  Ctrl+u/d half  gg/G top/bot  D diff  i insert  v select  a act  ? help",
+        ),
+        _ => (
+            " AGENTS ",
+            theme.muted,
+            " h/l pane  j/k nav  Tab next  N new  a act  i insert  [/] split  w wrap  f filter  s sort  t theme  ? help  q quit",
+        ),
+    };
+
+    let left_line = Line::from(vec![
+        Span::styled(
+            badge_label,
+            Style::default()
+                .bg(badge_bg)
+                .fg(theme.badge_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(hints, bg),
+    ]);
 
     if let Some((toast_msg, is_error)) = state.active_toast(now) {
         let toast_display = format!(" {toast_msg} ");
@@ -781,7 +1163,7 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             .constraints([Constraint::Min(0), Constraint::Length(toast_width)])
             .split(area);
 
-        frame.render_widget(Paragraph::new(hints).style(bg), chunks[0]);
+        frame.render_widget(Paragraph::new(left_line).style(bg), chunks[0]);
         let toast_style = if is_error {
             Style::default()
                 .bg(theme.err)
@@ -800,7 +1182,7 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             chunks[1],
         );
     } else {
-        frame.render_widget(Paragraph::new(hints).style(bg), area);
+        frame.render_widget(Paragraph::new(left_line).style(bg), area);
     }
 }
 
@@ -810,13 +1192,30 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect, theme: &Them
         .map(|p| format!("{}:{} ({})", p.key.host, p.key.pane_id, p.agent))
         .unwrap_or_else(|| "none".to_string());
 
-    let title = if state.composer_attachments.is_empty() {
-        format!(" Send prompt to {target_label} - Enter send, Alt+Enter nl, Ctrl+V paste/img, Esc ")
+    let full_title = if state.composer_attachments.is_empty() {
+        format!(
+            " Send prompt to {target_label} - Enter send, Alt+Enter nl, Ctrl+V paste/img, Esc nav "
+        )
     } else {
-        format!(" Send prompt to {target_label} - Enter send, Ctrl+V img, Ctrl+X drop img, Esc ")
+        format!(
+            " Send prompt to {target_label} - Enter send, Ctrl+V img, Ctrl+X drop img, Esc nav "
+        )
+    };
+    let max_title_width = area.width.saturating_sub(2) as usize;
+    let title = if full_title.width() <= max_title_width {
+        full_title
+    } else {
+        let compact = format!(" Send prompt to {target_label} - Enter/Esc ");
+        if compact.width() <= max_title_width {
+            compact
+        } else if max_title_width > 1 {
+            format!("{} ", truncate_to_width(&compact, max_title_width - 1))
+        } else {
+            compact
+        }
     };
 
-    let block = Block::default()
+    let mut block = Block::default()
         .title(Span::styled(
             title,
             Style::default()
@@ -825,6 +1224,18 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect, theme: &Them
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.accent));
+
+    if !state.composer_attachments.is_empty() {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                " Ctrl+X drop img ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -955,36 +1366,69 @@ fn render_quick_action_bar(
         );
     }
 
-    let lines = vec![
-        Line::from(vec![
-            key_span(" [Arrows / Tab / Shift+Tab / Space / Backspace]", theme),
-            Span::styled(
-                " Navigate & toggle (stays open)   ",
-                Style::default().fg(theme.text),
-            ),
-            key_span("[Enter]", theme),
-            Span::styled(
-                " Confirm",
-                Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            key_span(" [y]", theme),
-            Span::styled(" Yes   ", Style::default().fg(theme.text)),
-            key_span("[n]", theme),
-            Span::styled(" No   ", Style::default().fg(theme.text)),
-            key_span("[1-9]", theme),
-            Span::styled(" Choice   ", Style::default().fg(theme.text)),
-            key_span("[e]", theme),
-            Span::styled(" Send Esc   ", Style::default().fg(theme.text)),
-            key_span("[c]", theme),
-            Span::styled(" Ctrl+C   ", Style::default().fg(theme.err)),
-            key_span("[Esc / q]", theme),
-            Span::styled(" Close", Style::default().fg(theme.muted)),
-        ]),
-    ];
+    let lines = if area.width >= 96 {
+        vec![
+            Line::from(vec![
+                key_span(" [Arrows / Tab / Shift+Tab / Space / Backspace]", theme),
+                Span::styled(
+                    " Navigate & toggle (stays open)   ",
+                    Style::default().fg(theme.text),
+                ),
+                key_span("[Enter]", theme),
+                Span::styled(
+                    " Confirm",
+                    Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                key_span(" [y]", theme),
+                Span::styled(" Yes   ", Style::default().fg(theme.text)),
+                key_span("[n]", theme),
+                Span::styled(" No   ", Style::default().fg(theme.text)),
+                key_span("[1-9]", theme),
+                Span::styled(" Choice   ", Style::default().fg(theme.text)),
+                key_span("[e]", theme),
+                Span::styled(" Send Esc   ", Style::default().fg(theme.text)),
+                key_span("[c]", theme),
+                Span::styled(" Ctrl+C   ", Style::default().fg(theme.err)),
+                key_span("[Esc / q]", theme),
+                Span::styled(" Close", Style::default().fg(theme.muted)),
+            ]),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                key_span(" [Arrows/Tab/Space/BS]", theme),
+                Span::styled(
+                    " Navigate & toggle (stays open)",
+                    Style::default().fg(theme.text),
+                ),
+            ]),
+            Line::from(vec![
+                key_span(" [Enter]", theme),
+                Span::styled(
+                    " Confirm  ",
+                    Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
+                ),
+                key_span("[y]", theme),
+                Span::styled(" Yes ", Style::default().fg(theme.text)),
+                key_span("[n]", theme),
+                Span::styled(" No ", Style::default().fg(theme.text)),
+                key_span("[1-9]", theme),
+                Span::styled(" Pick ", Style::default().fg(theme.text)),
+                key_span("[e]", theme),
+                Span::styled(" Esc ", Style::default().fg(theme.text)),
+                key_span("[c]", theme),
+                Span::styled(" ^C ", Style::default().fg(theme.err)),
+                key_span("[Esc/q]", theme),
+                Span::styled(" Close", Style::default().fg(theme.muted)),
+            ]),
+        ]
+    };
 
-    let paragraph = Paragraph::new(lines).block(block);
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
 }
 
@@ -1009,17 +1453,26 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
         )),
         help_row(
+            "h / l / Enter",
+            "Switch focus between Agents pane and Working pane",
+            theme,
+        ),
+        help_row(
             "j / k / Up / Down",
-            "Move selection (acknowledges DONE pane)",
+            "Select agent (Agents) or scroll history (Working pane)",
             theme,
         ),
         help_row("Tab / n", "Jump to next pane needing attention", theme),
         help_row(
-            "J / K / PgDn / PgUp",
-            "Scroll live preview down / up",
+            "PgDn/Up Ctrl+f/b/d/u",
+            "Page / half-page scroll (gg / G top / bottom)",
             theme,
         ),
-        help_row("G", "Snap live preview back to bottom", theme),
+        help_row(
+            "D / b / S / F",
+            "Toggle Git Diff / scope (working/branch) / split / files",
+            theme,
+        ),
         help_row(
             "f / s / t / w / r",
             "Filter / sort / theme / toggle wrap / refresh",
@@ -1027,34 +1480,24 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         ),
         Line::from(""),
         Line::from(Span::styled(
-            "Mouse & Selection",
+            "Mouse & Visual Selection",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )),
         help_row(
-            "Click / Wheel",
-            "Select roster pane / scroll preview or roster",
+            "v / V / Ctrl+V + y",
+            "Visual char / line / block select in Working pane & yank",
             theme,
         ),
         help_row(
-            "Drag split / [ ]",
-            "Resize roster and preview split width",
+            "Click / Wheel / Drag",
+            "Focus pane / scroll / drag-copy text / resize split ([ ])",
             theme,
         ),
         help_row(
-            "Drag preview",
-            "Select & auto-copy text (y re-copy, Esc clear)",
-            theme,
-        ),
-        help_row(
-            "m",
-            "Toggle mouse capture on/off (native terminal select)",
-            theme,
-        ),
-        help_row(
-            "Ctrl+V / Cmd+V",
-            "Paste text or attach clipboard/file image (Ctrl+X drop)",
+            "m / Ctrl+V / Cmd+V",
+            "Toggle mouse capture / paste text or image (Ctrl+X drop)",
             theme,
         ),
         Line::from(""),
@@ -1077,10 +1520,14 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             "Open Prompt Composer (Enter/Ctrl+S, Alt+Enter newline)",
             theme,
         ),
-        help_row("g", "Jump local tmux client to selected local pane", theme),
         help_row(
-            "c",
-            "Copy pane locator / attach command to clipboard",
+            ", / R",
+            "Rename agent (@atm_name + tmux window; empty resets)",
+            theme,
+        ),
+        help_row(
+            "g / c",
+            "Jump to local tmux pane / copy pane locator",
             theme,
         ),
         help_row("? / q / Ctrl+C", "Toggle help / quit cleanly", theme),
@@ -1112,6 +1559,122 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         .block(block)
         .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, popup);
+}
+
+fn render_rename_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let popup = centered_rect(72, 7, area);
+    frame.render_widget(Clear, popup);
+
+    let target = state
+        .modal_target_pane()
+        .map(|p| {
+            format!(
+                "{} / {}:{}.{} ({})",
+                p.key.host, p.raw.session_name, p.raw.window_index, p.raw.pane_index, p.agent
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+
+    let title_budget = popup.width.saturating_sub(2) as usize;
+    let raw_title = format!(" Rename Agent -> {target} ");
+    let title = if raw_title.width() > title_budget && title_budget > 1 {
+        format!("{} ", truncate_to_width(&raw_title, title_budget - 1))
+    } else {
+        raw_title
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width < 4 || inner.height < 3 {
+        return;
+    }
+
+    let prompt_prefix = " > ";
+    let avail = (inner.width as usize).saturating_sub(prompt_prefix.width() + 1);
+    let chars: Vec<char> = state.rename_input.chars().collect();
+    let cursor_idx = state.rename_cursor.min(chars.len());
+
+    let mut start_idx = 0usize;
+    let prefix_width: usize = chars[..cursor_idx]
+        .iter()
+        .map(|&c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum();
+    if prefix_width > avail {
+        let mut skipped = 0usize;
+        while start_idx < cursor_idx && prefix_width.saturating_sub(skipped) > avail {
+            skipped += UnicodeWidthChar::width(chars[start_idx]).unwrap_or(0);
+            start_idx += 1;
+        }
+    }
+
+    let mut visible = String::new();
+    let mut used_w = 0usize;
+    let mut cursor_x_offset = 0usize;
+    for (idx, &ch) in chars.iter().enumerate().skip(start_idx) {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used_w + w > avail + 1 {
+            break;
+        }
+        if idx < cursor_idx {
+            cursor_x_offset += w;
+        }
+        visible.push(ch);
+        used_w += w;
+    }
+
+    let mut rows = vec![
+        Line::from(Span::styled(
+            " Sets @atm_name and renames tmux window (leave empty to reset):",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                prompt_prefix,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                visible,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if inner.height >= 5 {
+        rows.push(Line::from(""));
+        rows.push(Line::from(vec![
+            key_span(" [Enter]", theme),
+            Span::styled(" Save   ", Style::default().fg(theme.done)),
+            key_span("[Ctrl+U]", theme),
+            Span::styled(" Clear   ", Style::default().fg(theme.text)),
+            key_span("[Ctrl+W]", theme),
+            Span::styled(" Del word   ", Style::default().fg(theme.text)),
+            key_span("[Esc]", theme),
+            Span::styled(" Cancel", Style::default().fg(theme.muted)),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(rows), inner);
+
+    let cursor_x = (inner.x + prompt_prefix.width() as u16 + cursor_x_offset as u16)
+        .min(inner.right().saturating_sub(1));
+    let cursor_y = inner.y + 2;
+    if cursor_y < inner.bottom() {
+        frame.set_cursor_position((cursor_x, cursor_y));
+    }
 }
 
 fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
@@ -1364,9 +1927,15 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                 if info.is_protected_branch {
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "Warning: '{branch}' is a main/develop branch. Creating a worktree or feature branch is recommended."
+                            "Warning: '{branch}' is a protected branch. Creating a worktree or feature branch is recommended."
                         ),
                         Style::default().fg(theme.wait),
+                    )));
+                }
+                if info.is_dirty {
+                    lines.push(Line::from(Span::styled(
+                        "Note: uncommitted changes detected; a sibling worktree starts clean from HEAD.",
+                        Style::default().fg(theme.muted),
                     )));
                 }
                 lines.push(Line::from(""));
@@ -1965,7 +2534,7 @@ fn prepare_line(logical_line: Line<'static>) -> PreparedLine {
 }
 
 fn detect_bullet_hanging_indent(leading_spaces: usize, trimmed: &str) -> Option<usize> {
-    for marker in ["- ", "* ", "• ", "◦ ", "▪ ", "❯ ", "> "] {
+    for marker in ["- ", "* ", "+ ", "• ", "◦ ", "▪ ", "– ", "❯ ", "> "] {
         if let Some(rest) = trimmed.strip_prefix(marker) {
             if !rest.is_empty() {
                 return Some(leading_spaces + marker.width());
@@ -2000,7 +2569,7 @@ fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<Prep
         let mut active = slots[i].take().expect("slot exists");
         let base_eligible = !active.is_blank
             && !active.is_horizontal_rule
-            && active.leading_spaces <= 12
+            && active.leading_spaces <= 16
             && is_reflowable_prose_start(&active);
 
         if !base_eligible {
@@ -2009,12 +2578,29 @@ fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<Prep
             continue;
         }
 
-        let expected_indent = active
-            .bullet_hanging_indent
-            .unwrap_or(active.leading_spaces);
+        let (expected_indent, is_hanging_bullet) = match active.bullet_hanging_indent {
+            Some(hanging) => match slots.get(i + 1).and_then(|s| s.as_ref()) {
+                Some(next)
+                    if next.leading_spaces == hanging && is_reflowable_continuation(next) =>
+                {
+                    (hanging, true)
+                }
+                Some(next)
+                    if next.leading_spaces == active.leading_spaces
+                        && is_reflowable_continuation(next)
+                        && (!ends_with_sentence_punct(&active)
+                            || active.visual_width > max_width
+                            || active.visual_width + 1 + first_word_width(next) > max_width) =>
+                {
+                    (active.leading_spaces, false)
+                }
+                _ => (hanging, true),
+            },
+            None => (active.leading_spaces, false),
+        };
 
         // Start reflowing only when this paragraph actually overflows `max_width`
-        // (this line exceeds `max_width`, the next continuation exceeds `max_width`,
+        // (this line exceeds `max_width`, a continuation line overflows `max_width`,
         // or this line broke early before a long first word on the next line).
         let can_start = if active.visual_width > max_width {
             true
@@ -2022,7 +2608,17 @@ fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<Prep
             next.leading_spaces == expected_indent
                 && is_reflowable_continuation(next)
                 && (next.visual_width > max_width
-                    || active.visual_width + 1 + first_word_width(next) > max_width)
+                    || active.visual_width + 1 + first_word_width(next) > max_width
+                    || (is_hanging_bullet
+                        && slots[i + 1..]
+                            .iter()
+                            .take_while(|slot| {
+                                slot.as_ref().is_some_and(|l| {
+                                    l.leading_spaces == expected_indent
+                                        && is_reflowable_continuation(l)
+                                })
+                            })
+                            .any(|slot| slot.as_ref().is_some_and(|l| l.visual_width > max_width))))
         } else {
             false
         };
@@ -2074,18 +2670,25 @@ fn reflow_prepared_lines(lines: Vec<PreparedLine>, max_width: usize) -> Vec<Prep
                 break;
             }
 
-            // Decide whether `next` could have wrapped onto `slots[j]` (the
-            // following line) in the source pane: either `next` plus the
-            // following line's first word approaches `source_wrap_width`, or
-            // `next` clearly ended mid-sentence into a lowercase continuation.
+            // Decide whether `next` continues onto `slots[j]`:
+            // - For hanging-indented bullet items (`leading_spaces == bullet_hanging_indent >
+            //   base_indent`), every consecutive continuation line at that deeper indent belongs
+            //   to the same bullet item (even across sentence boundaries or early wraps before
+            //   long tokens).
+            // - For flush-aligned bullets and plain prose, require either a line-fill threshold
+            //   or a mid-sentence continuation cue so distinct paragraphs stay separated.
             let should_continue = match slots.get(j).and_then(|s| s.as_ref()) {
                 Some(following)
                     if following.leading_spaces == expected_indent
                         && is_reflowable_continuation(following) =>
                 {
-                    let combined = next_width + 1 + first_word_width(following);
-                    combined * 100 >= source_wrap_width * 80
-                        || (!next_ends_sentence && starts_with_lowercase(following))
+                    if is_hanging_bullet {
+                        true
+                    } else {
+                        let combined = next_width + 1 + first_word_width(following);
+                        combined * 100 >= source_wrap_width * 65
+                            || (!next_ends_sentence && starts_with_continuation_char(following))
+                    }
                 }
                 _ => false,
             };
@@ -2115,12 +2718,16 @@ fn ends_with_sentence_punct(line: &PreparedLine) -> bool {
     )
 }
 
-fn starts_with_lowercase(line: &PreparedLine) -> bool {
+fn starts_with_continuation_char(line: &PreparedLine) -> bool {
     line.plain
         .trim_start_matches(' ')
         .chars()
         .next()
-        .is_some_and(|c| c.is_lowercase())
+        .is_some_and(|c| {
+            c.is_lowercase()
+                || matches!(c, '`' | '(' | '[' | '"' | '\'' | '/' | '.' | '-' | '~')
+                || c.is_ascii_digit()
+        })
 }
 
 fn is_reflowable_prose_start(line: &PreparedLine) -> bool {
@@ -2786,33 +3393,82 @@ fn parse_ansi_preview(raw_ansi: &str) -> Text<'static> {
     }
 }
 
-fn apply_selection_highlight(
+pub(crate) fn apply_selection_highlight(
     text: &mut Text<'static>,
-    start: TextPos,
-    end: TextPos,
+    sel: PreviewSelection,
     sel_style: Style,
+    cursor_style: Style,
 ) {
-    if text.lines.is_empty() || start.line >= text.lines.len() {
+    if text.lines.is_empty() {
         return;
     }
-    let last_line = end.line.min(text.lines.len() - 1);
-    for (line_idx, line) in text
-        .lines
-        .iter_mut()
-        .enumerate()
-        .take(last_line + 1)
-        .skip(start.line)
-    {
-        let (col_start, col_end_inclusive) = if start.line == end.line {
-            (start.col, Some(end.col))
-        } else if line_idx == start.line {
-            (start.col, None)
-        } else if line_idx == end.line {
-            (0, Some(end.col))
-        } else {
-            (0, None)
-        };
-        highlight_line_columns(line, col_start, col_end_inclusive, sel_style);
+
+    match sel.mode {
+        SelectionMode::Char => {
+            let (start, end) = sel.normalized_range();
+            if start.line >= text.lines.len() {
+                return;
+            }
+            let last_line = end.line.min(text.lines.len() - 1);
+            for (line_idx, line) in text
+                .lines
+                .iter_mut()
+                .enumerate()
+                .take(last_line + 1)
+                .skip(start.line)
+            {
+                let (col_start, col_end_inclusive) = if start.line == end.line {
+                    (start.col, Some(end.col))
+                } else if line_idx == start.line {
+                    (start.col, None)
+                } else if line_idx == end.line {
+                    (0, Some(end.col))
+                } else {
+                    (0, None)
+                };
+                highlight_line_columns(line, col_start, col_end_inclusive, sel_style, false);
+            }
+        }
+        SelectionMode::Line => {
+            let start_line = sel.anchor.line.min(sel.cursor.line);
+            if start_line >= text.lines.len() {
+                return;
+            }
+            let last_line = sel
+                .anchor
+                .line
+                .max(sel.cursor.line)
+                .min(text.lines.len() - 1);
+            for line in text.lines.iter_mut().take(last_line + 1).skip(start_line) {
+                highlight_line_columns(line, 0, None, sel_style, true);
+            }
+        }
+        SelectionMode::Block => {
+            let start_line = sel.anchor.line.min(sel.cursor.line);
+            if start_line >= text.lines.len() {
+                return;
+            }
+            let last_line = sel
+                .anchor
+                .line
+                .max(sel.cursor.line)
+                .min(text.lines.len() - 1);
+            let col_start = sel.anchor.col.min(sel.cursor.col);
+            let col_end = sel.anchor.col.max(sel.cursor.col);
+            for line in text.lines.iter_mut().take(last_line + 1).skip(start_line) {
+                highlight_line_columns(line, col_start, Some(col_end), sel_style, true);
+            }
+        }
+    }
+
+    if sel.keyboard && sel.active && sel.cursor.line < text.lines.len() {
+        highlight_line_columns(
+            &mut text.lines[sel.cursor.line],
+            sel.cursor.col,
+            Some(sel.cursor.col),
+            cursor_style,
+            true,
+        );
     }
 }
 
@@ -2821,9 +3477,10 @@ fn highlight_line_columns(
     col_start: usize,
     col_end_inclusive: Option<usize>,
     sel_style: Style,
+    pad_to_end: bool,
 ) {
     let old_spans = std::mem::take(&mut line.spans);
-    let mut new_spans: Vec<Span<'static>> = Vec::with_capacity(old_spans.len() + 2);
+    let mut new_spans: Vec<Span<'static>> = Vec::with_capacity(old_spans.len() + 3);
     let mut cur_col = 0usize;
     let mut last_selected = false;
 
@@ -2863,6 +3520,22 @@ fn highlight_line_columns(
                 orig_style
             };
             new_spans.push(Span::styled(buf, style));
+        }
+    }
+
+    if pad_to_end {
+        let target_end = match col_end_inclusive {
+            Some(end_col) => end_col + 1,
+            None => cur_col.max(col_start + 1),
+        };
+        if cur_col < target_end {
+            if col_start > cur_col {
+                new_spans.push(Span::raw(" ".repeat(col_start - cur_col)));
+                cur_col = col_start;
+            }
+            if target_end > cur_col {
+                new_spans.push(Span::styled(" ".repeat(target_end - cur_col), sel_style));
+            }
         }
     }
 

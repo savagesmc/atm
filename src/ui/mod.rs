@@ -1,4 +1,5 @@
 pub mod app;
+pub mod diff_view;
 pub mod keymap;
 pub mod launch_modal;
 pub mod mouse;
@@ -29,11 +30,12 @@ use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
     copy_to_clipboard, format_pane_locator, jump_to_local_pane, osc52_clipboard_sequence,
-    read_clipboard_content, send_prompt_with_attachments, send_quick_key,
-    try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
+    read_clipboard_content, rename_agent_pane, sanitize_agent_name, send_prompt_with_attachments,
+    send_quick_key, try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
     MAX_COMPOSER_ATTACHMENTS,
 };
 use crate::config::{log_path, Config, CustomAgentConfig};
+use crate::git_diff::{fetch_git_diff, DiffLayout, GitDiffReport};
 use crate::launch::{
     execute_launch, inspect_dir_for_launch, inspect_host_for_launch, list_subdirs_for_launch,
     resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo, DirListing, HostLaunchInfo,
@@ -43,9 +45,10 @@ use crate::model::{PaneKey, TrackedPane};
 use crate::state::{Notifier, TerminalAlert};
 use crate::supervisor::{Supervisor, SupervisorHandle};
 use crate::ui::app::{AppState, DragState, InputMode};
-use crate::ui::keymap::{map_key_event, UiCommand};
+use crate::ui::keymap::{map_key_event_for_context, UiCommand};
 use crate::ui::launch_modal::LaunchTransition;
 use crate::ui::mouse::{map_mouse_event, MouseAction};
+use crate::update::check_for_update_tui;
 
 const UI_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -60,6 +63,12 @@ struct ActionFeedback {
 struct ClipboardReadOutcome {
     open_composer_if_browse: bool,
     result: Result<ClipboardContent, String>,
+}
+
+struct DiffAsyncOutcome {
+    generation: u64,
+    pane_key: PaneKey,
+    result: Result<GitDiffReport, String>,
 }
 
 enum LaunchAsyncOutcome {
@@ -221,6 +230,16 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionFeedback>();
     let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<ClipboardReadOutcome>();
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<LaunchAsyncOutcome>();
+    let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<DiffAsyncOutcome>();
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
+    if config.check_for_updates {
+        let tx = update_tx.clone();
+        tokio::spawn(async move {
+            if let Some(tag) = check_for_update_tui().await {
+                let _ = tx.send(tag);
+            }
+        });
+    }
     let mut ui_tick = tokio::time::interval(UI_TICK_INTERVAL);
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -259,7 +278,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                 };
                 match ev {
                     Event::Key(key) => {
-                        let cmd = map_key_event(app.mode, key);
+                        let cmd = map_key_event_for_context(app.mode, app.focus, key);
                         if handle_command(
                             cmd,
                             &mut app,
@@ -269,10 +288,12 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                             &action_tx,
                             &paste_tx,
                             &launch_tx,
+                            &diff_tx,
                         ) {
                             break;
                         }
                         supervisor.set_selected_pane(app.selected_key.clone());
+                        maybe_refresh_diff_for_selected(&mut app, &supervisor, &diff_tx);
                         needs_redraw = true;
                     }
                     Event::Mouse(mouse) => {
@@ -294,6 +315,9 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                             }
                         }
                         supervisor.set_selected_pane(app.selected_key.clone());
+                        if maybe_refresh_diff_for_selected(&mut app, &supervisor, &diff_tx) {
+                            needs_redraw = true;
+                        }
                     }
                     Event::Paste(text) => match app.mode {
                         InputMode::Compose => {
@@ -323,7 +347,13 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 }
                             }
                         }
-                        InputMode::QuickAction | InputMode::Help => {}
+                        InputMode::Rename => {
+                            if !text.is_empty() {
+                                app.rename_insert_str(&text);
+                                needs_redraw = true;
+                            }
+                        }
+                        InputMode::Visual | InputMode::QuickAction | InputMode::Help => {}
                     },
                     Event::Resize(_, _) => {
                         app.resize_sync_not_before =
@@ -465,6 +495,23 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                     }
                 }
             }
+            maybe_diff = diff_rx.recv() => {
+                if let Some(outcome) = maybe_diff {
+                    if app.diff_view.apply_result(
+                        outcome.generation,
+                        &outcome.pane_key,
+                        outcome.result,
+                    ) {
+                        needs_redraw = true;
+                    }
+                }
+            }
+            maybe_update = update_rx.recv() => {
+                if let Some(tag) = maybe_update {
+                    app.available_update = Some(tag);
+                    needs_redraw = true;
+                }
+            }
             _ = ui_tick.tick() => {
                 needs_redraw = true;
             }
@@ -488,10 +535,23 @@ fn handle_command(
     action_tx: &mpsc::UnboundedSender<ActionFeedback>,
     paste_tx: &mpsc::UnboundedSender<ClipboardReadOutcome>,
     launch_tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
+    diff_tx: &mpsc::UnboundedSender<DiffAsyncOutcome>,
 ) -> bool {
+    if !matches!(cmd, UiCommand::PreviewChordG | UiCommand::VisualChordG) {
+        app.pending_g_chord = false;
+    }
+
     match cmd {
         UiCommand::None => false,
         UiCommand::Quit => true,
+        UiCommand::FocusRoster => {
+            app.focus_roster();
+            false
+        }
+        UiCommand::FocusPreview => {
+            app.focus_preview();
+            false
+        }
         UiCommand::SelectNext => {
             if let Some(key) = app.select_next() {
                 if let Some(ack_key) = app.unacked_done_key(&key) {
@@ -526,14 +586,194 @@ fn handle_command(
             app.scroll_preview_down(n);
             false
         }
+        UiCommand::ScrollPreviewPageUp => {
+            let step = app.preview_page_step();
+            app.scroll_preview_up(step);
+            false
+        }
+        UiCommand::ScrollPreviewPageDown => {
+            let step = app.preview_page_step();
+            app.scroll_preview_down(step);
+            false
+        }
+        UiCommand::ScrollPreviewHalfPageUp => {
+            let step = app.preview_half_page_step();
+            app.scroll_preview_up(step);
+            false
+        }
+        UiCommand::ScrollPreviewHalfPageDown => {
+            let step = app.preview_half_page_step();
+            app.scroll_preview_down(step);
+            false
+        }
+        UiCommand::SnapPreviewTop => {
+            app.snap_preview_top();
+            false
+        }
         UiCommand::SnapPreviewBottom => {
             app.snap_preview_bottom();
+            false
+        }
+        UiCommand::PreviewChordG => {
+            if app.pending_g_chord {
+                app.pending_g_chord = false;
+                app.snap_preview_top();
+            } else {
+                app.pending_g_chord = true;
+            }
+            false
+        }
+        UiCommand::PreviewEscape => {
+            if app.preview_selection.is_some() {
+                app.clear_preview_selection();
+            } else if app.diff_view.open {
+                app.close_diff_view();
+            } else {
+                app.focus_roster();
+            }
+            false
+        }
+        UiCommand::ToggleDiffView => {
+            if app.selected_pane().is_none() && !app.diff_view.open {
+                app.set_toast("No pane selected", true, Instant::now());
+                return false;
+            }
+            if app.toggle_diff_view() {
+                trigger_diff_fetch(app, supervisor, diff_tx);
+            }
+            false
+        }
+        UiCommand::ToggleDiffScope => {
+            if !app.diff_view.open {
+                return false;
+            }
+            let scope = app.toggle_diff_scope();
+            app.set_toast(
+                format!("Diff scope: {}", scope.label()),
+                false,
+                Instant::now(),
+            );
+            trigger_diff_fetch(app, supervisor, diff_tx);
+            false
+        }
+        UiCommand::ToggleDiffLayout => {
+            if !app.diff_view.open {
+                return false;
+            }
+            let layout = app.toggle_diff_layout();
+            let msg = if layout == DiffLayout::SideBySide
+                && app.layout.preview_area.width.saturating_sub(2) < 76
+            {
+                "Split diff selected (widen pane >= 76 cols for side-by-side)"
+            } else {
+                match layout {
+                    DiffLayout::Unified => "Diff layout: Unified",
+                    DiffLayout::SideBySide => "Diff layout: Side-by-Side",
+                }
+            };
+            app.set_toast(msg, false, Instant::now());
+            false
+        }
+        UiCommand::ToggleDiffFileSummary => {
+            if !app.diff_view.open {
+                return false;
+            }
+            let visible = app.toggle_diff_file_summary();
+            let msg = if visible {
+                "Changed-files summary shown"
+            } else {
+                "Changed-files summary hidden"
+            };
+            app.set_toast(msg, false, Instant::now());
+            false
+        }
+        UiCommand::DiffNextFile => {
+            if app.diff_view.open {
+                app.diff_jump_next_file();
+            }
+            false
+        }
+        UiCommand::DiffPrevFile => {
+            if app.diff_view.open {
+                app.diff_jump_prev_file();
+            }
+            false
+        }
+        UiCommand::DiffNextHunk => {
+            if app.diff_view.open {
+                app.diff_jump_next_hunk();
+            }
+            false
+        }
+        UiCommand::DiffPrevHunk => {
+            if app.diff_view.open {
+                app.diff_jump_prev_hunk();
+            }
             false
         }
         UiCommand::EnterCompose => {
             if !app.enter_compose() {
                 app.set_toast("No pane selected", true, Instant::now());
             }
+            false
+        }
+        UiCommand::ExitCompose => {
+            app.exit_compose_preserve_draft();
+            false
+        }
+        UiCommand::EnterRename => {
+            if !app.enter_rename() {
+                app.set_toast("No pane selected", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::RenameChar(ch) => {
+            app.rename_insert_char(ch);
+            false
+        }
+        UiCommand::RenameBackspace => {
+            app.rename_backspace();
+            false
+        }
+        UiCommand::RenameDelete => {
+            app.rename_delete();
+            false
+        }
+        UiCommand::RenameLeft => {
+            app.rename_move_left();
+            false
+        }
+        UiCommand::RenameRight => {
+            app.rename_move_right();
+            false
+        }
+        UiCommand::RenameHome => {
+            app.rename_move_home();
+            false
+        }
+        UiCommand::RenameEnd => {
+            app.rename_move_end();
+            false
+        }
+        UiCommand::RenameClear => {
+            app.rename_clear();
+            false
+        }
+        UiCommand::RenameDeleteWord => {
+            app.rename_delete_word();
+            false
+        }
+        UiCommand::RenameSubmit => {
+            let Some(pane) = app.modal_target_pane().cloned() else {
+                app.cancel_modal();
+                app.set_toast("Target pane closed; rename cancelled", true, Instant::now());
+                return false;
+            };
+            let sanitized = sanitize_agent_name(&app.rename_input);
+            let optimistic = (!sanitized.is_empty()).then_some(sanitized.clone());
+            app.apply_optimistic_rename(&pane.key, optimistic);
+            app.cancel_modal();
+            spawn_rename_agent(pane, sanitized, supervisor, action_tx.clone());
             false
         }
         UiCommand::EnterQuickAction => {
@@ -586,6 +826,9 @@ fn handle_command(
             app.last_synced_pane_size = None;
             app.resize_sync_not_before = None;
             supervisor.refresh_now();
+            if app.diff_view.open {
+                trigger_diff_fetch(app, supervisor, diff_tx);
+            }
             app.set_toast("Refreshing all hosts...", false, Instant::now());
             false
         }
@@ -660,6 +903,95 @@ fn handle_command(
         }
         UiCommand::ClearPreviewSelection => {
             app.clear_preview_selection();
+            false
+        }
+        UiCommand::EnterVisual(sel_mode) => {
+            if !app.enter_visual(sel_mode) {
+                app.set_toast("No preview content to select", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::ToggleVisualMode(sel_mode) => {
+            app.toggle_visual_mode(sel_mode);
+            false
+        }
+        UiCommand::ExitVisual => {
+            app.exit_visual();
+            false
+        }
+        UiCommand::VisualMoveLeft => {
+            app.visual_move_left();
+            false
+        }
+        UiCommand::VisualMoveRight => {
+            app.visual_move_right();
+            false
+        }
+        UiCommand::VisualMoveUp => {
+            app.visual_move_up(1);
+            false
+        }
+        UiCommand::VisualMoveDown => {
+            app.visual_move_down(1);
+            false
+        }
+        UiCommand::VisualLineStart => {
+            app.visual_line_start();
+            false
+        }
+        UiCommand::VisualLineEnd => {
+            app.visual_line_end();
+            false
+        }
+        UiCommand::VisualWordNext => {
+            app.visual_word_next();
+            false
+        }
+        UiCommand::VisualWordPrev => {
+            app.visual_word_prev();
+            false
+        }
+        UiCommand::VisualPageUp => {
+            let step = app.preview_page_step() as usize;
+            app.visual_move_up(step);
+            false
+        }
+        UiCommand::VisualPageDown => {
+            let step = app.preview_page_step() as usize;
+            app.visual_move_down(step);
+            false
+        }
+        UiCommand::VisualHalfPageUp => {
+            let step = app.preview_half_page_step() as usize;
+            app.visual_move_up(step);
+            false
+        }
+        UiCommand::VisualHalfPageDown => {
+            let step = app.preview_half_page_step() as usize;
+            app.visual_move_down(step);
+            false
+        }
+        UiCommand::VisualChordG => {
+            if app.pending_g_chord {
+                app.pending_g_chord = false;
+                app.visual_jump_top();
+            } else {
+                app.pending_g_chord = true;
+            }
+            false
+        }
+        UiCommand::VisualBottom => {
+            app.visual_jump_bottom();
+            false
+        }
+        UiCommand::VisualYank => {
+            if let Some(text) = app.selected_preview_text() {
+                app.exit_visual();
+                spawn_copy_selection(text, action_tx.clone());
+            } else {
+                app.exit_visual();
+                app.set_toast("Nothing selected", true, Instant::now());
+            }
             false
         }
         UiCommand::SendQuickKey(quick_key) => {
@@ -1263,6 +1595,52 @@ fn handle_pasted_text_in_browse(app: &mut AppState, text: &str) {
     }
 }
 
+fn spawn_rename_agent(
+    pane: TrackedPane,
+    new_name: String,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<ActionFeedback>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = tx.send(ActionFeedback {
+            message: format!("No transport available for host '{}'", pane.key.host),
+            is_error: true,
+            trigger_refresh: false,
+            terminal_alert: None,
+        });
+        return;
+    };
+
+    tokio::spawn(async move {
+        match rename_agent_pane(transport.as_ref(), &pane.key.pane_id, &new_name).await {
+            Ok(Some(name)) => {
+                let _ = tx.send(ActionFeedback {
+                    message: format!("Renamed {} to \"{name}\"", pane.key),
+                    is_error: false,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+            Ok(None) => {
+                let _ = tx.send(ActionFeedback {
+                    message: format!("Reset custom name for {}", pane.key),
+                    is_error: false,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(ActionFeedback {
+                    message: format!("Rename failed: {err}"),
+                    is_error: true,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+        }
+    });
+}
+
 fn spawn_clipboard_paste(
     paste_tx: mpsc::UnboundedSender<ClipboardReadOutcome>,
     open_composer_if_browse: bool,
@@ -1273,6 +1651,64 @@ fn spawn_clipboard_paste(
             .map_err(|err| format!("Paste failed: {err}"));
         let _ = paste_tx.send(ClipboardReadOutcome {
             open_composer_if_browse,
+            result,
+        });
+    });
+}
+
+fn maybe_refresh_diff_for_selected(
+    app: &mut AppState,
+    supervisor: &SupervisorHandle,
+    diff_tx: &mpsc::UnboundedSender<DiffAsyncOutcome>,
+) -> bool {
+    if !app.diff_view.open {
+        return false;
+    }
+    if app.selected_key != app.diff_view.target_pane {
+        app.diff_view.report = None;
+        app.preview_scroll = Some(0);
+        trigger_diff_fetch(app, supervisor, diff_tx);
+        return true;
+    }
+    false
+}
+
+fn trigger_diff_fetch(
+    app: &mut AppState,
+    supervisor: &SupervisorHandle,
+    diff_tx: &mpsc::UnboundedSender<DiffAsyncOutcome>,
+) {
+    let Some(pane) = app.selected_pane().cloned() else {
+        app.diff_view.loading = false;
+        app.diff_view.target_pane = None;
+        app.diff_view.report = None;
+        return;
+    };
+    let pane_key = pane.key.clone();
+    let cwd = pane.raw.pane_current_path.clone();
+    let scope = app.diff_view.scope;
+    let generation = app.diff_view.begin_fetch(pane_key.clone());
+
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        app.diff_view.apply_result(
+            generation,
+            &pane_key,
+            Err(format!(
+                "No transport available for host '{}'",
+                pane.key.host
+            )),
+        );
+        return;
+    };
+
+    let tx = diff_tx.clone();
+    tokio::spawn(async move {
+        let result = fetch_git_diff(transport.as_ref(), &cwd, scope)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(DiffAsyncOutcome {
+            generation,
+            pane_key,
             result,
         });
     });

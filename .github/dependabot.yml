@@ -2,16 +2,11 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directory: "/"
+    target-branch: "staging"
     schedule:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
-    ignore:
-      # Tracked together in #6 (ratatui 0.30 + ansi-to-tui 8 + MSRV 1.85+).
-      - dependency-name: "ansi-to-tui"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "ratatui"
-        update-types: ["version-update:semver-major"]
     groups:
       rust-dependencies:
         patterns:
@@ -22,6 +17,7 @@ updates:
 
   - package-ecosystem: github-actions
     directory: "/"
+    target-branch: "staging"
     schedule:
       interval: weekly
       day: monday

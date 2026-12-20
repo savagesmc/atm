@@ -1,0 +1,11 @@
+# Compose overlay exposing remote-ubuntu and remote-fedora SSH/control ports
+# to a local Vagrant Windows VM running on Parallels, VirtualBox, or VMware.
+services:
+  remote-ubuntu:
+    ports:
+      - "${ATM_BRIDGE_BIND_IP:-0.0.0.0}:${ATM_WIN_UBUNTU_PORT:-2221}:22"
+
+  remote-fedora:
+    ports:
+      - "${ATM_BRIDGE_BIND_IP:-0.0.0.0}:${ATM_WIN_FEDORA_PORT:-2222}:22"
+      - "${ATM_BRIDGE_BIND_IP:-0.0.0.0}:${ATM_WIN_FEDORA_CTRL_PORT:-2223}:2222"
