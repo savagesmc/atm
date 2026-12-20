@@ -145,6 +145,20 @@ pub fn log_path() -> PathBuf {
         .join("atm.log")
 }
 
+pub fn session_meta_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("atm").join("session_meta.json");
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local")
+        .join("state")
+        .join("atm")
+        .join("session_meta.json")
+}
+
 pub fn load_config(path: Option<&Path>) -> Result<Config> {
     match path {
         Some(explicit_path) => {

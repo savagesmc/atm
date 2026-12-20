@@ -4,7 +4,7 @@
 
 ## Browse Mode (Agents & Working Panes)
 
-Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from Agents) to focus the **Working** pane. The bottom status bar shows the active mode (`AGENTS`, `NORMAL`, `INSERT`, `VISUAL`, `V-LINE`, `V-BLOCK`, `DIFF`, `ACTION`, `RENAME`, `CLOSE`, `SEARCH`).
+Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from Agents) to focus the **Working** pane. The bottom status bar shows the active mode (`AGENTS`, `NORMAL`, `INSERT`, `VISUAL`, `V-LINE`, `V-BLOCK`, `DIFF`, `ACTION`, `RENAME`, `CLOSE`, `META`, `SEARCH`).
 
 | Key | Action |
 |-----|--------|
@@ -30,6 +30,9 @@ Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from
 | `i` | Enter Insert mode and open the yellow Prompt Composer at the bottom of the Working pane (`Esc` returns to Navigate mode while keeping the draft; `Ctrl+c` discards it). |
 | `,` / `R` | Rename the selected agent (sets `@atm_name` on the pane and runs `tmux rename-window`; submit empty to reset). |
 | `x` / `X` | Open the Session Lifecycle confirmation modal to stop or kill an agent pane or session, with optional linked git worktree cleanup. |
+| `*` | Pin or unpin the selected session as a favorite (`*`) near the top of the Agents list. |
+| `M` | Open the Session Group & Note modal (persisted locally under `~/.local/state/atm/session_meta.json`). |
+| `z` / `Z` | Collapse the selected session's group (`z`) or expand all collapsed groups (`Z`). |
 | `g` | Jump the local `tmux` client to the selected local pane from Agents (requires `$TMUX`). |
 | `c` | Copy a pane locator command to the clipboard (OSC 52 fallback). |
 | `f` | Cycle filter: `All`, `Attention`, and each monitored host. |

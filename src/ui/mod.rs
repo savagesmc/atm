@@ -35,7 +35,7 @@ use crate::actions::{
     try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
     SessionLifecycleAction, WorktreeInspection, WorktreeRemovalRequest, MAX_COMPOSER_ATTACHMENTS,
 };
-use crate::config::{log_path, Config, CustomAgentConfig};
+use crate::config::{log_path, session_meta_path, Config, CustomAgentConfig};
 use crate::git_diff::{fetch_git_diff, DiffLayout, GitDiffReport};
 use crate::launch::{
     execute_launch, inspect_dir_for_launch, inspect_host_for_launch, list_subdirs_for_launch,
@@ -43,7 +43,7 @@ use crate::launch::{
     LaunchRequest, LaunchResult,
 };
 use crate::model::{PaneKey, TrackedPane};
-use crate::state::{Notifier, TerminalAlert};
+use crate::state::{Notifier, SessionMetaStore, TerminalAlert};
 use crate::supervisor::{Supervisor, SupervisorHandle};
 use crate::ui::app::{AppState, DragState, InputMode, LifecycleConfirmGuard};
 use crate::ui::keymap::{map_key_event_for_context, UiCommand};
@@ -228,6 +228,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     app.theme_name = config.theme;
     app.preview_colors = config.preview_colors;
     app.warn_unmanaged_agents = config.warn_unmanaged_agents;
+    app.session_meta = SessionMetaStore::load_from(&session_meta_path());
     app.update_snapshot(supervisor.snapshot_rx.borrow().clone());
     supervisor.set_selected_pane(app.selected_key.clone());
 
@@ -358,6 +359,12 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         InputMode::Rename => {
                             if !text.is_empty() {
                                 app.rename_insert_str(&text);
+                                needs_redraw = true;
+                            }
+                        }
+                        InputMode::SessionMeta => {
+                            if !text.is_empty() {
+                                app.session_meta_insert_str(&text);
                                 needs_redraw = true;
                             }
                         }
@@ -870,6 +877,111 @@ fn handle_command(
                         action_tx.clone(),
                     );
                 }
+            }
+            false
+        }
+        UiCommand::ToggleFavorite => {
+            match app.toggle_selected_favorite() {
+                Some(true) => {
+                    persist_session_meta(app);
+                    app.set_toast("Pinned session as favorite (*)", false, Instant::now());
+                }
+                Some(false) => {
+                    persist_session_meta(app);
+                    app.set_toast("Removed favorite from session", false, Instant::now());
+                }
+                None => {
+                    app.set_toast("No pane selected", true, Instant::now());
+                }
+            }
+            false
+        }
+        UiCommand::EnterSessionMeta => {
+            if !app.enter_session_meta() {
+                app.set_toast("No pane selected", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::ToggleGroupCollapse => {
+            match app.toggle_selected_group_collapse() {
+                Some((group, true)) => {
+                    persist_session_meta(app);
+                    app.set_toast(
+                        format!("Collapsed group '{group}' (press Z to expand)"),
+                        false,
+                        Instant::now(),
+                    );
+                }
+                Some((group, false)) => {
+                    persist_session_meta(app);
+                    app.set_toast(format!("Expanded group '{group}'"), false, Instant::now());
+                }
+                None => {
+                    app.set_toast("Assign a group with [M] first", false, Instant::now());
+                }
+            }
+            false
+        }
+        UiCommand::ExpandAllGroups => {
+            let count = app.expand_all_groups();
+            if count > 0 {
+                persist_session_meta(app);
+                app.set_toast(
+                    format!("Expanded {count} collapsed group(s)"),
+                    false,
+                    Instant::now(),
+                );
+            } else {
+                app.set_toast("No groups are collapsed", false, Instant::now());
+            }
+            false
+        }
+        UiCommand::SessionMetaSwitchField => {
+            app.session_meta_switch_field();
+            false
+        }
+        UiCommand::SessionMetaChar(ch) => {
+            app.session_meta_insert_char(ch);
+            false
+        }
+        UiCommand::SessionMetaBackspace => {
+            app.session_meta_backspace();
+            false
+        }
+        UiCommand::SessionMetaDelete => {
+            app.session_meta_delete();
+            false
+        }
+        UiCommand::SessionMetaLeft => {
+            app.session_meta_move_left();
+            false
+        }
+        UiCommand::SessionMetaRight => {
+            app.session_meta_move_right();
+            false
+        }
+        UiCommand::SessionMetaHome => {
+            app.session_meta_move_home();
+            false
+        }
+        UiCommand::SessionMetaEnd => {
+            app.session_meta_move_end();
+            false
+        }
+        UiCommand::SessionMetaClear => {
+            app.session_meta_clear_field();
+            false
+        }
+        UiCommand::SessionMetaDeleteWord => {
+            app.session_meta_delete_word();
+            false
+        }
+        UiCommand::SessionMetaSubmit => {
+            if app.commit_session_meta() {
+                persist_session_meta(app);
+                app.set_toast("Saved session group and note", false, Instant::now());
+            } else {
+                app.set_toast("Target pane closed; save cancelled", true, Instant::now());
             }
             false
         }
@@ -1519,6 +1631,17 @@ fn spawn_execute_launch(
             .map_err(|err| err.to_string());
         let _ = tx.send(LaunchAsyncOutcome::Launched { generation, result });
     });
+}
+
+fn persist_session_meta(app: &mut AppState) {
+    if let Err(err) = app.session_meta.save_to(&session_meta_path()) {
+        warn!(error = %err, "failed to persist session metadata");
+        app.set_toast(
+            format!("Failed to save session metadata: {err}"),
+            true,
+            Instant::now(),
+        );
+    }
 }
 
 fn spawn_inspect_worktree(

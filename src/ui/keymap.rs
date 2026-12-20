@@ -50,6 +50,21 @@ pub enum UiCommand {
     LifecycleToggleWorktree,
     LifecycleToggleForceDirty,
     LifecycleConfirm,
+    ToggleFavorite,
+    EnterSessionMeta,
+    ToggleGroupCollapse,
+    ExpandAllGroups,
+    SessionMetaSwitchField,
+    SessionMetaChar(char),
+    SessionMetaBackspace,
+    SessionMetaDelete,
+    SessionMetaLeft,
+    SessionMetaRight,
+    SessionMetaHome,
+    SessionMetaEnd,
+    SessionMetaClear,
+    SessionMetaDeleteWord,
+    SessionMetaSubmit,
     EnterSearch,
     SearchChar(char),
     SearchBackspace,
@@ -153,6 +168,7 @@ pub fn map_key_event_for_context(mode: InputMode, focus: FocusedPane, key: KeyEv
         InputMode::Compose => map_compose_key(key),
         InputMode::Rename => map_rename_key(key),
         InputMode::Lifecycle => map_lifecycle_key(key),
+        InputMode::SessionMeta => map_session_meta_key(key),
         InputMode::Search => map_search_key(key),
         InputMode::Launch => map_launch_key(key),
         InputMode::Help => map_help_key(key),
@@ -212,6 +228,10 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('i') => UiCommand::EnterCompose,
         KeyCode::Char(',') | KeyCode::Char('R') => UiCommand::EnterRename,
         KeyCode::Char('x') | KeyCode::Char('X') => UiCommand::EnterLifecycle,
+        KeyCode::Char('*') => UiCommand::ToggleFavorite,
+        KeyCode::Char('M') => UiCommand::EnterSessionMeta,
+        KeyCode::Char('z') => UiCommand::ToggleGroupCollapse,
+        KeyCode::Char('Z') => UiCommand::ExpandAllGroups,
         KeyCode::Char('D') => UiCommand::ToggleDiffView,
         KeyCode::Char('b') => UiCommand::ToggleDiffScope,
         KeyCode::Char('S') => UiCommand::ToggleDiffLayout,
@@ -400,6 +420,37 @@ fn map_lifecycle_key(key: KeyEvent) -> UiCommand {
         KeyCode::Char(' ') | KeyCode::Char('w') => UiCommand::LifecycleToggleWorktree,
         KeyCode::Char('f') => UiCommand::LifecycleToggleForceDirty,
         KeyCode::Enter => UiCommand::LifecycleConfirm,
+        _ => UiCommand::None,
+    }
+}
+
+fn map_session_meta_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::SessionMetaClear,
+            KeyCode::Char('w') | KeyCode::Char('W') => UiCommand::SessionMetaDeleteWord,
+            KeyCode::Char('a') | KeyCode::Char('A') => UiCommand::SessionMetaHome,
+            KeyCode::Char('e') | KeyCode::Char('E') => UiCommand::SessionMetaEnd,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc => UiCommand::CancelModal,
+        KeyCode::Enter => UiCommand::SessionMetaSubmit,
+        KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+            UiCommand::SessionMetaSwitchField
+        }
+        KeyCode::Backspace => UiCommand::SessionMetaBackspace,
+        KeyCode::Delete => UiCommand::SessionMetaDelete,
+        KeyCode::Left => UiCommand::SessionMetaLeft,
+        KeyCode::Right => UiCommand::SessionMetaRight,
+        KeyCode::Home => UiCommand::SessionMetaHome,
+        KeyCode::End => UiCommand::SessionMetaEnd,
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+            UiCommand::SessionMetaChar(ch)
+        }
         _ => UiCommand::None,
     }
 }
