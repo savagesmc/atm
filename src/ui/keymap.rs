@@ -57,6 +57,8 @@ pub enum UiCommand {
     HandoffTogglePlacement,
     HandoffConfirm,
     ToggleFavorite,
+    TogglePinPane,
+    TogglePinnedFocus,
     EnterSessionMeta,
     ToggleGroupCollapse,
     ExpandAllGroups,
@@ -213,17 +215,17 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('l') | KeyCode::Right => UiCommand::FocusPreview,
         KeyCode::Char('j') | KeyCode::Down => match focus {
             FocusedPane::Roster => UiCommand::SelectNext,
-            FocusedPane::Preview => UiCommand::ScrollPreviewDown(1),
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::ScrollPreviewDown(1),
         },
         KeyCode::Char('k') | KeyCode::Up => match focus {
             FocusedPane::Roster => UiCommand::SelectPrev,
-            FocusedPane::Preview => UiCommand::ScrollPreviewUp(1),
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::ScrollPreviewUp(1),
         },
         KeyCode::Enter if focus == FocusedPane::Roster => UiCommand::FocusPreview,
         KeyCode::Tab => UiCommand::SelectNextAttention,
         KeyCode::Char('n') => match focus {
             FocusedPane::Roster => UiCommand::SelectNextAttention,
-            FocusedPane::Preview => UiCommand::PreviewSearchNext,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::PreviewSearchNext,
         },
         KeyCode::Char('/') => UiCommand::EnterSearch,
         KeyCode::Char('J') => UiCommand::ScrollPreviewDown(PREVIEW_LINE_STEP),
@@ -236,6 +238,8 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char(',') | KeyCode::Char('R') => UiCommand::EnterRename,
         KeyCode::Char('x') | KeyCode::Char('X') => UiCommand::EnterLifecycle,
         KeyCode::Char('H') => UiCommand::EnterHandoff,
+        KeyCode::Char('p') => UiCommand::TogglePinPane,
+        KeyCode::Char('P') => UiCommand::TogglePinnedFocus,
         KeyCode::Char('*') => UiCommand::ToggleFavorite,
         KeyCode::Char('M') => UiCommand::EnterSessionMeta,
         KeyCode::Char('z') => UiCommand::ToggleGroupCollapse,
@@ -251,7 +255,7 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('a') => UiCommand::EnterQuickAction,
         KeyCode::Char('N') => match focus {
             FocusedPane::Roster => UiCommand::EnterLaunch,
-            FocusedPane::Preview => UiCommand::PreviewSearchPrev,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::PreviewSearchPrev,
         },
         KeyCode::Char('+') => UiCommand::EnterLaunch,
         KeyCode::Char('f') => UiCommand::CycleFilter,
@@ -261,7 +265,7 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('r') => UiCommand::ForceRefresh,
         KeyCode::Char('g') => match focus {
             FocusedPane::Roster => UiCommand::JumpLocal,
-            FocusedPane::Preview => UiCommand::PreviewChordG,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::PreviewChordG,
         },
         KeyCode::Char('v') if focus == FocusedPane::Preview => {
             UiCommand::EnterVisual(SelectionMode::Char)
@@ -276,7 +280,7 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('y') => UiCommand::CopyPreviewSelection,
         KeyCode::Esc => match focus {
             FocusedPane::Roster => UiCommand::ClearPreviewSelection,
-            FocusedPane::Preview => UiCommand::PreviewEscape,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::PreviewEscape,
         },
         KeyCode::Char('?') => UiCommand::ToggleHelp,
         _ => UiCommand::None,

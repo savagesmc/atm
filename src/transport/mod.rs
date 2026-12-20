@@ -25,6 +25,15 @@ pub trait HostTransport: Send + Sync {
         capture_panes: &[String],
         deep_capture: Option<(&str, u32)>,
     ) -> Result<HostProbeResult>;
+    async fn probe_multi(
+        &self,
+        capture_panes: &[String],
+        deep_panes: &[String],
+        deep_lines: u32,
+    ) -> Result<HostProbeResult> {
+        let first = deep_panes.first().map(|id| (id.as_str(), deep_lines));
+        self.probe(capture_panes, first).await
+    }
     async fn exec_tmux(&self, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String>;
     async fn exec_shell(&self, _script: &str) -> Result<String> {
         bail!(

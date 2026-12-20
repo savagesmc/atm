@@ -19,6 +19,7 @@ pub struct ProbeOptions<'a> {
     pub tmux_socket: Option<&'a str>,
     pub known_pane_ids: &'a [String],
     pub deep_capture_pane: Option<&'a str>,
+    pub extra_deep_capture_panes: &'a [String],
     pub deep_capture_lines: u32,
 }
 
@@ -70,6 +71,13 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
         .map(str::trim)
         .filter(|id| is_safe_pane_id(id));
 
+    let extra_deep: Vec<&str> = opts
+        .extra_deep_capture_panes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|id| is_safe_pane_id(id) && Some(*id) != deep_pane)
+        .collect();
+
     let mut known_ids: Vec<&str> = opts
         .known_pane_ids
         .iter()
@@ -81,12 +89,28 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
             known_ids.push(deep_id);
         }
     }
+    for extra_id in &extra_deep {
+        if !known_ids.contains(extra_id) {
+            known_ids.push(extra_id);
+        }
+    }
 
     let known_joined = if known_ids.is_empty() {
         String::new()
     } else {
         let mut s = String::from(" ");
         for id in known_ids {
+            s.push_str(id);
+            s.push(' ');
+        }
+        s
+    };
+
+    let extra_deep_joined = if extra_deep.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::from(" ");
+        for id in extra_deep {
             s.push_str(id);
             s.push(' ');
         }
@@ -108,6 +132,7 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
     let quoted_sentinel = shell_quote(sentinel);
     let quoted_known = shell_quote(&known_joined);
     let quoted_deep_pane = shell_quote(deep_pane.unwrap_or(""));
+    let quoted_extra_deep = shell_quote(&extra_deep_joined);
     let quoted_deep_start = shell_quote(&deep_start_arg);
     let quoted_meta_py = shell_quote(&assembled_metadata_python());
     let quoted_history_py = shell_quote(&assembled_history_python());
@@ -135,6 +160,7 @@ fi
 if [ -n "$PANES_OUT" ]; then
   KNOWN_PANES={quoted_known}
   DEEP_PANE_ID={quoted_deep_pane}
+  EXTRA_DEEP_PANES={quoted_extra_deep}
   DEEP_START={quoted_deep_start}
   PANE_IDS=$(printf '%s\n' "$PANES_OUT" | awk -F '\t' -v known="$KNOWN_PANES" -v deep="$DEEP_PANE_ID" '
     {{
@@ -176,6 +202,8 @@ if [ -n "$PANES_OUT" ]; then
       else
         run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
       fi
+    elif [ -n "$EXTRA_DEEP_PANES" ] && case "$EXTRA_DEEP_PANES" in *" $PANE_ID "*) true ;; *) false ;; esac; then
+      run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
     else
       run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
     fi

@@ -307,6 +307,7 @@ fn probe_script_uses_deep_scrollback_only_for_selected_pane() {
             known_pane_ids: &["%1".to_string()],
             deep_capture_pane: Some("%7"),
             deep_capture_lines: 2000,
+            ..ProbeOptions::default()
         },
     );
     assert!(script_2000.contains("KNOWN_PANES=' %1 %7 '"));
@@ -325,6 +326,7 @@ fn probe_script_uses_deep_scrollback_only_for_selected_pane() {
             known_pane_ids: &[],
             deep_capture_pane: Some("%3"),
             deep_capture_lines: 0,
+            ..ProbeOptions::default()
         },
     );
     assert!(script_full.contains("KNOWN_PANES=' %3 '"));
@@ -340,6 +342,7 @@ fn probe_script_uses_deep_scrollback_only_for_selected_pane() {
             known_pane_ids: &["%1".to_string()],
             deep_capture_pane: None,
             deep_capture_lines: 2000,
+            ..ProbeOptions::default()
         },
     );
     assert!(script_none.contains("DEEP_PANE_ID=''"));

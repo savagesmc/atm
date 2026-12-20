@@ -3554,7 +3554,11 @@ fn vim_pane_focus_navigation_and_ctrl_hjkl_invariant() {
         InputMode::Launch,
         InputMode::Help,
     ] {
-        for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        for focus in [
+            FocusedPane::Roster,
+            FocusedPane::Preview,
+            FocusedPane::PinnedPreview,
+        ] {
             for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
                 let cmd = map_key_event_for_context(
                     mode,

@@ -284,10 +284,27 @@ impl HostTransport for SshTransport {
         capture_panes: &[String],
         deep_capture: Option<(&str, u32)>,
     ) -> Result<HostProbeResult> {
+        match deep_capture {
+            Some((pane_id, lines)) => {
+                self.probe_multi(capture_panes, &[pane_id.to_string()], lines)
+                    .await
+            }
+            None => self.probe_multi(capture_panes, &[], 0).await,
+        }
+    }
+
+    async fn probe_multi(
+        &self,
+        capture_panes: &[String],
+        deep_panes: &[String],
+        deep_lines: u32,
+    ) -> Result<HostProbeResult> {
         let sentinel = generate_sentinel();
-        let (deep_capture_pane, deep_capture_lines) = match deep_capture {
-            Some((pane_id, lines)) => (Some(pane_id), lines),
-            None => (None, 0),
+        let deep_capture_pane = deep_panes.first().map(String::as_str);
+        let extra_deep_capture_panes = if deep_panes.len() > 1 {
+            &deep_panes[1..]
+        } else {
+            &[]
         };
         let script = build_probe_script(
             &sentinel,
@@ -296,7 +313,8 @@ impl HostTransport for SshTransport {
                 tmux_socket: self.tmux_socket.as_deref(),
                 known_pane_ids: capture_panes,
                 deep_capture_pane,
-                deep_capture_lines,
+                extra_deep_capture_panes,
+                deep_capture_lines: deep_lines,
             },
         );
 

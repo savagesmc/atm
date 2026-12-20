@@ -245,7 +245,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     app.warn_unmanaged_agents = config.warn_unmanaged_agents;
     app.session_meta = SessionMetaStore::load_from(&session_meta_path());
     app.update_snapshot(supervisor.snapshot_rx.borrow().clone());
-    supervisor.set_selected_pane(app.selected_key.clone());
+    supervisor.set_watched_panes(app.watched_pane_keys());
 
     let stop_input = Arc::new(AtomicBool::new(false));
     let (mut input_rx, input_thread) = spawn_input_reader(Arc::clone(&stop_input));
@@ -316,7 +316,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         ) {
                             break;
                         }
-                        supervisor.set_selected_pane(app.selected_key.clone());
+                        supervisor.set_watched_panes(app.watched_pane_keys());
                         maybe_refresh_diff_for_selected(&mut app, &supervisor, &diff_tx);
                         needs_redraw = true;
                     }
@@ -338,7 +338,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 spawn_clipboard_paste(paste_tx.clone(), false);
                             }
                         }
-                        supervisor.set_selected_pane(app.selected_key.clone());
+                        supervisor.set_watched_panes(app.watched_pane_keys());
                         if maybe_refresh_diff_for_selected(&mut app, &supervisor, &diff_tx) {
                             needs_redraw = true;
                         }
@@ -409,11 +409,11 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                 }
                 let snapshot = supervisor.snapshot_rx.borrow_and_update().clone();
                 app.update_snapshot(snapshot);
-                supervisor.set_selected_pane(app.selected_key.clone());
+                supervisor.set_watched_panes(app.watched_pane_keys());
                 needs_redraw = true;
             }
             maybe_sup_event = supervisor.events_rx.recv() => {
-                if let Some(sup_event) = maybe_sup_event {
+                if let Ok(sup_event) = maybe_sup_event {
                     if let Some(alert) = notifier.notify_event(&sup_event, &app.snapshot) {
                         write_terminal_alert(&mut terminal, &alert);
                     }
@@ -682,45 +682,45 @@ fn handle_command(
             false
         }
         UiCommand::ScrollPreviewUp(n) => {
-            app.scroll_preview_up(n);
+            app.scroll_active_preview_up(n);
             false
         }
         UiCommand::ScrollPreviewDown(n) => {
-            app.scroll_preview_down(n);
+            app.scroll_active_preview_down(n);
             false
         }
         UiCommand::ScrollPreviewPageUp => {
             let step = app.preview_page_step();
-            app.scroll_preview_up(step);
+            app.scroll_active_preview_up(step);
             false
         }
         UiCommand::ScrollPreviewPageDown => {
             let step = app.preview_page_step();
-            app.scroll_preview_down(step);
+            app.scroll_active_preview_down(step);
             false
         }
         UiCommand::ScrollPreviewHalfPageUp => {
             let step = app.preview_half_page_step();
-            app.scroll_preview_up(step);
+            app.scroll_active_preview_up(step);
             false
         }
         UiCommand::ScrollPreviewHalfPageDown => {
             let step = app.preview_half_page_step();
-            app.scroll_preview_down(step);
+            app.scroll_active_preview_down(step);
             false
         }
         UiCommand::SnapPreviewTop => {
-            app.snap_preview_top();
+            app.snap_active_preview_top();
             false
         }
         UiCommand::SnapPreviewBottom => {
-            app.snap_preview_bottom();
+            app.snap_active_preview_bottom();
             false
         }
         UiCommand::PreviewChordG => {
             if app.pending_g_chord {
                 app.pending_g_chord = false;
-                app.snap_preview_top();
+                app.snap_active_preview_top();
             } else {
                 app.pending_g_chord = true;
             }
@@ -1008,6 +1008,34 @@ fn handle_command(
                         action_tx.clone(),
                     );
                 }
+            }
+            false
+        }
+        UiCommand::TogglePinPane => {
+            let pinned_label = app
+                .selected_pane()
+                .map(|p| format!("{} ({})", p.agent, p.key.pane_id));
+            if app.selected_key.is_none() {
+                app.set_toast("No pane selected", true, Instant::now());
+            } else if app.toggle_pin_selected() {
+                let target = pinned_label.unwrap_or_else(|| "pane".to_string());
+                app.set_toast(
+                    format!("Pinned {target} — select another agent for split view"),
+                    false,
+                    Instant::now(),
+                );
+            } else {
+                app.set_toast("Unpinned split preview pane", false, Instant::now());
+            }
+            false
+        }
+        UiCommand::TogglePinnedFocus => {
+            if !app.toggle_pinned_focus() {
+                app.set_toast(
+                    "Pin a pane with [p] and select another pane to toggle split focus",
+                    false,
+                    Instant::now(),
+                );
             }
             false
         }
