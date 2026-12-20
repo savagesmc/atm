@@ -43,6 +43,20 @@ pub enum UiCommand {
     RenameClear,
     RenameDeleteWord,
     RenameSubmit,
+    EnterSearch,
+    SearchChar(char),
+    SearchBackspace,
+    SearchDelete,
+    SearchLeft,
+    SearchRight,
+    SearchHome,
+    SearchEnd,
+    SearchClear,
+    SearchDeleteWord,
+    SearchLock,
+    SearchCancel,
+    PreviewSearchNext,
+    PreviewSearchPrev,
     EnterQuickAction,
     EnterLaunch,
     CancelModal,
@@ -131,6 +145,7 @@ pub fn map_key_event_for_context(mode: InputMode, focus: FocusedPane, key: KeyEv
         InputMode::QuickAction => map_quick_action_key(key),
         InputMode::Compose => map_compose_key(key),
         InputMode::Rename => map_rename_key(key),
+        InputMode::Search => map_search_key(key),
         InputMode::Launch => map_launch_key(key),
         InputMode::Help => map_help_key(key),
     }
@@ -174,7 +189,12 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
             FocusedPane::Preview => UiCommand::ScrollPreviewUp(1),
         },
         KeyCode::Enter if focus == FocusedPane::Roster => UiCommand::FocusPreview,
-        KeyCode::Tab | KeyCode::Char('n') => UiCommand::SelectNextAttention,
+        KeyCode::Tab => UiCommand::SelectNextAttention,
+        KeyCode::Char('n') => match focus {
+            FocusedPane::Roster => UiCommand::SelectNextAttention,
+            FocusedPane::Preview => UiCommand::PreviewSearchNext,
+        },
+        KeyCode::Char('/') => UiCommand::EnterSearch,
         KeyCode::Char('J') => UiCommand::ScrollPreviewDown(PREVIEW_LINE_STEP),
         KeyCode::PageDown => UiCommand::ScrollPreviewPageDown,
         KeyCode::Char('K') => UiCommand::ScrollPreviewUp(PREVIEW_LINE_STEP),
@@ -192,7 +212,11 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('}') => UiCommand::DiffNextHunk,
         KeyCode::Char('{') => UiCommand::DiffPrevHunk,
         KeyCode::Char('a') => UiCommand::EnterQuickAction,
-        KeyCode::Char('N') | KeyCode::Char('+') => UiCommand::EnterLaunch,
+        KeyCode::Char('N') => match focus {
+            FocusedPane::Roster => UiCommand::EnterLaunch,
+            FocusedPane::Preview => UiCommand::PreviewSearchPrev,
+        },
+        KeyCode::Char('+') => UiCommand::EnterLaunch,
         KeyCode::Char('f') => UiCommand::CycleFilter,
         KeyCode::Char('s') => UiCommand::ToggleSort,
         KeyCode::Char('t') => UiCommand::CycleTheme,
@@ -344,6 +368,34 @@ fn map_rename_key(key: KeyEvent) -> UiCommand {
         KeyCode::End => UiCommand::RenameEnd,
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
             UiCommand::RenameChar(ch)
+        }
+        _ => UiCommand::None,
+    }
+}
+
+fn map_search_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::SearchCancel,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::SearchClear,
+            KeyCode::Char('w') | KeyCode::Char('W') => UiCommand::SearchDeleteWord,
+            KeyCode::Char('a') | KeyCode::Char('A') => UiCommand::SearchHome,
+            KeyCode::Char('e') | KeyCode::Char('E') => UiCommand::SearchEnd,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc => UiCommand::SearchCancel,
+        KeyCode::Enter => UiCommand::SearchLock,
+        KeyCode::Backspace => UiCommand::SearchBackspace,
+        KeyCode::Delete => UiCommand::SearchDelete,
+        KeyCode::Left => UiCommand::SearchLeft,
+        KeyCode::Right => UiCommand::SearchRight,
+        KeyCode::Home => UiCommand::SearchHome,
+        KeyCode::End => UiCommand::SearchEnd,
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+            UiCommand::SearchChar(ch)
         }
         _ => UiCommand::None,
     }

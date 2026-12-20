@@ -10,8 +10,11 @@ use crate::git_diff::{
     FileStatus, GitDiffReport,
 };
 use crate::model::PaneKey;
-use crate::ui::app::{AppState, DragState, FocusedPane, InputMode, SoftWrapKind};
-use crate::ui::render::apply_selection_highlight;
+use crate::ui::app::{AppState, DragState, FocusedPane, InputMode, SearchTarget, SoftWrapKind};
+use crate::ui::render::{
+    apply_search_highlights, apply_selection_highlight, format_search_match_count,
+    render_inline_search_bar,
+};
 use crate::ui::theme::Theme;
 
 const MIN_SIDE_BY_SIDE_WIDTH: u16 = 76;
@@ -95,19 +98,23 @@ pub(crate) fn render_diff_preview(
     theme: &Theme,
 ) {
     let selected = state.selected_pane().cloned();
-    let border_color =
-        if state.drag_state == DragState::ResizingSplit || state.mode == InputMode::Visual {
-            theme.accent
-        } else if state.focus == FocusedPane::Preview
-            && matches!(
-                state.mode,
-                InputMode::Browse | InputMode::Compose | InputMode::QuickAction
-            )
-        {
-            theme.border_focus
-        } else {
-            theme.border
-        };
+    let preview_search_editing =
+        state.mode == InputMode::Search && state.search_target == SearchTarget::Preview;
+    let border_color = if state.drag_state == DragState::ResizingSplit
+        || state.mode == InputMode::Visual
+        || preview_search_editing
+    {
+        theme.accent
+    } else if state.focus == FocusedPane::Preview
+        && matches!(
+            state.mode,
+            InputMode::Browse | InputMode::Compose | InputMode::QuickAction
+        )
+    {
+        theme.border_focus
+    } else {
+        theme.border
+    };
 
     let Some(pane) = selected else {
         state.diff_view.summary_area = None;
@@ -329,14 +336,26 @@ pub(crate) fn render_diff_preview(
         0
     };
 
-    let (summary_rect, diff_rect) = if summary_rows > 0 && summary_rows + 4 <= inner.height {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(summary_rows), Constraint::Min(4)])
-            .split(inner);
-        (Some(split[0]), split[1])
-    } else {
-        (None, inner)
+    let (summary_rect, diff_rect, search_bar_area) = {
+        let (main_inner, search_bar_area) = if preview_search_editing && inner.height >= 3 {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(2), Constraint::Length(1)])
+                .split(inner);
+            (split[0], Some(split[1]))
+        } else {
+            (inner, None)
+        };
+
+        if summary_rows > 0 && summary_rows + 4 <= main_inner.height {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(summary_rows), Constraint::Min(4)])
+                .split(main_inner);
+            (Some(split[0]), split[1], search_bar_area)
+        } else {
+            (None, main_inner, search_bar_area)
+        }
     };
 
     let rendered = match effective_layout {
@@ -357,13 +376,32 @@ pub(crate) fn render_diff_preview(
     let total_lines = diff_text.lines.len().min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(diff_rect.height);
     state.last_preview_max_scroll = max_scroll;
+    state.layout.preview_inner = diff_rect;
+
+    if state.has_active_preview_search() {
+        state.recompute_preview_search_matches(false);
+        let match_style = Style::default()
+            .bg(theme.wait)
+            .fg(theme.badge_fg)
+            .add_modifier(Modifier::BOLD);
+        let active_style = Style::default()
+            .bg(theme.accent)
+            .fg(theme.badge_fg)
+            .add_modifier(Modifier::BOLD);
+        apply_search_highlights(
+            &mut diff_text,
+            &state.preview_search_matches,
+            state.preview_search_index,
+            match_style,
+            active_style,
+        );
+    }
 
     // Default diff scroll starts at top (line 0), unlike live terminal preview which follows bottom.
     let scroll_y = match state.preview_scroll {
         Some(offset) => offset.min(max_scroll),
         None => 0,
     };
-    state.layout.preview_inner = diff_rect;
     state.layout.preview_scroll_y = scroll_y;
 
     if let Some(sel) = state.preview_selection {
@@ -377,6 +415,29 @@ pub(crate) fn render_diff_preview(
                 .add_modifier(Modifier::BOLD);
             apply_selection_highlight(&mut diff_text, sel, sel_style, cursor_style);
         }
+    }
+
+    if let Some(search_rect) = search_bar_area {
+        let suffix = if state.has_active_preview_search() {
+            format!(
+                " [{}]",
+                format_search_match_count(
+                    state.preview_search_matches.len(),
+                    state.preview_search_index
+                )
+            )
+        } else {
+            String::new()
+        };
+        render_inline_search_bar(
+            frame,
+            search_rect,
+            &state.preview_search_query,
+            state.preview_search_cursor,
+            true,
+            &suffix,
+            theme,
+        );
     }
 
     if let Some(s_rect) = summary_rect {

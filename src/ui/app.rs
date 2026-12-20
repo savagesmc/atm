@@ -27,8 +27,23 @@ pub enum InputMode {
     QuickAction,
     Compose,
     Rename,
+    Search,
     Launch,
     Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTarget {
+    #[default]
+    Roster,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewSearchMatch {
+    pub line: usize,
+    pub col_start: usize,
+    pub col_end: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -198,6 +213,13 @@ pub struct AppState {
     composer_drafts: HashMap<PaneKey, ComposerDraft>,
     pub rename_input: String,
     pub rename_cursor: usize,
+    pub search_target: SearchTarget,
+    pub roster_search_query: String,
+    pub roster_search_cursor: usize,
+    pub preview_search_query: String,
+    pub preview_search_cursor: usize,
+    pub preview_search_matches: Vec<PreviewSearchMatch>,
+    pub preview_search_index: Option<usize>,
     pub status_toast: Option<(String, Instant, bool)>,
     pub split_percent: u16,
     pub mouse_capture_enabled: bool,
@@ -246,6 +268,13 @@ impl AppState {
             composer_drafts: HashMap::new(),
             rename_input: String::new(),
             rename_cursor: 0,
+            search_target: SearchTarget::Roster,
+            roster_search_query: String::new(),
+            roster_search_cursor: 0,
+            preview_search_query: String::new(),
+            preview_search_cursor: 0,
+            preview_search_matches: Vec::new(),
+            preview_search_index: None,
             status_toast: None,
             split_percent: DEFAULT_SPLIT_PERCENT,
             mouse_capture_enabled: true,
@@ -270,6 +299,7 @@ impl AppState {
     }
 
     pub fn visible_panes(&self) -> Vec<&TrackedPane> {
+        let search_query = self.roster_search_query.trim();
         let mut panes: Vec<&TrackedPane> = self
             .snapshot
             .panes
@@ -279,6 +309,7 @@ impl AppState {
                 FilterMode::NeedsAttention => pane_needs_attention(pane),
                 FilterMode::Host(host) => pane.key.host == *host,
             })
+            .filter(|pane| search_query.is_empty() || pane_matches_roster_query(pane, search_query))
             .collect();
 
         match self.sort {
@@ -1216,6 +1247,343 @@ impl AppState {
         }
     }
 
+    pub fn enter_search(&mut self) {
+        self.pending_g_chord = false;
+        self.search_target = match self.focus {
+            FocusedPane::Roster => SearchTarget::Roster,
+            FocusedPane::Preview => SearchTarget::Preview,
+        };
+        match self.search_target {
+            SearchTarget::Roster => {
+                self.roster_search_cursor = self.roster_search_query.chars().count();
+            }
+            SearchTarget::Preview => {
+                self.preview_search_cursor = self.preview_search_query.chars().count();
+                self.recompute_preview_search_matches(true);
+            }
+        }
+        self.mode = InputMode::Search;
+    }
+
+    pub fn active_search_input(&self) -> (&str, usize) {
+        match self.search_target {
+            SearchTarget::Roster => (&self.roster_search_query, self.roster_search_cursor),
+            SearchTarget::Preview => (&self.preview_search_query, self.preview_search_cursor),
+        }
+    }
+
+    pub fn has_active_roster_search(&self) -> bool {
+        !self.roster_search_query.trim().is_empty()
+    }
+
+    pub fn has_active_preview_search(&self) -> bool {
+        !self.preview_search_query.trim().is_empty()
+    }
+
+    pub fn lock_search(&mut self) {
+        if self.mode != InputMode::Search {
+            return;
+        }
+        match self.search_target {
+            SearchTarget::Roster => {
+                if self.roster_search_query.trim().is_empty() {
+                    self.roster_search_query.clear();
+                    self.roster_search_cursor = 0;
+                    self.reconcile_selection();
+                }
+            }
+            SearchTarget::Preview => {
+                if self.preview_search_query.trim().is_empty() {
+                    self.preview_search_query.clear();
+                    self.preview_search_cursor = 0;
+                    self.preview_search_matches.clear();
+                    self.preview_search_index = None;
+                }
+            }
+        }
+        self.mode = InputMode::Browse;
+    }
+
+    pub fn clear_active_search(&mut self) {
+        match self.search_target {
+            SearchTarget::Roster => {
+                self.clear_roster_search();
+            }
+            SearchTarget::Preview => {
+                self.clear_preview_search();
+            }
+        }
+        if self.mode == InputMode::Search {
+            self.mode = InputMode::Browse;
+        }
+    }
+
+    pub fn clear_roster_search(&mut self) -> bool {
+        let had = !self.roster_search_query.is_empty();
+        self.roster_search_query.clear();
+        self.roster_search_cursor = 0;
+        if had {
+            self.reconcile_selection();
+        }
+        had
+    }
+
+    pub fn clear_preview_search(&mut self) -> bool {
+        let had = !self.preview_search_query.is_empty() || !self.preview_search_matches.is_empty();
+        self.preview_search_query.clear();
+        self.preview_search_cursor = 0;
+        self.preview_search_matches.clear();
+        self.preview_search_index = None;
+        had
+    }
+
+    pub fn search_insert_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let (input, cursor) = self.active_search_mut();
+        let len = input.chars().count();
+        *cursor = (*cursor).min(len);
+        let byte_idx = char_to_byte_idx(input, *cursor);
+        input.insert(byte_idx, ch);
+        *cursor += 1;
+        self.on_search_query_changed();
+    }
+
+    pub fn search_insert_str(&mut self, text: &str) {
+        let mut changed = false;
+        {
+            let (input, cursor) = self.active_search_mut();
+            let len = input.chars().count();
+            *cursor = (*cursor).min(len);
+            for ch in text.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                let byte_idx = char_to_byte_idx(input, *cursor);
+                input.insert(byte_idx, ch);
+                *cursor += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn search_backspace(&mut self) {
+        let changed = {
+            let (input, cursor) = self.active_search_mut();
+            let len = input.chars().count();
+            *cursor = (*cursor).min(len);
+            if *cursor == 0 {
+                false
+            } else {
+                let remove_idx = *cursor - 1;
+                let byte_idx = char_to_byte_idx(input, remove_idx);
+                input.remove(byte_idx);
+                *cursor -= 1;
+                true
+            }
+        };
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn search_delete(&mut self) {
+        let changed = {
+            let (input, cursor) = self.active_search_mut();
+            let len = input.chars().count();
+            if *cursor >= len {
+                false
+            } else {
+                let byte_idx = char_to_byte_idx(input, *cursor);
+                input.remove(byte_idx);
+                true
+            }
+        };
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn search_move_left(&mut self) {
+        let (_, cursor) = self.active_search_mut();
+        *cursor = cursor.saturating_sub(1);
+    }
+
+    pub fn search_move_right(&mut self) {
+        let (input, cursor) = self.active_search_mut();
+        let len = input.chars().count();
+        *cursor = (*cursor + 1).min(len);
+    }
+
+    pub fn search_move_home(&mut self) {
+        let (_, cursor) = self.active_search_mut();
+        *cursor = 0;
+    }
+
+    pub fn search_move_end(&mut self) {
+        let (input, cursor) = self.active_search_mut();
+        *cursor = input.chars().count();
+    }
+
+    pub fn search_clear_input(&mut self) {
+        let changed = {
+            let (input, cursor) = self.active_search_mut();
+            let had = !input.is_empty();
+            input.clear();
+            *cursor = 0;
+            had
+        };
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn search_delete_word(&mut self) {
+        let changed = {
+            let (input, cursor) = self.active_search_mut();
+            let len = input.chars().count();
+            *cursor = (*cursor).min(len);
+            if *cursor == 0 {
+                false
+            } else {
+                let chars: Vec<char> = input.chars().collect();
+                let mut new_pos = *cursor;
+                while new_pos > 0 && chars[new_pos - 1].is_whitespace() {
+                    new_pos -= 1;
+                }
+                while new_pos > 0 && !chars[new_pos - 1].is_whitespace() {
+                    new_pos -= 1;
+                }
+                let start_byte = char_to_byte_idx(input, new_pos);
+                let end_byte = char_to_byte_idx(input, *cursor);
+                input.replace_range(start_byte..end_byte, "");
+                *cursor = new_pos;
+                true
+            }
+        };
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn recompute_preview_search_matches(&mut self, jump_to_match: bool) {
+        let query = self.preview_search_query.trim();
+        if query.is_empty() {
+            self.preview_search_matches.clear();
+            self.preview_search_index = None;
+            return;
+        }
+
+        let needle_lower: Vec<char> = query.to_lowercase().chars().collect();
+        let prev_match = self
+            .preview_search_index
+            .and_then(|idx| self.preview_search_matches.get(idx).copied());
+
+        let mut matches = Vec::new();
+        for (line_idx, line) in self.preview_plain_lines.iter().enumerate() {
+            matches.extend(find_line_search_matches(line_idx, line, &needle_lower));
+        }
+
+        self.preview_search_matches = matches;
+        if self.preview_search_matches.is_empty() {
+            self.preview_search_index = None;
+            return;
+        }
+
+        if let Some(prev) = prev_match {
+            if let Some(exact) = self.preview_search_matches.iter().position(|m| *m == prev) {
+                self.preview_search_index = Some(exact);
+                if jump_to_match {
+                    self.scroll_preview_to_line(self.preview_search_matches[exact].line);
+                }
+                return;
+            }
+        }
+
+        let cur_scroll = self.effective_preview_scroll_y() as usize;
+        let selected_idx = self
+            .preview_search_matches
+            .iter()
+            .position(|m| m.line >= cur_scroll)
+            .unwrap_or(0);
+        self.preview_search_index = Some(selected_idx);
+        if jump_to_match {
+            self.scroll_preview_to_line(self.preview_search_matches[selected_idx].line);
+        }
+    }
+
+    pub fn preview_search_next(&mut self) -> Option<usize> {
+        if self.preview_search_matches.is_empty() {
+            self.recompute_preview_search_matches(false);
+        }
+        let len = self.preview_search_matches.len();
+        if len == 0 {
+            self.preview_search_index = None;
+            return None;
+        }
+        let next = match self.preview_search_index {
+            Some(idx) => (idx + 1) % len,
+            None => 0,
+        };
+        self.preview_search_index = Some(next);
+        self.scroll_preview_to_line(self.preview_search_matches[next].line);
+        Some(next)
+    }
+
+    pub fn preview_search_prev(&mut self) -> Option<usize> {
+        if self.preview_search_matches.is_empty() {
+            self.recompute_preview_search_matches(false);
+        }
+        let len = self.preview_search_matches.len();
+        if len == 0 {
+            self.preview_search_index = None;
+            return None;
+        }
+        let prev = match self.preview_search_index {
+            Some(0) | None => len - 1,
+            Some(idx) => idx - 1,
+        };
+        self.preview_search_index = Some(prev);
+        self.scroll_preview_to_line(self.preview_search_matches[prev].line);
+        Some(prev)
+    }
+
+    fn active_search_mut(&mut self) -> (&mut String, &mut usize) {
+        match self.search_target {
+            SearchTarget::Roster => (
+                &mut self.roster_search_query,
+                &mut self.roster_search_cursor,
+            ),
+            SearchTarget::Preview => (
+                &mut self.preview_search_query,
+                &mut self.preview_search_cursor,
+            ),
+        }
+    }
+
+    fn on_search_query_changed(&mut self) {
+        match self.search_target {
+            SearchTarget::Roster => {
+                self.reconcile_selection();
+            }
+            SearchTarget::Preview => {
+                self.recompute_preview_search_matches(true);
+            }
+        }
+    }
+
+    fn scroll_preview_to_line(&mut self, line: usize) {
+        let vis_h = self.layout.preview_inner.height.max(1) as usize;
+        let centered = line.saturating_sub(vis_h / 3);
+        let clamped = (centered.min(u16::MAX as usize) as u16).min(self.last_preview_max_scroll);
+        self.preview_scroll = Some(clamped);
+        self.layout.preview_scroll_y = clamped;
+    }
+
     pub fn enter_launch(&mut self) -> bool {
         let mut hosts: Vec<String> = self
             .snapshot
@@ -1498,6 +1866,8 @@ impl AppState {
             self.selected_key = Some(key);
             self.preview_scroll = if self.diff_view.open { Some(0) } else { None };
             self.preview_selection = None;
+            self.preview_search_matches.clear();
+            self.preview_search_index = None;
             self.pending_g_chord = false;
             if self.mode == InputMode::Visual {
                 self.mode = InputMode::Browse;
@@ -1574,6 +1944,117 @@ impl AppState {
 
 pub fn pane_needs_attention(pane: &TrackedPane) -> bool {
     pane.state.is_waiting() || pane.state.is_error() || (pane.state.is_done() && pane.unacked_done)
+}
+
+fn pane_matches_roster_query(pane: &TrackedPane, query: &str) -> bool {
+    let mut meta_haystack = String::new();
+    let push_field = |buf: &mut String, val: &str| {
+        if !val.is_empty() {
+            buf.push_str(val);
+            buf.push('\n');
+        }
+    };
+
+    if let Some(custom) = pane.raw.custom_name.as_deref() {
+        push_field(&mut meta_haystack, custom);
+    }
+    if let Some(meta_title) = pane
+        .raw
+        .metadata_for(&pane.agent)
+        .and_then(|m| m.title.as_deref())
+    {
+        push_field(&mut meta_haystack, meta_title);
+    }
+    push_field(&mut meta_haystack, &pane.raw.pane_title);
+    push_field(&mut meta_haystack, &pane.raw.window_name);
+    push_field(&mut meta_haystack, &pane.raw.pane_current_path);
+    push_field(&mut meta_haystack, &pane.key.host);
+    push_field(&mut meta_haystack, &pane.raw.session_name);
+    push_field(&mut meta_haystack, &pane.key.pane_id);
+    push_field(&mut meta_haystack, pane.agent.as_str());
+    push_field(&mut meta_haystack, pane.state.label());
+    if let Some(detail) = pane.state.detail() {
+        push_field(&mut meta_haystack, detail);
+    }
+
+    let meta_lower = meta_haystack.to_lowercase();
+    let mut scrollback_lower: Option<String> = None;
+
+    for raw_term in query.split_whitespace() {
+        if let Some(scroll_term) = raw_term.strip_prefix('~') {
+            if scroll_term.is_empty() {
+                continue;
+            }
+            let needle = scroll_term.to_lowercase();
+            if meta_lower.contains(&needle) {
+                continue;
+            }
+            let body = scrollback_lower.get_or_insert_with(|| {
+                let mut combined = String::new();
+                if let Some(ansi) = pane.raw.captured_ansi.as_deref() {
+                    combined.push_str(&strip_ansi_escapes::strip_str(ansi));
+                    combined.push('\n');
+                }
+                if let Some(hist) = pane.raw.history_text.as_deref() {
+                    combined.push_str(&strip_ansi_escapes::strip_str(hist));
+                }
+                combined.to_lowercase()
+            });
+            if !body.contains(&needle) {
+                return false;
+            }
+        } else {
+            let needle = raw_term.to_lowercase();
+            if !meta_lower.contains(&needle) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn find_line_search_matches(
+    line_idx: usize,
+    line: &str,
+    needle_lower: &[char],
+) -> Vec<PreviewSearchMatch> {
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut folded: Vec<(char, usize, usize)> = Vec::new();
+    let mut col = 0usize;
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let c_start = col;
+        let c_end = if w > 0 { col + w - 1 } else { col };
+        col += w;
+        for lc in ch.to_lowercase() {
+            folded.push((lc, c_start, c_end));
+        }
+    }
+    if folded.len() < needle_lower.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle_lower.len() <= folded.len() {
+        let matched = needle_lower
+            .iter()
+            .enumerate()
+            .all(|(j, &nc)| folded[i + j].0 == nc);
+        if matched {
+            out.push(PreviewSearchMatch {
+                line: line_idx,
+                col_start: folded[i].1,
+                col_end: folded[i + needle_lower.len() - 1].2,
+            });
+            i += needle_lower.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {

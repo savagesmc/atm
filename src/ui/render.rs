@@ -17,8 +17,8 @@ use crate::model::{
 };
 use crate::supervisor::HostInfo;
 use crate::ui::app::{
-    AppState, DragState, FilterMode, FocusedPane, InputMode, PreviewSelection, SelectionMode,
-    SoftWrapKind,
+    AppState, DragState, FilterMode, FocusedPane, InputMode, PreviewSearchMatch, PreviewSelection,
+    SearchTarget, SelectionMode, SoftWrapKind,
 };
 use crate::ui::diff_view;
 use crate::ui::launch_modal::{GitChoice, LaunchStep};
@@ -379,13 +379,16 @@ fn render_main_split(
 fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
     let visible = state.visible_panes();
     let total = state.snapshot.panes.len();
-    let title = if state.filter == FilterMode::All {
+    let is_filtered = state.filter != FilterMode::All || state.has_active_roster_search();
+    let title = if !is_filtered {
         format!(" Agents ({}) ", visible.len())
     } else {
         format!(" Agents ({}/{}) ", visible.len(), total)
     };
 
-    let border_color = if state.drag_state == DragState::ResizingSplit {
+    let roster_search_editing =
+        state.mode == InputMode::Search && state.search_target == SearchTarget::Roster;
+    let border_color = if state.drag_state == DragState::ResizingSplit || roster_search_editing {
         theme.accent
     } else if state.mode == InputMode::Browse && state.focus == FocusedPane::Roster {
         theme.border_focus
@@ -402,26 +405,60 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
         .border_style(Style::default().fg(border_color));
 
     let roster_inner_full = block.inner(area);
+    frame.render_widget(block, area);
+
+    let show_search_bar = (roster_search_editing || state.has_active_roster_search())
+        && roster_inner_full.height >= 3;
+    let (search_area, after_search) = if show_search_bar {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(2)])
+            .split(roster_inner_full);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, roster_inner_full)
+    };
+
     let unmanaged_notice = state
         .warn_unmanaged_agents
         .then(|| format_unmanaged_notice(&state.snapshot.unmanaged_agents))
         .flatten();
-    let show_notice = unmanaged_notice.is_some() && roster_inner_full.height >= 4;
-
-    frame.render_widget(block, area);
+    let show_notice = unmanaged_notice.is_some() && after_search.height >= 4;
 
     let (roster_inner, notice_area) = if show_notice {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(2), Constraint::Length(2)])
-            .split(roster_inner_full);
+            .split(after_search);
         (chunks[0], Some(chunks[1]))
     } else {
-        (roster_inner_full, None)
+        (after_search, None)
     };
+
+    if let Some(search_rect) = search_area {
+        let suffix = if roster_search_editing {
+            format!(" ({}/{})", visible.len(), total)
+        } else {
+            " [Esc clear]".to_string()
+        };
+        render_inline_search_bar(
+            frame,
+            search_rect,
+            &state.roster_search_query,
+            state.roster_search_cursor,
+            roster_search_editing,
+            &suffix,
+            theme,
+        );
+    }
 
     if visible.is_empty() {
         let empty_text = if total > 0 {
+            let hint = if state.has_active_roster_search() {
+                "Press [Esc] to clear search or [f] to cycle filter."
+            } else {
+                "Press [f] to cycle filter."
+            };
             Text::from(vec![
                 Line::from(""),
                 Line::from(Span::styled(
@@ -429,10 +466,7 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
                     Style::default().fg(theme.wait),
                 )),
                 Line::from(""),
-                Line::from(Span::styled(
-                    "Press [f] to cycle filter.",
-                    Style::default().fg(theme.muted),
-                )),
+                Line::from(Span::styled(hint, Style::default().fg(theme.muted))),
             ])
         } else {
             Text::from(vec![
@@ -822,19 +856,23 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         return;
     }
     let selected = state.selected_pane().cloned();
-    let border_color =
-        if state.drag_state == DragState::ResizingSplit || state.mode == InputMode::Visual {
-            theme.accent
-        } else if state.focus == FocusedPane::Preview
-            && matches!(
-                state.mode,
-                InputMode::Browse | InputMode::Compose | InputMode::QuickAction
-            )
-        {
-            theme.border_focus
-        } else {
-            theme.border
-        };
+    let preview_search_editing =
+        state.mode == InputMode::Search && state.search_target == SearchTarget::Preview;
+    let border_color = if state.drag_state == DragState::ResizingSplit
+        || state.mode == InputMode::Visual
+        || preview_search_editing
+    {
+        theme.accent
+    } else if state.focus == FocusedPane::Preview
+        && matches!(
+            state.mode,
+            InputMode::Browse | InputMode::Compose | InputMode::QuickAction
+        )
+    {
+        theme.border_focus
+    } else {
+        theme.border
+    };
 
     let Some(pane) = selected else {
         let mut block = Block::default()
@@ -1026,7 +1064,18 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         }
     }
 
-    let inner = block.inner(area);
+    let inner_full = block.inner(area);
+    let show_preview_search_bar = preview_search_editing && inner_full.height >= 3;
+    let (inner, search_bar_area) = if show_preview_search_bar {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(inner_full);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (inner_full, None)
+    };
+
     let mut raw_preview_text = match pane.raw.captured_ansi.as_deref() {
         Some(raw_ansi) if !raw_ansi.is_empty() => {
             let mut parsed = parse_ansi_preview(raw_ansi);
@@ -1065,14 +1114,54 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
     let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner.height);
     state.last_preview_max_scroll = max_scroll;
+    state.layout.preview_inner = inner;
+
+    if state.has_active_preview_search() {
+        state.recompute_preview_search_matches(false);
+        let match_style = Style::default()
+            .bg(theme.wait)
+            .fg(theme.badge_fg)
+            .add_modifier(Modifier::BOLD);
+        let active_style = Style::default()
+            .bg(theme.accent)
+            .fg(theme.badge_fg)
+            .add_modifier(Modifier::BOLD);
+        apply_search_highlights(
+            &mut preview_text,
+            &state.preview_search_matches,
+            state.preview_search_index,
+            match_style,
+            active_style,
+        );
+    }
 
     let scroll_y = match state.preview_scroll {
         Some(offset) => offset.min(max_scroll),
         None => max_scroll,
     };
 
-    state.layout.preview_inner = inner;
     state.layout.preview_scroll_y = scroll_y;
+
+    if state.has_active_preview_search() && !preview_search_editing && !has_selection {
+        let count_str = format_search_match_count(
+            state.preview_search_matches.len(),
+            state.preview_search_index,
+        );
+        let badge = format!(
+            " [/{} {} - n/N, Esc] ",
+            truncate_chars(&state.preview_search_query, 24),
+            count_str
+        );
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                badge,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Left),
+        );
+    }
 
     if let Some(sel) = state.preview_selection {
         if sel.is_non_empty() {
@@ -1087,13 +1176,35 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         }
     }
 
-    let mut paragraph = Paragraph::new(preview_text)
-        .block(block)
-        .scroll((scroll_y, 0));
+    frame.render_widget(block, area);
+    let mut paragraph = Paragraph::new(preview_text).scroll((scroll_y, 0));
     if theme.preview_bg != Color::Reset {
         paragraph = paragraph.style(Style::default().bg(theme.preview_bg));
     }
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph, inner);
+
+    if let Some(search_rect) = search_bar_area {
+        let suffix = if state.has_active_preview_search() {
+            format!(
+                " [{}]",
+                format_search_match_count(
+                    state.preview_search_matches.len(),
+                    state.preview_search_index
+                )
+            )
+        } else {
+            String::new()
+        };
+        render_inline_search_bar(
+            frame,
+            search_rect,
+            &state.preview_search_query,
+            state.preview_search_cursor,
+            true,
+            &suffix,
+            theme,
+        );
+    }
 }
 
 fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant, theme: &Theme) {
@@ -1109,6 +1220,18 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             theme.accent,
             " Enter save (empty resets to auto)  Ctrl+U clear  Ctrl+W del word  Esc cancel",
         ),
+        InputMode::Search => match state.search_target {
+            SearchTarget::Roster => (
+                " SEARCH ",
+                theme.accent,
+                " Filter agents (~term searches scrollback)  Enter lock  Ctrl+U clear  Esc cancel",
+            ),
+            SearchTarget::Preview => (
+                " SEARCH ",
+                theme.accent,
+                " Search scrollback  Enter lock (n/N jump)  Ctrl+U clear  Esc cancel",
+            ),
+        },
         InputMode::QuickAction => (
             " ACTION ",
             theme.accent,
@@ -1135,12 +1258,12 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
         InputMode::Browse if state.focus == FocusedPane::Preview => (
             " NORMAL ",
             theme.border_focus,
-            " h agents  j/k scroll  Ctrl+b/f page  Ctrl+u/d half  gg/G top/bot  D diff  i insert  v select  a act  ? help",
+            " h agents  j/k scroll  / search (n/N)  Ctrl+b/f page  gg/G top/bot  D diff  i insert  v select  ? help",
         ),
         _ => (
             " AGENTS ",
             theme.muted,
-            " h/l pane  j/k nav  Tab next  N new  a act  i insert  [/] split  w wrap  f filter  s sort  t theme  ? help  q quit",
+            " h/l pane  j/k nav  / search  Tab next  N new  a act  i insert  f filter  s sort  t theme  ? help  q quit",
         ),
     };
 
@@ -1476,6 +1599,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         help_row(
             "f / s / t / w / r",
             "Filter / sort / theme / toggle wrap / refresh",
+            theme,
+        ),
+        help_row(
+            "/  (n / N in preview)",
+            "Filter agents (~term for scrollback) or search history",
             theme,
         ),
         Line::from(""),
@@ -3390,6 +3518,108 @@ fn parse_ansi_preview(raw_ansi: &str) -> Text<'static> {
                 .collect();
             Text::from(lines)
         }
+    }
+}
+
+pub(crate) fn format_search_match_count(total: usize, current: Option<usize>) -> String {
+    if total == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", current.unwrap_or(0) + 1, total)
+    }
+}
+
+pub(crate) fn render_inline_search_bar(
+    frame: &mut Frame,
+    area: Rect,
+    query: &str,
+    cursor: usize,
+    editing: bool,
+    suffix: &str,
+    theme: &Theme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let bg = if editing {
+        theme.selected_bg
+    } else {
+        theme.header_bg
+    };
+    let width = area.width as usize;
+    let suffix_w = suffix.width();
+    let prefix = "/";
+    let query_budget = width.saturating_sub(prefix.width() + suffix_w);
+
+    let chars: Vec<char> = query.chars().collect();
+    let clamped_cursor = cursor.min(chars.len());
+    let mut start_idx = 0usize;
+    let mut prefix_w = 0usize;
+    for &ch in &chars[..clamped_cursor] {
+        prefix_w += UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+    while start_idx < clamped_cursor && prefix_w >= query_budget && query_budget > 0 {
+        prefix_w = prefix_w.saturating_sub(UnicodeWidthChar::width(chars[start_idx]).unwrap_or(0));
+        start_idx += 1;
+    }
+
+    let mut visible_query = String::new();
+    let mut used_w = 0usize;
+    for &ch in &chars[start_idx..] {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used_w + cw > query_budget {
+            break;
+        }
+        visible_query.push(ch);
+        used_w += cw;
+    }
+
+    let pad_w = width.saturating_sub(prefix.width() + used_w + suffix_w);
+    let line = Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(theme.accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(visible_query, Style::default().fg(theme.text).bg(bg)),
+        Span::styled(" ".repeat(pad_w), Style::default().bg(bg)),
+        Span::styled(suffix, Style::default().fg(theme.muted).bg(bg)),
+    ]);
+
+    frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), area);
+
+    if editing {
+        let cursor_col = (prefix.width() + prefix_w).min(width.saturating_sub(1)) as u16;
+        frame.set_cursor_position((area.x + cursor_col, area.y));
+    }
+}
+
+pub(crate) fn apply_search_highlights(
+    text: &mut Text<'static>,
+    matches: &[PreviewSearchMatch],
+    active_index: Option<usize>,
+    match_style: Style,
+    active_style: Style,
+) {
+    for (idx, m) in matches.iter().enumerate() {
+        if m.line >= text.lines.len() {
+            continue;
+        }
+        let style = if active_index == Some(idx) {
+            active_style
+        } else {
+            match_style
+        };
+        highlight_line_columns(
+            &mut text.lines[m.line],
+            m.col_start,
+            Some(m.col_end),
+            style,
+            false,
+        );
     }
 }
 
