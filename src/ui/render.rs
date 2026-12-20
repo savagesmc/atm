@@ -20,6 +20,7 @@ use crate::ui::app::{
     AppState, DragState, FilterMode, FocusedPane, InputMode, PreviewSelection, SelectionMode,
     SoftWrapKind,
 };
+use crate::ui::diff_view;
 use crate::ui::launch_modal::{GitChoice, LaunchStep};
 use crate::ui::table;
 use crate::ui::theme::{adapt_preview_colors, Theme};
@@ -779,6 +780,10 @@ fn clean_pane_title(raw: &str, host: &str, agent: &AgentKind) -> Option<String> 
 }
 
 fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
+    if state.diff_view.open {
+        diff_view::render_diff_preview(frame, state, area, theme);
+        return;
+    }
     let selected = state.selected_pane().cloned();
     let border_color =
         if state.drag_state == DragState::ResizingSplit || state.mode == InputMode::Visual {
@@ -1062,10 +1067,15 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
                 " hjkl/Arrows select  w/b word  0/$ line  Ctrl+u/d/b/f page  v/V/Ctrl+V mode  y yank  Esc cancel",
             )
         }
+        InputMode::Browse if state.diff_view.open => (
+            " DIFF ",
+            theme.accent,
+            " D live  b scope  S split  F files  (/) file  {/} hunk  j/k scroll  v select  r refresh  h agents  ? help",
+        ),
         InputMode::Browse if state.focus == FocusedPane::Preview => (
             " NORMAL ",
             theme.border_focus,
-            " h agents  j/k scroll  Ctrl+b/f page  Ctrl+u/d half  gg/G top/bot  i insert  v/V/Ctrl+V select  a act  ? help  q quit",
+            " h agents  j/k scroll  Ctrl+b/f page  Ctrl+u/d half  gg/G top/bot  D diff  i insert  v select  a act  ? help",
         ),
         _ => (
             " AGENTS ",
@@ -1396,6 +1406,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         help_row(
             "PgDn/Up Ctrl+f/b/d/u",
             "Page / half-page scroll (gg / G top / bottom)",
+            theme,
+        ),
+        help_row(
+            "D / b / S / F",
+            "Toggle Git Diff / scope (working/branch) / split / files",
             theme,
         ),
         help_row(
@@ -3198,7 +3213,7 @@ fn parse_ansi_preview(raw_ansi: &str) -> Text<'static> {
     }
 }
 
-fn apply_selection_highlight(
+pub(crate) fn apply_selection_highlight(
     text: &mut Text<'static>,
     sel: PreviewSelection,
     sel_style: Style,

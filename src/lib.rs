@@ -3,6 +3,7 @@ pub mod agents;
 pub mod cli;
 pub mod config;
 pub mod detector;
+pub mod git_diff;
 pub mod hooks;
 pub mod launch;
 pub mod model;

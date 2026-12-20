@@ -5,8 +5,10 @@ use ratatui::layout::Rect;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::actions::{ImageAttachment, MAX_COMPOSER_ATTACHMENTS};
+use crate::git_diff::{DiffLayout, DiffScope};
 use crate::model::{HostHealth, PaneKey, TrackedPane};
 use crate::supervisor::DashboardSnapshot;
+use crate::ui::diff_view::DiffViewState;
 use crate::ui::launch_modal::LaunchModalState;
 use crate::ui::theme::{PreviewColorMode, ThemeName};
 
@@ -175,6 +177,7 @@ pub struct AppState {
     pub pending_select_key: Option<PaneKey>,
     pub modal_target: Option<PaneKey>,
     pub launch_modal: Option<LaunchModalState>,
+    pub diff_view: DiffViewState,
     pub mode: InputMode,
     pub focus: FocusedPane,
     pub pending_g_chord: bool,
@@ -219,6 +222,7 @@ impl AppState {
             pending_select_key: None,
             modal_target: None,
             launch_modal: None,
+            diff_view: DiffViewState::new(),
             mode: InputMode::Browse,
             focus: FocusedPane::Roster,
             pending_g_chord: false,
@@ -439,11 +443,19 @@ impl AppState {
     }
 
     pub fn scroll_preview_up(&mut self, lines: u16) {
-        let current = self.preview_scroll.unwrap_or(self.last_preview_max_scroll);
+        let current = self.effective_preview_scroll_y();
         self.preview_scroll = Some(current.saturating_sub(lines));
     }
 
     pub fn scroll_preview_down(&mut self, lines: u16) {
+        if self.diff_view.open {
+            let current = self.effective_preview_scroll_y();
+            let next = current
+                .saturating_add(lines)
+                .min(self.last_preview_max_scroll);
+            self.preview_scroll = Some(next);
+            return;
+        }
         let Some(current) = self.preview_scroll else {
             return;
         };
@@ -495,7 +507,125 @@ impl AppState {
     }
 
     pub fn snap_preview_bottom(&mut self) {
+        if self.diff_view.open {
+            self.preview_scroll = Some(self.last_preview_max_scroll);
+        } else {
+            self.preview_scroll = None;
+        }
+    }
+
+    pub fn toggle_diff_view(&mut self) -> bool {
+        self.pending_g_chord = false;
+        self.clear_preview_selection();
+        if self.mode == InputMode::Visual {
+            self.mode = InputMode::Browse;
+        }
+        if self.diff_view.open {
+            self.close_diff_view();
+            false
+        } else {
+            self.diff_view.open = true;
+            self.focus = FocusedPane::Preview;
+            self.preview_scroll = Some(0);
+            true
+        }
+    }
+
+    pub fn close_diff_view(&mut self) {
+        self.diff_view.open = false;
+        self.diff_view.summary_area = None;
         self.preview_scroll = None;
+        self.clear_preview_selection();
+    }
+
+    pub fn toggle_diff_scope(&mut self) -> DiffScope {
+        self.diff_view.scope = self.diff_view.scope.toggle();
+        self.preview_scroll = Some(0);
+        self.clear_preview_selection();
+        self.diff_view.scope
+    }
+
+    pub fn toggle_diff_layout(&mut self) -> DiffLayout {
+        self.diff_view.layout = self.diff_view.layout.toggle();
+        self.preview_scroll = Some(0);
+        self.clear_preview_selection();
+        self.diff_view.layout
+    }
+
+    pub fn toggle_diff_file_summary(&mut self) -> bool {
+        self.diff_view.show_file_summary = !self.diff_view.show_file_summary;
+        self.diff_view.show_file_summary
+    }
+
+    pub fn diff_jump_to_file_index(&mut self, idx: usize) -> bool {
+        if let Some(&offset) = self.diff_view.file_line_offsets.get(idx) {
+            let clamped = (offset.min(u16::MAX as usize) as u16).min(self.last_preview_max_scroll);
+            self.preview_scroll = Some(clamped);
+            return true;
+        }
+        false
+    }
+
+    pub fn diff_jump_next_file(&mut self) -> bool {
+        let cur = self.effective_preview_scroll_y() as usize;
+        if let Some(&next) = self
+            .diff_view
+            .file_line_offsets
+            .iter()
+            .find(|&&offset| offset > cur)
+        {
+            let clamped = (next.min(u16::MAX as usize) as u16).min(self.last_preview_max_scroll);
+            self.preview_scroll = Some(clamped);
+            return true;
+        }
+        false
+    }
+
+    pub fn diff_jump_prev_file(&mut self) -> bool {
+        let cur = self.effective_preview_scroll_y() as usize;
+        if let Some(&prev) = self
+            .diff_view
+            .file_line_offsets
+            .iter()
+            .rev()
+            .find(|&&offset| offset < cur)
+        {
+            let clamped = (prev.min(u16::MAX as usize) as u16).min(self.last_preview_max_scroll);
+            self.preview_scroll = Some(clamped);
+            return true;
+        }
+        false
+    }
+
+    pub fn diff_jump_next_hunk(&mut self) -> bool {
+        let cur = self.effective_preview_scroll_y() as usize;
+        if let Some(&next) = self
+            .diff_view
+            .hunk_line_offsets
+            .iter()
+            .find(|&&offset| offset > cur)
+        {
+            let clamped = (next.min(u16::MAX as usize) as u16).min(self.last_preview_max_scroll);
+            self.preview_scroll = Some(clamped);
+            return true;
+        }
+        false
+    }
+
+    pub fn diff_jump_prev_hunk(&mut self) -> bool {
+        let cur = self.effective_preview_scroll_y() as usize;
+        if let Some(&prev) = self
+            .diff_view
+            .hunk_line_offsets
+            .iter()
+            .rev()
+            .find(|&&offset| offset < cur)
+        {
+            let clamped = (prev.min(u16::MAX as usize) as u16).min(self.last_preview_max_scroll);
+            self.preview_scroll = Some(clamped);
+            return true;
+        }
+        false
     }
 
     pub fn visual_mode(&self) -> Option<SelectionMode> {
@@ -904,6 +1034,7 @@ impl AppState {
     fn effective_preview_scroll_y(&self) -> u16 {
         match self.preview_scroll {
             Some(offset) => offset.min(self.last_preview_max_scroll),
+            None if self.diff_view.open => 0,
             None => self.last_preview_max_scroll,
         }
     }
@@ -1242,7 +1373,7 @@ impl AppState {
     fn set_selected(&mut self, key: PaneKey) {
         if self.selected_key.as_ref() != Some(&key) {
             self.selected_key = Some(key);
-            self.preview_scroll = None;
+            self.preview_scroll = if self.diff_view.open { Some(0) } else { None };
             self.preview_selection = None;
             self.pending_g_chord = false;
             if self.mode == InputMode::Visual {
