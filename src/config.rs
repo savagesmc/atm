@@ -17,6 +17,25 @@ pub enum NotifyBackend {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyUrgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+
+impl NotifyUrgency {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationConfig {
@@ -26,6 +45,17 @@ pub struct NotificationConfig {
     pub on_waiting: bool,
     pub on_error: bool,
     pub cooldown_secs: u64,
+    pub click_to_focus: bool,
+    pub terminal_app: Option<String>,
+    pub done_urgency: NotifyUrgency,
+    pub waiting_urgency: NotifyUrgency,
+    pub error_urgency: NotifyUrgency,
+    pub done_sound: Option<String>,
+    pub waiting_sound: Option<String>,
+    pub error_sound: Option<String>,
+    pub done_cooldown_secs: Option<u64>,
+    pub waiting_cooldown_secs: Option<u64>,
+    pub error_cooldown_secs: Option<u64>,
 }
 
 impl Default for NotificationConfig {
@@ -37,6 +67,17 @@ impl Default for NotificationConfig {
             on_waiting: true,
             on_error: true,
             cooldown_secs: 15,
+            click_to_focus: true,
+            terminal_app: None,
+            done_urgency: NotifyUrgency::Low,
+            waiting_urgency: NotifyUrgency::Normal,
+            error_urgency: NotifyUrgency::Critical,
+            done_sound: None,
+            waiting_sound: None,
+            error_sound: None,
+            done_cooldown_secs: None,
+            waiting_cooldown_secs: None,
+            error_cooldown_secs: None,
         }
     }
 }
@@ -231,6 +272,15 @@ on_done = true
 on_waiting = true
 on_error = true
 cooldown_secs = 15
+click_to_focus = true
+# terminal_app = "Ghostty"
+done_urgency = "low"
+waiting_urgency = "normal"
+error_urgency = "critical"
+# waiting_sound = "Ping"
+# error_sound = "Basso"
+# waiting_cooldown_secs = 5
+# error_cooldown_secs = 5
 
 # Example remote host configuration:
 # [[hosts]]
