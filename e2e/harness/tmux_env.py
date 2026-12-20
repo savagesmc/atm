@@ -81,6 +81,7 @@ class LocalTmuxEnv:
         alt_screen: bool = False,
         tag: str = "",
         cwd: Path | None = None,
+        history_file: Path | None = None,
     ) -> SpawnedAgent:
         self._counter += 1
         session_name = session or f"e2e_{agent}_{self._counter}"
@@ -95,6 +96,7 @@ class LocalTmuxEnv:
             work_duration=work_duration,
             alt_screen=alt_screen,
             tag=tag,
+            history_file=str(history_file) if history_file else None,
         )
         # Run under a parent shell without `exec` so tmux/ps observe the agent as a
         # descendant process of the pane shell, matching interactive terminal usage.
@@ -158,6 +160,7 @@ class LocalTmuxEnv:
         work_duration: float,
         alt_screen: bool,
         tag: str,
+        history_file: str | None = None,
     ) -> str:
         agent_bin = str(self.sim_bin_dir / agent)
         argv = [
@@ -177,6 +180,8 @@ class LocalTmuxEnv:
             argv.append("--alt-screen")
         if tag:
             argv.extend(["--tag", tag])
+        if history_file:
+            argv.extend(["--history-file", history_file])
         return " ".join(shlex.quote(part) for part in argv)
 
     def read_transcript(self, spawned: SpawnedAgent) -> list[dict[str, Any]]:

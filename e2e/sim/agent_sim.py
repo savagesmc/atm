@@ -164,6 +164,7 @@ class AgentSimulator:
         alt_screen: bool,
         banner_tag: str,
         tokens_text: str | None,
+        history_file: Path | None = None,
     ) -> None:
         self.agent = agent
         self.profile = AGENT_PROFILES.get(agent, AGENT_PROFILES["claude"])
@@ -175,6 +176,16 @@ class AgentSimulator:
         self.alt_screen = alt_screen
         self.banner_tag = banner_tag
         self.tokens_text = tokens_text if tokens_text is not None else self.profile["tokens"]
+        self.scrollback_lines: list[str] = []
+        self.viewport_lines: list[str] = []
+        if history_file and history_file.is_file():
+            raw_hist = history_file.read_text(encoding="utf-8")
+            if "---VIEWPORT---" in raw_hist:
+                above, below = raw_hist.split("---VIEWPORT---", 1)
+                self.scrollback_lines = above.strip("\n").splitlines()
+                self.viewport_lines = below.strip("\n").splitlines()
+            else:
+                self.scrollback_lines = raw_hist.splitlines()
 
         self.input_buf = ""
         self.in_paste = False
@@ -266,6 +277,9 @@ class AgentSimulator:
         tag = f" [{self.banner_tag}]" if self.banner_tag else ""
         lines.append(f"\x1b[1;36m{self.profile['title']}{tag}\x1b[0m")
         lines.append(f"\x1b[32m{self.last_output}\x1b[0m")
+        if self.viewport_lines:
+            lines.append("")
+            lines.extend(self.viewport_lines)
         if self.attached_images:
             lines.append(f"Attached images: {len(self.attached_images)}")
         lines.append("")
@@ -508,6 +522,9 @@ class AgentSimulator:
                 sys.stdout.write("\x1b[?1049h")
             # Enable bracketed paste so tmux paste-buffer -p wraps pasted payloads.
             sys.stdout.write("\x1b[?2004h")
+            if self.scrollback_lines:
+                # Emit initial scrollback lines + padding so lines push into tmux history.
+                sys.stdout.write("\r\n".join(self.scrollback_lines) + "\r\n" * 24)
             sys.stdout.flush()
 
             self.transition(self.state, "started")
@@ -569,6 +586,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--tag", default=os.environ.get("ATM_SIM_TAG", ""))
     parser.add_argument("--tokens", default=os.environ.get("ATM_SIM_TOKENS"))
+    parser.add_argument("--history-file", default=os.environ.get("ATM_SIM_HISTORY_FILE"))
     return parser.parse_args()
 
 
@@ -576,6 +594,7 @@ def main() -> int:
     args = parse_args()
     agent = detect_agent_name(sys.argv[0], args.agent)
     transcript = Path(args.transcript) if args.transcript else None
+    history_file = Path(args.history_file) if args.history_file else None
     sim = AgentSimulator(
         agent=agent,
         initial_state=args.state,
@@ -586,6 +605,7 @@ def main() -> int:
         alt_screen=args.alt_screen,
         banner_tag=args.tag,
         tokens_text=args.tokens,
+        history_file=history_file,
     )
     return sim.run()
 

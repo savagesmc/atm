@@ -49,6 +49,8 @@ SPECIAL_KEYS: dict[str, bytes] = {
     "Ctrl+W": b"\x17",
     "Ctrl+X": b"\x18",
     "Ctrl+B": b"\x02",
+    "Ctrl+F": b"\x06",
+    "Ctrl+D": b"\x04",
 }
 
 
