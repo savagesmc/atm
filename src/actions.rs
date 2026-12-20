@@ -1537,8 +1537,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
@@ -1571,7 +1570,6 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
     Ok(out)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn b64_val(byte: u8) -> Result<u8, ActionError> {
     match byte {
         b'A'..=b'Z' => Ok(byte - b'A'),

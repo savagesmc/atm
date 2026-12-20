@@ -13,7 +13,8 @@ const MAX_UNTRACKED_FILE_BYTES: usize = 32 * 1024;
 const MAX_UNTRACKED_LINES: usize = 200;
 const MAX_INLINE_TOKENS: usize = 240;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffScope {
     #[default]
     WorkingTree,
@@ -59,7 +60,8 @@ impl DiffLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileStatus {
     Modified,
     Added,
@@ -80,7 +82,8 @@ impl FileStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffLineKind {
     Context,
     Addition,
@@ -88,7 +91,7 @@ pub enum DiffLineKind {
     Meta,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub old_line: Option<u32>,
@@ -96,7 +99,7 @@ pub struct DiffLine {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffHunk {
     pub header: String,
     pub old_start: u32,
@@ -104,7 +107,7 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffFile {
     pub path: String,
     pub old_path: Option<String>,
@@ -115,7 +118,7 @@ pub struct DiffFile {
     pub hunks: Vec<DiffHunk>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GitDiffReport {
     pub is_git_repo: bool,
     pub repo_root: Option<String>,

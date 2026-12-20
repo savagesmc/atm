@@ -81,6 +81,8 @@ atm update
 | `atm list` | `--config <PATH>`, `--host <SSH_TARGET>`, `--json`, `--all-panes` | Print detected agents sorted by urgency. |
 | `atm explain <HOST> <PANE_ID>` | `--config <PATH>` | Show tmux capabilities, metadata, process tree, detection tier, and recent lines. |
 | `atm install-hooks` | `--config <PATH>`, `--host <HOST>`, `--agent <AGENT>`, `--all`, `--dry-run`, `--uninstall` | Install, preview, or remove optional lifecycle hooks. |
+| `atm serve` | `--bind <IP>`, `--port <PORT>`, `--read-only`, `--token <TOKEN>`, `--host <SSH_TARGET>` | Start the local HTTP/SSE API server and embedded web UI. |
+| `atm web` | `--bind <IP>`, `--port <PORT>`, `--read-only`, `--token <TOKEN>`, `--no-open`, `--host <SSH_TARGET>` | Start the embedded web UI server and open it in the default browser. |
 | `atm update` | `--check`, `--version <TAG>`, `--force`, `--json` | Check GitHub Releases or self-update with SHA-256 verification. |
 
 ## Documentation

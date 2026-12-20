@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="tokyo-night">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>atm — Agentic Tmux Manager</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="brand-cluster">
+        <button id="mobile-roster-btn" class="icon-btn mobile-only" title="Toggle Agents">Agents</button>
+        <span class="brand-mark">ATM</span>
+        <span id="conn-pill" class="conn-pill connecting">CONNECTING</span>
+        <span id="readonly-pill" class="badge-pill hidden">READ-ONLY</span>
+        <div id="host-pills" class="host-pills"></div>
+      </div>
+      <div class="toolbar">
+        <input id="search-input" class="search-input" type="search" placeholder="Filter agents (/)..." autocomplete="off">
+        <select id="theme-select" class="select-ctrl" title="Theme (t)"></select>
+        <button id="notify-btn" class="tool-btn" title="Browser Desktop Notifications">Notify: Off</button>
+        <button id="pin-btn" class="tool-btn" title="Pin/Unpin Split View (p)">Pin Split</button>
+        <button id="diff-btn" class="tool-btn" title="Toggle Git Diff (D)">Diff</button>
+        <button id="launch-btn" class="tool-btn primary" title="Launch Agent (N)">+ Launch</button>
+        <button id="refresh-btn" class="tool-btn" title="Refresh (r)">Refresh</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside id="roster-panel" class="roster-panel">
+        <div class="roster-header">
+          <span id="roster-title">AGENTS (0)</span>
+          <div class="roster-filters">
+            <button id="filter-all" class="chip active" data-filter="all">All</button>
+            <button id="filter-attn" class="chip" data-filter="attention">Attention</button>
+          </div>
+        </div>
+        <div id="roster-list" class="roster-list"></div>
+      </aside>
+
+      <main class="stage">
+        <div id="preview-grid" class="preview-grid">
+          <section id="pinned-stage" class="pane-card pinned-card hidden">
+            <div class="pane-header">
+              <div class="pane-title-wrap">
+                <span class="pin-badge">PIN</span>
+                <span id="pinned-title" class="pane-title">Pinned pane</span>
+              </div>
+              <div class="pane-actions">
+                <button id="unpin-btn" class="mini-btn">Unpin</button>
+              </div>
+            </div>
+            <div id="pinned-terminal" class="terminal-view"></div>
+          </section>
+
+          <section id="active-stage" class="pane-card active-card">
+            <div class="pane-header">
+              <div class="pane-title-wrap">
+                <span id="active-state-badge" class="state-badge idle">IDLE</span>
+                <span id="active-title" class="pane-title">Select an agent pane</span>
+                <span id="active-pr-badge" class="pr-badge hidden"></span>
+              </div>
+              <div class="pane-actions">
+                <span id="active-tokens" class="token-pill hidden"></span>
+                <button id="wrap-btn" class="mini-btn" title="Toggle line wrap (w)">Wrap: On</button>
+                <button id="rename-btn" class="mini-btn" title="Rename agent (,)">Rename</button>
+                <button id="qa-toggle-btn" class="mini-btn" title="Quick Actions (a)">Actions</button>
+                <button id="compose-toggle-btn" class="mini-btn accent" title="Prompt Composer (i)">Prompt</button>
+              </div>
+            </div>
+
+            <div id="conflict-banner" class="conflict-banner hidden"></div>
+
+            <div id="terminal-container" class="terminal-view"></div>
+
+            <div id="diff-container" class="diff-view hidden">
+              <div class="diff-toolbar">
+                <div class="diff-meta">
+                  <span id="diff-branch" class="diff-branch"></span>
+                  <span id="diff-stats" class="diff-stats"></span>
+                </div>
+                <div class="diff-controls">
+                  <button id="diff-scope-btn" class="mini-btn">Scope: Working Tree</button>
+                  <button id="diff-layout-btn" class="mini-btn">Layout: Unified</button>
+                  <button id="diff-refresh-btn" class="mini-btn">Reload Diff</button>
+                  <button id="diff-close-btn" class="mini-btn">Close (D)</button>
+                </div>
+              </div>
+              <div class="diff-body">
+                <nav id="diff-files" class="diff-files"></nav>
+                <div id="diff-content" class="diff-content"></div>
+              </div>
+            </div>
+
+            <div id="qa-bar" class="qa-bar hidden">
+              <div class="qa-group">
+                <button class="qa-key approve" data-key="yes">y Yes</button>
+                <button class="qa-key reject" data-key="no">n No</button>
+                <button class="qa-key" data-key="enter">Enter</button>
+                <button class="qa-key" data-key="1">1</button>
+                <button class="qa-key" data-key="2">2</button>
+                <button class="qa-key" data-key="3">3</button>
+                <button class="qa-key" data-key="4">4</button>
+                <button class="qa-key" data-key="up">Up</button>
+                <button class="qa-key" data-key="down">Down</button>
+                <button class="qa-key" data-key="tab">Tab</button>
+                <button class="qa-key" data-key="space">Space</button>
+                <button class="qa-key" data-key="escape">Esc</button>
+                <button class="qa-key danger" data-key="interrupt">Ctrl+C</button>
+              </div>
+            </div>
+
+            <div id="composer-bar" class="composer-bar hidden">
+              <div id="attachment-strip" class="attachment-strip hidden"></div>
+              <div class="composer-row">
+                <textarea id="composer-input" rows="3" placeholder="Send prompt to selected agent... Paste or drop images here. Ctrl+Enter to send."></textarea>
+                <div class="composer-controls">
+                  <label class="mini-btn file-btn">
+                    + Image
+                    <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+                  </label>
+                  <button id="composer-send-btn" class="tool-btn primary">Send</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <footer class="statusbar">
+      <span id="status-message">Ready. Shortcuts: j/k select · Tab attention · a actions · i prompt · D diff · S split diff · p pin · N launch · , rename · t theme</span>
+      <span id="version-label" class="muted"></span>
+    </footer>
+  </div>
+
+  <!-- Auth Modal -->
+  <div id="auth-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2>Authenticate Session</h2>
+      <p class="muted">Enter the bearer token printed by <code>atm serve</code> or <code>atm web</code>.</p>
+      <input id="auth-token-input" class="text-input" type="password" placeholder="Paste session token...">
+      <p id="auth-error" class="error-text hidden"></p>
+      <div class="modal-actions">
+        <button id="auth-submit-btn" class="tool-btn primary">Unlock Dashboard</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Modal -->
+  <div id="rename-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2>Rename Agent Pane</h2>
+      <p class="muted">Sets <code>@atm_name</code> and the tmux window title. Submit empty to reset.</p>
+      <input id="rename-input" class="text-input" type="text" maxlength="48" placeholder="Session name...">
+      <div class="modal-actions">
+        <button id="rename-cancel-btn" class="tool-btn">Cancel</button>
+        <button id="rename-save-btn" class="tool-btn primary">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Launch Wizard Modal -->
+  <div id="launch-modal" class="modal-backdrop hidden">
+    <div class="modal-card wide">
+      <h2>Launch New Agent</h2>
+      <div class="form-grid">
+        <label>Host
+          <select id="launch-host" class="select-ctrl full"></select>
+        </label>
+        <label>Agent
+          <select id="launch-agent" class="select-ctrl full"></select>
+        </label>
+        <label class="span-2">Directory
+          <div class="inline-field">
+            <input id="launch-dir" class="text-input" type="text" placeholder="/path/to/repo" list="launch-dir-list">
+            <datalist id="launch-dir-list"></datalist>
+            <button id="launch-inspect-dir-btn" class="tool-btn">Inspect</button>
+          </div>
+        </label>
+        <label>Git Action
+          <select id="launch-git-mode" class="select-ctrl full">
+            <option value="use_as_is">Use current checkout as-is</option>
+            <option value="create_worktree">Create sibling git worktree + new branch</option>
+            <option value="create_branch">Create &amp; switch to new branch here</option>
+          </select>
+        </label>
+        <label>Branch Name
+          <input id="launch-branch" class="text-input" type="text" placeholder="feat/my-task">
+        </label>
+        <label class="span-2 hidden" id="launch-issues-wrap">GitHub Issue (optional)
+          <select id="launch-issue-select" class="select-ctrl full"></select>
+        </label>
+        <label>Tmux Placement
+          <select id="launch-tmux-mode" class="select-ctrl full">
+            <option value="new_session">Create new detached tmux session</option>
+            <option value="new_window">Add new window to existing session</option>
+          </select>
+        </label>
+        <label>Tmux Session Name
+          <input id="launch-session" class="text-input" type="text" placeholder="project-agent">
+        </label>
+      </div>
+      <p id="launch-status" class="muted"></p>
+      <p id="launch-error" class="error-text hidden"></p>
+      <div class="modal-actions">
+        <button id="launch-cancel-btn" class="tool-btn">Cancel</button>
+        <button id="launch-submit-btn" class="tool-btn primary">Launch Agent</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
