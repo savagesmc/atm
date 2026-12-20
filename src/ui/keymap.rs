@@ -32,6 +32,17 @@ pub enum UiCommand {
     DiffPrevHunk,
     EnterCompose,
     ExitCompose,
+    EnterRename,
+    RenameChar(char),
+    RenameBackspace,
+    RenameDelete,
+    RenameLeft,
+    RenameRight,
+    RenameHome,
+    RenameEnd,
+    RenameClear,
+    RenameDeleteWord,
+    RenameSubmit,
     EnterQuickAction,
     EnterLaunch,
     CancelModal,
@@ -119,6 +130,7 @@ pub fn map_key_event_for_context(mode: InputMode, focus: FocusedPane, key: KeyEv
         InputMode::Visual => map_visual_key(key),
         InputMode::QuickAction => map_quick_action_key(key),
         InputMode::Compose => map_compose_key(key),
+        InputMode::Rename => map_rename_key(key),
         InputMode::Launch => map_launch_key(key),
         InputMode::Help => map_help_key(key),
     }
@@ -170,6 +182,7 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Home => UiCommand::SnapPreviewTop,
         KeyCode::Char('G') | KeyCode::End => UiCommand::SnapPreviewBottom,
         KeyCode::Char('i') => UiCommand::EnterCompose,
+        KeyCode::Char(',') | KeyCode::Char('R') => UiCommand::EnterRename,
         KeyCode::Char('D') => UiCommand::ToggleDiffView,
         KeyCode::Char('b') => UiCommand::ToggleDiffScope,
         KeyCode::Char('S') => UiCommand::ToggleDiffLayout,
@@ -303,6 +316,34 @@ fn map_compose_key(key: KeyEvent) -> UiCommand {
         KeyCode::End => UiCommand::ComposeEnd,
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
             UiCommand::ComposeChar(ch)
+        }
+        _ => UiCommand::None,
+    }
+}
+
+fn map_rename_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::RenameClear,
+            KeyCode::Char('w') | KeyCode::Char('W') => UiCommand::RenameDeleteWord,
+            KeyCode::Char('a') | KeyCode::Char('A') => UiCommand::RenameHome,
+            KeyCode::Char('e') | KeyCode::Char('E') => UiCommand::RenameEnd,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc => UiCommand::CancelModal,
+        KeyCode::Enter => UiCommand::RenameSubmit,
+        KeyCode::Backspace => UiCommand::RenameBackspace,
+        KeyCode::Delete => UiCommand::RenameDelete,
+        KeyCode::Left => UiCommand::RenameLeft,
+        KeyCode::Right => UiCommand::RenameRight,
+        KeyCode::Home => UiCommand::RenameHome,
+        KeyCode::End => UiCommand::RenameEnd,
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+            UiCommand::RenameChar(ch)
         }
         _ => UiCommand::None,
     }

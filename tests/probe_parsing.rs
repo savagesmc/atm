@@ -63,9 +63,50 @@ Still inside %1 capture!
     assert_eq!(pane.hook_agent.as_deref(), Some("claude"));
     assert_eq!(pane.hook_ts, Some(1700000000));
     assert_eq!(pane.hook_detail.as_deref(), Some("editing main.rs"));
+    assert_eq!(pane.custom_name, None);
     let captured = pane.captured_ansi.as_deref().expect("capture present");
     assert!(captured.contains("__ATM_BOUNDARY_deadbeefdeadbeef__ PANES"));
     assert!(captured.contains("Still inside %1 capture!"));
+}
+
+#[test]
+fn parses_custom_atm_name_from_pane_row() {
+    let sentinel = "__ATM_NAME_TEST__";
+    let pane_row = tab_line(&[
+        "work",
+        "1",
+        "0",
+        "API Refactor",
+        "0",
+        "%4",
+        "0",
+        "1000",
+        "claude",
+        "Claude Code",
+        "/tmp/repo",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "0",
+        "120",
+        "40",
+        "1",
+        "API Refactor",
+    ]);
+    let stdout = format!(
+        "{sentinel} VERSION\ntmux 3.5a\n{sentinel} PANES\n{pane_row}\n{sentinel} PS\n{sentinel} END\n"
+    );
+    let result = parse_probe_output("local", sentinel, &stdout).expect("parse custom name");
+    assert_eq!(result.panes.len(), 1);
+    assert_eq!(result.panes[0].custom_name.as_deref(), Some("API Refactor"));
+    assert!(result.panes[0].atm_launched);
 }
 
 #[test]

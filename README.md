@@ -288,6 +288,7 @@ Use `h`/`Left` to focus the **Agents** pane and `l`/`Right` (or `Enter` from Age
 | `N` / `+` | Open the Launch New Agent wizard for local or remote hosts. |
 | `a` | Open the Quick-Action bar docked at the bottom of the Working pane. |
 | `i` | Enter Insert mode and open the yellow Prompt Composer at the bottom of the Working pane (`Esc` returns to Navigate mode while keeping the draft; `Ctrl+c` discards it). |
+| `,` / `R` | Rename the selected agent (sets `@atm_name` on the pane and runs `tmux rename-window`; submit empty to reset). |
 | `g` | Jump the local `tmux` client to the selected local pane from Agents (requires `$TMUX`). |
 | `c` | Copy a pane locator command to the clipboard (OSC 52 fallback). |
 | `f` | Cycle filter: `All`, `Attention`, and each monitored host. |

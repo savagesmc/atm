@@ -379,6 +379,72 @@ async fn bracketed_paste_to_pane(
     Ok(())
 }
 
+const MAX_AGENT_NAME_CHARS: usize = 80;
+
+/// Sanitizes a user-supplied agent display / tmux window name by stripping control
+/// characters, collapsing whitespace runs to single spaces, trimming, and capping length.
+pub fn sanitize_agent_name(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_AGENT_NAME_CHARS));
+    let mut last_was_space = true;
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' {
+            if !last_was_space {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        cleaned.push(ch);
+        last_was_space = false;
+        if cleaned.chars().count() >= MAX_AGENT_NAME_CHARS {
+            break;
+        }
+    }
+    cleaned.trim_end().to_string()
+}
+
+/// Renames an agent pane by updating both `@atm_name` on the tmux pane and the
+/// containing tmux window title (`rename-window`).
+///
+/// Passing an empty/whitespace name clears `@atm_name` and re-enables tmux
+/// `automatic-rename` on the window.
+pub async fn rename_agent_pane(
+    transport: &dyn HostTransport,
+    pane_id: &str,
+    new_name: &str,
+) -> Result<Option<String>, ActionError> {
+    let sanitized = sanitize_agent_name(new_name);
+    if sanitized.is_empty() {
+        transport
+            .exec_tmux(&["set-option", "-pu", "-t", pane_id, "@atm_name"], None)
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+        let _ = transport
+            .exec_tmux(
+                &["set-window-option", "-t", pane_id, "automatic-rename", "on"],
+                None,
+            )
+            .await;
+        Ok(None)
+    } else {
+        transport
+            .exec_tmux(
+                &["set-option", "-p", "-t", pane_id, "@atm_name", &sanitized],
+                None,
+            )
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+        transport
+            .exec_tmux(&["rename-window", "-t", pane_id, &sanitized], None)
+            .await
+            .map_err(|err| ActionError::Transport(err.to_string()))?;
+        Ok(Some(sanitized))
+    }
+}
+
 /// Switches the active local tmux client to the target session, window, and pane.
 ///
 /// Only runs when `$TMUX` is set and never runs `attach-session` or any layout-

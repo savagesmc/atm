@@ -30,8 +30,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
     copy_to_clipboard, format_pane_locator, jump_to_local_pane, osc52_clipboard_sequence,
-    read_clipboard_content, send_prompt_with_attachments, send_quick_key,
-    try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
+    read_clipboard_content, rename_agent_pane, sanitize_agent_name, send_prompt_with_attachments,
+    send_quick_key, try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
     MAX_COMPOSER_ATTACHMENTS,
 };
 use crate::config::{log_path, Config, CustomAgentConfig};
@@ -345,6 +345,12 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                     maybe_spawn_dir_listing(modal, &supervisor, &launch_tx);
                                     needs_redraw = true;
                                 }
+                            }
+                        }
+                        InputMode::Rename => {
+                            if !text.is_empty() {
+                                app.rename_insert_str(&text);
+                                needs_redraw = true;
                             }
                         }
                         InputMode::Visual | InputMode::QuickAction | InputMode::Help => {}
@@ -713,6 +719,61 @@ fn handle_command(
         }
         UiCommand::ExitCompose => {
             app.exit_compose_preserve_draft();
+            false
+        }
+        UiCommand::EnterRename => {
+            if !app.enter_rename() {
+                app.set_toast("No pane selected", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::RenameChar(ch) => {
+            app.rename_insert_char(ch);
+            false
+        }
+        UiCommand::RenameBackspace => {
+            app.rename_backspace();
+            false
+        }
+        UiCommand::RenameDelete => {
+            app.rename_delete();
+            false
+        }
+        UiCommand::RenameLeft => {
+            app.rename_move_left();
+            false
+        }
+        UiCommand::RenameRight => {
+            app.rename_move_right();
+            false
+        }
+        UiCommand::RenameHome => {
+            app.rename_move_home();
+            false
+        }
+        UiCommand::RenameEnd => {
+            app.rename_move_end();
+            false
+        }
+        UiCommand::RenameClear => {
+            app.rename_clear();
+            false
+        }
+        UiCommand::RenameDeleteWord => {
+            app.rename_delete_word();
+            false
+        }
+        UiCommand::RenameSubmit => {
+            let Some(pane) = app.modal_target_pane().cloned() else {
+                app.cancel_modal();
+                app.set_toast("Target pane closed; rename cancelled", true, Instant::now());
+                return false;
+            };
+            let sanitized = sanitize_agent_name(&app.rename_input);
+            let optimistic = (!sanitized.is_empty()).then_some(sanitized.clone());
+            app.apply_optimistic_rename(&pane.key, optimistic);
+            app.cancel_modal();
+            spawn_rename_agent(pane, sanitized, supervisor, action_tx.clone());
             false
         }
         UiCommand::EnterQuickAction => {
@@ -1532,6 +1593,52 @@ fn handle_pasted_text_in_browse(app: &mut AppState, text: &str) {
         }
         Err(err) => app.set_toast(err.to_string(), true, Instant::now()),
     }
+}
+
+fn spawn_rename_agent(
+    pane: TrackedPane,
+    new_name: String,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<ActionFeedback>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = tx.send(ActionFeedback {
+            message: format!("No transport available for host '{}'", pane.key.host),
+            is_error: true,
+            trigger_refresh: false,
+            terminal_alert: None,
+        });
+        return;
+    };
+
+    tokio::spawn(async move {
+        match rename_agent_pane(transport.as_ref(), &pane.key.pane_id, &new_name).await {
+            Ok(Some(name)) => {
+                let _ = tx.send(ActionFeedback {
+                    message: format!("Renamed {} to \"{name}\"", pane.key),
+                    is_error: false,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+            Ok(None) => {
+                let _ = tx.send(ActionFeedback {
+                    message: format!("Reset custom name for {}", pane.key),
+                    is_error: false,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(ActionFeedback {
+                    message: format!("Rename failed: {err}"),
+                    is_error: true,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+        }
+    });
 }
 
 fn spawn_clipboard_paste(
