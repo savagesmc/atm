@@ -4582,3 +4582,31 @@ fn lifecycle_modal_requires_explicit_force_for_dirty_worktree_and_renders() {
     assert_eq!(app.mode, InputMode::Browse);
     assert!(app.lifecycle_modal.is_none());
 }
+
+#[test]
+fn roster_displays_done_outcome_summary_while_preserving_wait_priority() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[2].raw.custom_name = Some("Checkout API".to_string());
+    snap.panes[2].state = AgentState::Done {
+        detail: Some("3 files (+42/-8), 19 passed".to_string()),
+    };
+    snap.panes[1].raw.custom_name = Some("Payments".to_string());
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(160, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render done summary");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(
+        rendered.contains("Checkout API") && rendered.contains("3 files (+42/-8), 19 passed"),
+        "DONE row should show title and outcome summary: {rendered}"
+    );
+    assert!(
+        rendered.contains("Payments") && rendered.contains("needs permission"),
+        "WAIT row must preserve alert detail priority: {rendered}"
+    );
+}

@@ -655,6 +655,38 @@ fn build_roster_item<'a>(
                 ));
             }
         }
+        (Some(title), Some(summary))
+            if pane.state.is_done() && !summary.eq_ignore_ascii_case(&title) =>
+        {
+            let sep_w = 3; // " · "
+            if title.width() + sep_w + summary.width() <= line1_budget {
+                line1_spans.push(Span::styled(
+                    title,
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ));
+                line1_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                line1_spans.push(Span::styled(summary, Style::default().fg(theme.done)));
+            } else if line1_budget >= 20 {
+                let title_budget = (line1_budget / 2).min(title.width()).max(8);
+                let summary_budget = line1_budget.saturating_sub(sep_w + title_budget);
+                line1_spans.push(Span::styled(
+                    truncate_to_width(&title, title_budget),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ));
+                if summary_budget >= 6 {
+                    line1_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                    line1_spans.push(Span::styled(
+                        truncate_to_width(&summary, summary_budget),
+                        Style::default().fg(theme.done),
+                    ));
+                }
+            } else {
+                line1_spans.push(Span::styled(
+                    truncate_to_width(&title, line1_budget),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         (Some(title), _) => {
             line1_spans.push(Span::styled(
                 truncate_to_width(&title, line1_budget),

@@ -1180,3 +1180,152 @@ fn osc94_accepts_tmux_3_8_named_progress_bar_states() {
     assert_eq!(det.source, DetectionSource::Heuristic);
     assert!(det.state.is_idle());
 }
+
+#[test]
+fn done_outcome_summary_extracts_tests_files_and_final_line() {
+    use atm::detector::extract_done_outcome_summary;
+
+    // 1. Both diff stat and cargo test summary combine cleanly.
+    let lines: Vec<String> = [
+        "Updated authentication middleware.",
+        " 4 files changed, 120 insertions(+), 15 deletions(-)",
+        "test result: ok. 57 passed; 0 failed; 0 ignored",
+        "────────────────────────────────────────",
+        "❯ ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        extract_done_outcome_summary(&lines).as_deref(),
+        Some("4 files (+120/-15), 57 passed")
+    );
+
+    // 2. Pytest failure summary.
+    let pytest_lines: Vec<String> = [
+        "=== short test summary info ===",
+        "======== 13 passed, 2 failed in 4.12s ========",
+        "❯ ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        extract_done_outcome_summary(&pytest_lines).as_deref(),
+        Some("13 passed, 2 failed")
+    );
+
+    // 3. Jest / Vitest summary.
+    let jest_lines: Vec<String> = [
+        "Test Files  3 passed (3)",
+        "Tests       14 passed (14)",
+        "› ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        extract_done_outcome_summary(&jest_lines).as_deref(),
+        Some("14 passed")
+    );
+
+    // 4. Final response sentence fallback ignoring chrome/footer/prompt lines.
+    let prose_lines: Vec<String> = [
+        "Checking configuration...",
+        "Added rate limiting to the login endpoint and updated API docs.",
+        "────────────────────────────────────────",
+        "? for shortcuts   ctx 42%   $0.14",
+        "❯ ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        extract_done_outcome_summary(&prose_lines).as_deref(),
+        Some("Added rate limiting to the login endpoint and updated API docs.")
+    );
+
+    // 5. Pure chrome returns None.
+    let chrome_only: Vec<String> = ["────────────────────", "? for shortcuts", "❯ "]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(extract_done_outcome_summary(&chrome_only), None);
+}
+
+#[test]
+fn done_detection_and_hysteresis_enrich_generic_detail_with_outcome_summary() {
+    let cfg = Config::default();
+    let t0 = Utc.with_ymd_and_hms(2026, 2, 1, 10, 0, 0).unwrap();
+
+    // 1. Hook DONE with generic detail gets enriched from captured ANSI.
+    let mut hooked = base_pane("claude");
+    hooked.hook_state = Some("done".to_string());
+    hooked.hook_detail = Some("turn complete".to_string());
+    hooked.hook_ts = Some(t0.timestamp());
+    hooked.captured_ansi = Some(
+        " 2 files changed, 34 insertions(+), 4 deletions(-)\ntest result: ok. 12 passed; 0 failed\n❯ "
+            .to_string(),
+    );
+    let det = detect_pane(&hooked, &cfg, t0).expect("hooked done");
+    assert!(det.state.is_done());
+    assert_eq!(det.state.detail(), Some("2 files (+34/-4), 12 passed"));
+
+    // 2. Explicit non-generic hook detail is preserved untouched.
+    let mut explicit = base_pane("claude");
+    explicit.hook_state = Some("done".to_string());
+    explicit.hook_detail = Some("Deployed release v2.4".to_string());
+    explicit.hook_ts = Some(t0.timestamp());
+    explicit.captured_ansi = Some("test result: ok. 5 passed; 0 failed\n❯ ".to_string());
+    let det2 = detect_pane(&explicit, &cfg, t0).expect("explicit done");
+    assert_eq!(det2.state.detail(), Some("Deployed release v2.4"));
+
+    // 3. Heuristic Working -> Idle hysteresis settles into Done with extracted summary.
+    let mut tracker = StateTracker::new(2000);
+    let mut working = base_pane("claude");
+    working.captured_ansi = Some("⠋ Running cargo test...\nEsc to interrupt".to_string());
+    let d_work = detect_pane(&working, &cfg, t0).expect("working");
+    let p0 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![working.clone()],
+        unmanaged_agents: vec![],
+        probed_at: t0,
+    };
+    tracker.update_host(&p0, vec![(working, d_work)]);
+
+    let mut settled = base_pane("claude");
+    settled.captured_ansi =
+        Some("Refactored parser cleanly.\ntest result: ok. 28 passed; 0 failed\n❯ ".to_string());
+    let t1 = t0 + Duration::milliseconds(500);
+    let d_idle1 = detect_pane(&settled, &cfg, t1).expect("idle 1");
+    let p1 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![settled.clone()],
+        unmanaged_agents: vec![],
+        probed_at: t1,
+    };
+    tracker.update_host(&p1, vec![(settled.clone(), d_idle1)]);
+
+    let t2 = t1 + Duration::milliseconds(2500);
+    let d_idle2 = detect_pane(&settled, &cfg, t2).expect("idle 2");
+    let p2 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![settled.clone()],
+        unmanaged_agents: vec![],
+        probed_at: t2,
+    };
+    let events = tracker.update_host(&p2, vec![(settled, d_idle2)]);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StateEvent::BecameDone {
+            detail: Some(d),
+            ..
+        } if d == "28 passed"
+    )));
+    let tracked = tracker.get(&PaneKey::new("local", "%1")).expect("tracked");
+    assert!(tracked.state.is_done());
+    assert_eq!(tracked.state.detail(), Some("28 passed"));
+}
