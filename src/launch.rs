@@ -39,6 +39,7 @@ pub fn agent_supports_resume(agent: &AgentKind) -> bool {
             | AgentKind::Pi
             | AgentKind::Hermes
             | AgentKind::Agy
+            | AgentKind::Gemini
     )
 }
 
@@ -69,8 +70,9 @@ pub fn build_agent_launch_command(
                 AgentKind::Pi => Ok(format!("{cmd} --session {q}")),
                 AgentKind::Hermes => Ok(format!("{cmd} --resume {q}")),
                 AgentKind::Agy => Ok(format!("{cmd} --resume {q}")),
-                AgentKind::Custom(name) => {
-                    bail!("agent '{name}' does not support session resume")
+                AgentKind::Gemini => Ok(format!("{cmd} --resume {q}")),
+                other => {
+                    bail!("agent '{other}' does not support session resume")
                 }
             }
         }

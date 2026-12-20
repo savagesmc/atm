@@ -1329,3 +1329,159 @@ fn done_detection_and_hysteresis_enrich_generic_detail_with_outcome_summary() {
     assert!(tracked.state.is_done());
     assert_eq!(tracked.state.detail(), Some("28 passed"));
 }
+
+#[test]
+fn detects_gemini_aider_and_amazonq_across_all_states_and_tokens() {
+    let cfg = Config::default();
+    let t0 = Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap();
+
+    // 1. Gemini CLI (node wrapper + direct binary)
+    let mut gemini = base_pane("node");
+    gemini.child_commands =
+        vec!["node /usr/local/lib/node_modules/@google/gemini-cli/dist/index.js".into()];
+    gemini.captured_ansi = Some("⠋ Thinking...\nEsc to cancel".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini working");
+    assert_eq!(d.agent, AgentKind::Gemini);
+    assert!(d.state.is_working());
+
+    gemini.captured_ansi =
+        Some("Allow execution of: run_shell_command?\n1. Yes, allow once".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini waiting permission");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Permission,
+            ..
+        }
+    ));
+
+    gemini.captured_ansi = Some("Set GEMINI_API_KEY or Login with Google".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini waiting auth");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Auth,
+            ..
+        }
+    ));
+
+    gemini.captured_ansi = Some("Gemini API error: RESOURCE_EXHAUSTED (429)".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini error");
+    assert!(d.state.is_error());
+
+    gemini.captured_ansi = Some("Updated README.\n✦ Type your message or @path/to/file\n> ".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini idle");
+    assert!(d.state.is_idle());
+
+    // 2. Aider (python wrapper + token footer)
+    let mut aider = base_pane("python3");
+    aider.child_commands = vec!["python3 -m aider --model sonnet".into()];
+    aider.captured_ansi = Some("⠙ Waiting for claude-3-7-sonnet...\nCtrl-C to interrupt".into());
+    let d = detect_pane(&aider, &cfg, t0).expect("aider working");
+    assert_eq!(d.agent, AgentKind::Aider);
+    assert!(d.state.is_working());
+
+    aider.captured_ansi = Some("Run shell command? (Y)es/(N)o [Yes]:".into());
+    let d = detect_pane(&aider, &cfg, t0).expect("aider waiting");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Permission,
+            ..
+        }
+    ));
+
+    aider.captured_ansi = Some("litellm.RateLimitError: quota exceeded".into());
+    let d = detect_pane(&aider, &cfg, t0).expect("aider error");
+    assert!(d.state.is_error());
+
+    aider.captured_ansi =
+        Some("Tokens: 4.2k sent, 1.1k received. Cost: $0.03 message\ncode> ".into());
+    let d = detect_pane(&aider, &cfg, t0).expect("aider idle");
+    assert!(d.state.is_idle());
+    let tokens = d.tokens.expect("aider footer tokens parsed");
+    assert_eq!(tokens.input_tokens, Some(4_200));
+    assert_eq!(tokens.output_tokens, Some(1_100));
+
+    // 3. Amazon Q Developer CLI (`q chat`)
+    let mut amazonq = base_pane("q");
+    amazonq.child_commands = vec!["q chat".into()];
+    amazonq.captured_ansi = Some("⠹ Thinking...\nCtrl+C to cancel".into());
+    let d = detect_pane(&amazonq, &cfg, t0).expect("amazonq working");
+    assert_eq!(d.agent, AgentKind::AmazonQ);
+    assert!(d.state.is_working());
+
+    amazonq.captured_ansi = Some("Allow this action? [y/n/t]:".into());
+    let d = detect_pane(&amazonq, &cfg, t0).expect("amazonq waiting");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Permission,
+            ..
+        }
+    ));
+
+    amazonq.captured_ansi = Some("ThrottlingException: rate limit exceeded".into());
+    let d = detect_pane(&amazonq, &cfg, t0).expect("amazonq error");
+    assert!(d.state.is_error());
+
+    amazonq.captured_ansi = Some("Done updating stack.\n> ".into());
+    let d = detect_pane(&amazonq, &cfg, t0).expect("amazonq idle");
+    assert!(d.state.is_idle());
+
+    // 4. Verify Done transition via StateTracker hysteresis for Gemini CLI.
+    let mut tracker = StateTracker::new(1000);
+    let mut g_work = base_pane("gemini");
+    g_work.captured_ansi = Some("⠋ Thinking...\nEsc to cancel".into());
+    let dw = detect_pane(&g_work, &cfg, t0).expect("g_work");
+    tracker.update_host(
+        &HostProbeResult {
+            host: "local".into(),
+            tmux_version: None,
+            panes: vec![g_work.clone()],
+            unmanaged_agents: vec![],
+            probed_at: t0,
+        },
+        vec![(g_work, dw)],
+    );
+
+    let mut g_idle = base_pane("gemini");
+    g_idle.captured_ansi = Some("test result: ok. 9 passed; 0 failed\n> ".into());
+    let t1 = t0 + Duration::milliseconds(200);
+    let di1 = detect_pane(&g_idle, &cfg, t1).expect("g_idle 1");
+    tracker.update_host(
+        &HostProbeResult {
+            host: "local".into(),
+            tmux_version: None,
+            panes: vec![g_idle.clone()],
+            unmanaged_agents: vec![],
+            probed_at: t1,
+        },
+        vec![(g_idle.clone(), di1)],
+    );
+    let t2 = t1 + Duration::milliseconds(1500);
+    let di2 = detect_pane(&g_idle, &cfg, t2).expect("g_idle 2");
+    let events = tracker.update_host(
+        &HostProbeResult {
+            host: "local".into(),
+            tmux_version: None,
+            panes: vec![g_idle.clone()],
+            unmanaged_agents: vec![],
+            probed_at: t2,
+        },
+        vec![(g_idle, di2)],
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StateEvent::BecameDone {
+            agent: AgentKind::Gemini,
+            ..
+        }
+    )));
+
+    // 5. Launch specs register all 3 new built-in plugins.
+    let specs = atm::agents::registered_launch_specs();
+    assert!(specs.iter().any(|(k, _)| *k == AgentKind::Gemini));
+    assert!(specs.iter().any(|(k, _)| *k == AgentKind::Aider));
+    assert!(specs.iter().any(|(k, _)| *k == AgentKind::AmazonQ));
+}

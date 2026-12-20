@@ -940,6 +940,11 @@ fn clean_pane_title(raw: &str, host: &str, agent: &AgentKind) -> Option<String> 
             | "agy"
             | "antigravity"
             | "antigravity cli"
+            | "gemini"
+            | "gemini cli"
+            | "aider"
+            | "amazon q"
+            | "amazonq"
     ) {
         return None;
     }

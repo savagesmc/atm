@@ -33,6 +33,9 @@ pub enum AgentKind {
     Pi,
     Hermes,
     Agy,
+    Gemini,
+    Aider,
+    AmazonQ,
     Custom(String),
 }
 
@@ -45,6 +48,9 @@ impl AgentKind {
             Self::Pi => "pi",
             Self::Hermes => "hermes",
             Self::Agy => "agy",
+            Self::Gemini => "gemini",
+            Self::Aider => "aider",
+            Self::AmazonQ => "amazonq",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -57,6 +63,9 @@ impl AgentKind {
             Self::Pi => "pi",
             Self::Hermes => "hrm",
             Self::Agy => "agy",
+            Self::Gemini => "gem",
+            Self::Aider => "aid",
+            Self::AmazonQ => "q",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -74,6 +83,9 @@ impl AgentKind {
             "pi" | "pi-coding-agent" | "pi_coding_agent" => Some(Self::Pi),
             "hermes" | "hermes-agent" | "hermes_cli" => Some(Self::Hermes),
             "agy" | "antigravity" | "antigravity-cli" => Some(Self::Agy),
+            "gemini" | "gemini-cli" | "gemini_cli" => Some(Self::Gemini),
+            "aider" | "aider-chat" | "aider_chat" => Some(Self::Aider),
+            "amazonq" | "amazon-q" | "amazon_q" | "q" | "q-cli" | "qchat" => Some(Self::AmazonQ),
             _ => Some(Self::Custom(trimmed.to_string())),
         }
     }
