@@ -3301,3 +3301,226 @@ fn roster_shows_task_title_on_line_one_and_agent_metadata_on_line_two() {
         rows[4]
     );
 }
+
+#[test]
+fn wrap_styled_text_reformats_wide_open_grid_table_with_aligned_columns() {
+    use ratatui::text::{Line, Text};
+    use unicode_width::UnicodeWidthStr;
+
+    let top_rule = format!("  {}", "─".repeat(138));
+    let header = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "Category", "Notable Examples", "How They Differ"
+    );
+    let divider = format!("  {}┼{}┼{}", "─".repeat(36), "─".repeat(50), "─".repeat(50));
+    let r1_a = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "Desktop / Web GUIs",
+        "ToolA (17.5k), ToolB (16k), ToolC (6.4k),",
+        "Heavy web apps with rich GUIs, diff viewers, and"
+    );
+    let r1_b = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "", "ToolD (2.6k), ToolE (1.3k)", "mobile companions that replace your terminal."
+    );
+    let r2_a = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "Autonomous Orchestrators",
+        "OrchA (2.1k), OrchB (1.2k), OrchC (353),",
+        "Focus on automated planning and dispatch rather"
+    );
+    // Continuation row where both col 0 and col 2 are empty (trailing spaces trimmed by prepare_line).
+    let r2_b = format!("   {:<34} │ {:<48} │", "", "OrchD (231), OrchE (213)");
+    let r3_a = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "Terminal-First TUIs",
+        "TuiA (741, TS), TuiB (204, TS), TuiC (171, Go +",
+        "Closest peers, but require a remote server daemon"
+    );
+    let r3_b = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "", "tmux)", "or own the entire runtime lifecycle."
+    );
+    // Continuation row where col 0 and col 1 are both empty.
+    let r3_c = format!(
+        "   {:<34} │ {:<48} │ {}",
+        "", "", "Extra trailing detail in column three."
+    );
+    let bot_rule = format!("  {}", "─".repeat(138));
+
+    let text = Text::from(vec![
+        Line::from("  1. Landscape Breakdown"),
+        Line::from(""),
+        Line::from(top_rule),
+        Line::from(header),
+        Line::from(divider),
+        Line::from(r1_a),
+        Line::from(r1_b),
+        Line::from(r2_a),
+        Line::from(r2_b),
+        Line::from(r3_a),
+        Line::from(r3_b),
+        Line::from(r3_c),
+        Line::from(bot_rule),
+        Line::from(""),
+        Line::from("  2. Key Takeaways"),
+    ]);
+
+    let max_width = 96;
+    let wrapped = render::wrap_styled_text(text, max_width);
+
+    for (idx, row) in wrapped.plain_lines.iter().enumerate() {
+        assert!(
+            row.width() <= max_width,
+            "row {idx} exceeded max_width {max_width} (width {}): {row:?}",
+            row.width()
+        );
+    }
+
+    let table_start = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.trim_start().starts_with('─') && !l.contains('┼'))
+        .expect("top rule present");
+    let divider_idx = wrapped
+        .plain_lines
+        .iter()
+        .position(|l| l.contains('┼'))
+        .expect("header divider present");
+    let table_end = wrapped
+        .plain_lines
+        .iter()
+        .rposition(|l| l.trim_start().starts_with('─') && !l.contains('┼'))
+        .expect("bottom rule present");
+
+    assert!(divider_idx > table_start);
+    assert!(table_end > divider_idx + 3);
+
+    // Every table row has identical width and aligned interior separators, with no outer box glyphs.
+    let table_width = wrapped.plain_lines[divider_idx].width();
+    let expected_cols: Vec<usize> = wrapped.plain_lines[divider_idx]
+        .chars()
+        .enumerate()
+        .filter_map(|(pos, ch)| (ch == '┼').then_some(pos))
+        .collect();
+    assert_eq!(
+        expected_cols.len(),
+        2,
+        "3-column open-grid table must have 2 interior junctions"
+    );
+
+    assert_eq!(wrapped.plain_lines[table_start].width(), table_width);
+    assert_eq!(wrapped.plain_lines[table_end].width(), table_width);
+
+    for idx in table_start..=table_end {
+        let row = &wrapped.plain_lines[idx];
+        assert!(
+            !wrapped.soft_wrapped[idx],
+            "reformatted open-grid table row {idx} must not be soft-wrapped: {row:?}"
+        );
+        assert_eq!(
+            row.width(),
+            table_width,
+            "row {idx} width mismatch ({} vs {table_width}): {row:?}",
+            row.width()
+        );
+        assert!(
+            !row.contains('┌') && !row.contains('└') && !row.contains('├'),
+            "open-grid table must not gain synthetic outer borders: {row:?}"
+        );
+        if idx != table_start && idx != divider_idx && idx != table_end {
+            let bar_cols: Vec<usize> = row
+                .chars()
+                .enumerate()
+                .filter_map(|(pos, ch)| (ch == '│').then_some(pos))
+                .collect();
+            assert_eq!(
+                bar_cols, expected_cols,
+                "row {idx} vertical separators misaligned: {row:?}"
+            );
+        }
+    }
+
+    // Verify merged continuation content per column (including empty-col-0/empty-col-2 row).
+    let mut col_texts = [
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+    ];
+    for line in &wrapped.plain_lines[(divider_idx + 1)..table_end] {
+        let parts: Vec<&str> = line.split('│').collect();
+        assert_eq!(parts.len(), 3);
+        for (col, part) in parts.iter().enumerate() {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                col_texts[col].push(trimmed.to_string());
+            }
+        }
+    }
+    let col0 = col_texts[0].join(" ");
+    let col1 = col_texts[1].join(" ");
+    let col2 = col_texts[2].join(" ");
+
+    for (col_idx, col_text, expected) in [
+        (0, &col0, "Desktop / Web GUIs"),
+        (0, &col0, "Autonomous Orchestrators"),
+        (0, &col0, "Terminal-First TUIs"),
+        (1, &col1, "ToolE (1.3k)"),
+        (1, &col1, "OrchD (231), OrchE (213)"),
+        (1, &col1, "TuiC (171, Go + tmux)"),
+        (2, &col2, "mobile companions that replace your terminal."),
+        (2, &col2, "Extra trailing detail in column three."),
+    ] {
+        assert!(
+            col_text.contains(expected),
+            "column {col_idx} lost {expected:?}; got {col_text:?}\n{}",
+            wrapped.plain_lines[table_start..=table_end].join("\n")
+        );
+    }
+}
+
+#[test]
+fn wrap_styled_text_leaves_fitting_open_grid_table_untouched_and_handles_ruleless_open_tables() {
+    use ratatui::text::{Line, Text};
+    use unicode_width::UnicodeWidthStr;
+
+    // 1. An open-grid table narrower than max_width stays untouched.
+    let fitting = vec![
+        "  Col A │ Col B".to_string(),
+        "  ──────┼──────".to_string(),
+        "  one   │ two".to_string(),
+    ];
+    let wrapped_fit = render::wrap_styled_text(
+        Text::from(fitting.iter().cloned().map(Line::from).collect::<Vec<_>>()),
+        60,
+    );
+    assert_eq!(wrapped_fit.plain_lines, fitting);
+
+    // 2. A wide open-grid table without top or bottom horizontal rules still reformats cleanly.
+    let wide_ruleless = Text::from(vec![
+        Line::from(format!(" {:<18} │ {}", "Feature", "Description")),
+        Line::from(format!("{}┼{}", "─".repeat(20), "─".repeat(80))),
+        Line::from(format!(
+            " {:<18} │ {}",
+            "Open-grid reflow",
+            "Reformats borderless-sides tables cleanly to fit narrow preview panes without breaking columns."
+        )),
+    ]);
+    let wrapped = render::wrap_styled_text(wide_ruleless, 64);
+    assert!(wrapped.plain_lines.iter().all(|l| l.width() <= 64));
+    let div = wrapped
+        .plain_lines
+        .iter()
+        .find(|l| l.contains('┼'))
+        .expect("divider row preserved");
+    let expected_pos = div.chars().position(|c| c == '┼').unwrap();
+    for row in &wrapped.plain_lines {
+        if !row.contains('┼') {
+            assert_eq!(
+                row.chars().position(|c| c == '│'),
+                Some(expected_pos),
+                "data row column divider should match header divider: {row:?}"
+            );
+        }
+    }
+}
