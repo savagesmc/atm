@@ -26,6 +26,7 @@ pub enum InputMode {
     Visual,
     QuickAction,
     Compose,
+    Rename,
     Launch,
     Help,
 }
@@ -195,6 +196,8 @@ pub struct AppState {
     pub composer_col: usize,
     pub composer_attachments: Vec<ImageAttachment>,
     composer_drafts: HashMap<PaneKey, ComposerDraft>,
+    pub rename_input: String,
+    pub rename_cursor: usize,
     pub status_toast: Option<(String, Instant, bool)>,
     pub split_percent: u16,
     pub mouse_capture_enabled: bool,
@@ -241,6 +244,8 @@ impl AppState {
             composer_col: 0,
             composer_attachments: Vec::new(),
             composer_drafts: HashMap::new(),
+            rename_input: String::new(),
+            rename_cursor: 0,
             status_toast: None,
             split_percent: DEFAULT_SPLIT_PERCENT,
             mouse_capture_enabled: true,
@@ -1098,6 +1103,119 @@ impl AppState {
         true
     }
 
+    pub fn enter_rename(&mut self) -> bool {
+        let Some(pane) = self.selected_pane().cloned() else {
+            return false;
+        };
+        self.pending_g_chord = false;
+        let initial = pane
+            .raw
+            .custom_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let w = pane.raw.window_name.trim();
+                (!w.is_empty()).then(|| w.to_string())
+            })
+            .unwrap_or_default();
+        self.rename_cursor = initial.chars().count();
+        self.rename_input = initial;
+        self.modal_target = Some(pane.key);
+        self.mode = InputMode::Rename;
+        true
+    }
+
+    pub fn rename_insert_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let len = self.rename_input.chars().count();
+        self.rename_cursor = self.rename_cursor.min(len);
+        let byte_idx = char_to_byte_idx(&self.rename_input, self.rename_cursor);
+        self.rename_input.insert(byte_idx, ch);
+        self.rename_cursor += 1;
+    }
+
+    pub fn rename_insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.rename_insert_char(ch);
+            }
+        }
+    }
+
+    pub fn rename_backspace(&mut self) {
+        let len = self.rename_input.chars().count();
+        self.rename_cursor = self.rename_cursor.min(len);
+        if self.rename_cursor == 0 {
+            return;
+        }
+        let remove_idx = self.rename_cursor - 1;
+        let byte_idx = char_to_byte_idx(&self.rename_input, remove_idx);
+        self.rename_input.remove(byte_idx);
+        self.rename_cursor -= 1;
+    }
+
+    pub fn rename_delete(&mut self) {
+        let len = self.rename_input.chars().count();
+        if self.rename_cursor >= len {
+            return;
+        }
+        let byte_idx = char_to_byte_idx(&self.rename_input, self.rename_cursor);
+        self.rename_input.remove(byte_idx);
+    }
+
+    pub fn rename_move_left(&mut self) {
+        self.rename_cursor = self.rename_cursor.saturating_sub(1);
+    }
+
+    pub fn rename_move_right(&mut self) {
+        let len = self.rename_input.chars().count();
+        self.rename_cursor = (self.rename_cursor + 1).min(len);
+    }
+
+    pub fn rename_move_home(&mut self) {
+        self.rename_cursor = 0;
+    }
+
+    pub fn rename_move_end(&mut self) {
+        self.rename_cursor = self.rename_input.chars().count();
+    }
+
+    pub fn rename_clear(&mut self) {
+        self.rename_input.clear();
+        self.rename_cursor = 0;
+    }
+
+    pub fn rename_delete_word(&mut self) {
+        let len = self.rename_input.chars().count();
+        self.rename_cursor = self.rename_cursor.min(len);
+        if self.rename_cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.rename_input.chars().collect();
+        let mut new_pos = self.rename_cursor;
+        while new_pos > 0 && chars[new_pos - 1].is_whitespace() {
+            new_pos -= 1;
+        }
+        while new_pos > 0 && !chars[new_pos - 1].is_whitespace() {
+            new_pos -= 1;
+        }
+        let start_byte = char_to_byte_idx(&self.rename_input, new_pos);
+        let end_byte = char_to_byte_idx(&self.rename_input, self.rename_cursor);
+        self.rename_input.replace_range(start_byte..end_byte, "");
+        self.rename_cursor = new_pos;
+    }
+
+    pub fn apply_optimistic_rename(&mut self, key: &PaneKey, new_name: Option<String>) {
+        if let Some(pane) = self.snapshot.panes.iter_mut().find(|p| &p.key == key) {
+            pane.raw.custom_name = new_name.clone();
+            if let Some(name) = new_name {
+                pane.raw.window_name = name;
+            }
+        }
+    }
+
     pub fn enter_launch(&mut self) -> bool {
         let mut hosts: Vec<String> = self
             .snapshot
@@ -1144,6 +1262,9 @@ impl AppState {
         }
         if self.mode == InputMode::Visual {
             self.preview_selection = None;
+        }
+        if self.mode == InputMode::Rename {
+            self.rename_clear();
         }
         self.pending_g_chord = false;
         self.launch_modal = None;
@@ -1411,7 +1532,10 @@ impl AppState {
     }
 
     fn reconcile_modal_target(&mut self) {
-        if !matches!(self.mode, InputMode::Compose | InputMode::QuickAction) {
+        if !matches!(
+            self.mode,
+            InputMode::Compose | InputMode::QuickAction | InputMode::Rename
+        ) {
             return;
         }
         let target_present = self

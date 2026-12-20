@@ -75,6 +75,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         render_help_modal(frame, area, &theme);
     } else if state.mode == InputMode::Launch {
         render_launch_modal(frame, state, area, &theme);
+    } else if state.mode == InputMode::Rename {
+        render_rename_modal(frame, state, area, &theme);
     }
 }
 
@@ -692,6 +694,16 @@ fn build_roster_item<'a>(
 }
 
 fn extract_roster_session_title(pane: &TrackedPane) -> Option<String> {
+    if let Some(custom) = pane
+        .raw
+        .custom_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(custom.to_string());
+    }
+
     if let Some(meta_title) = pane
         .raw
         .metadata_for(&pane.agent)
@@ -858,17 +870,35 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
     };
     let (tier_tag, tier_color) = source_badge(pane.source, theme);
 
-    let raw_title = format!(
-        " {} | {}:{}.{} ({}) | {} | {} | {} ",
-        pane.key.host,
-        pane.raw.session_name,
-        pane.raw.window_index,
-        pane.raw.pane_index,
-        pane.raw.pane_id,
-        pane.agent,
-        compact_path(&pane.raw.pane_current_path),
-        state_desc,
+    let pane_loc = format!(
+        "{}:{}.{} ({})",
+        pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index, pane.raw.pane_id
     );
+    let raw_title = match pane
+        .raw
+        .custom_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => format!(
+            " {} | {} | {} | {} | {} | {} ",
+            pane.key.host,
+            custom,
+            pane_loc,
+            pane.agent,
+            compact_path(&pane.raw.pane_current_path),
+            state_desc,
+        ),
+        None => format!(
+            " {} | {} | {} | {} | {} ",
+            pane.key.host,
+            pane_loc,
+            pane.agent,
+            compact_path(&pane.raw.pane_current_path),
+            state_desc,
+        ),
+    };
     let source_width = tier_tag.width() + 4; // " [TAG] "
     let max_left_width = (area.width as usize).saturating_sub(2 + source_width);
     let title = if raw_title.width() > max_left_width && max_left_width > 1 {
@@ -1073,6 +1103,11 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             " INSERT ",
             theme.accent,
             " Enter send  Alt+Enter newline  Ctrl+V paste/img  Esc navigate (keeps draft)  Ctrl+C discard",
+        ),
+        InputMode::Rename => (
+            " RENAME ",
+            theme.accent,
+            " Enter save (empty resets to auto)  Ctrl+U clear  Ctrl+W del word  Esc cancel",
         ),
         InputMode::QuickAction => (
             " ACTION ",
@@ -1485,10 +1520,14 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             "Open Prompt Composer (Enter/Ctrl+S, Alt+Enter newline)",
             theme,
         ),
-        help_row("g", "Jump local tmux client to selected local pane", theme),
         help_row(
-            "c",
-            "Copy pane locator / attach command to clipboard",
+            ", / R",
+            "Rename agent (@atm_name + tmux window; empty resets)",
+            theme,
+        ),
+        help_row(
+            "g / c",
+            "Jump to local tmux pane / copy pane locator",
             theme,
         ),
         help_row("? / q / Ctrl+C", "Toggle help / quit cleanly", theme),
@@ -1520,6 +1559,122 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         .block(block)
         .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, popup);
+}
+
+fn render_rename_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let popup = centered_rect(72, 7, area);
+    frame.render_widget(Clear, popup);
+
+    let target = state
+        .modal_target_pane()
+        .map(|p| {
+            format!(
+                "{} / {}:{}.{} ({})",
+                p.key.host, p.raw.session_name, p.raw.window_index, p.raw.pane_index, p.agent
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+
+    let title_budget = popup.width.saturating_sub(2) as usize;
+    let raw_title = format!(" Rename Agent -> {target} ");
+    let title = if raw_title.width() > title_budget && title_budget > 1 {
+        format!("{} ", truncate_to_width(&raw_title, title_budget - 1))
+    } else {
+        raw_title
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width < 4 || inner.height < 3 {
+        return;
+    }
+
+    let prompt_prefix = " > ";
+    let avail = (inner.width as usize).saturating_sub(prompt_prefix.width() + 1);
+    let chars: Vec<char> = state.rename_input.chars().collect();
+    let cursor_idx = state.rename_cursor.min(chars.len());
+
+    let mut start_idx = 0usize;
+    let prefix_width: usize = chars[..cursor_idx]
+        .iter()
+        .map(|&c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum();
+    if prefix_width > avail {
+        let mut skipped = 0usize;
+        while start_idx < cursor_idx && prefix_width.saturating_sub(skipped) > avail {
+            skipped += UnicodeWidthChar::width(chars[start_idx]).unwrap_or(0);
+            start_idx += 1;
+        }
+    }
+
+    let mut visible = String::new();
+    let mut used_w = 0usize;
+    let mut cursor_x_offset = 0usize;
+    for (idx, &ch) in chars.iter().enumerate().skip(start_idx) {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used_w + w > avail + 1 {
+            break;
+        }
+        if idx < cursor_idx {
+            cursor_x_offset += w;
+        }
+        visible.push(ch);
+        used_w += w;
+    }
+
+    let mut rows = vec![
+        Line::from(Span::styled(
+            " Sets @atm_name and renames tmux window (leave empty to reset):",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                prompt_prefix,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                visible,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if inner.height >= 5 {
+        rows.push(Line::from(""));
+        rows.push(Line::from(vec![
+            key_span(" [Enter]", theme),
+            Span::styled(" Save   ", Style::default().fg(theme.done)),
+            key_span("[Ctrl+U]", theme),
+            Span::styled(" Clear   ", Style::default().fg(theme.text)),
+            key_span("[Ctrl+W]", theme),
+            Span::styled(" Del word   ", Style::default().fg(theme.text)),
+            key_span("[Esc]", theme),
+            Span::styled(" Cancel", Style::default().fg(theme.muted)),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(rows), inner);
+
+    let cursor_x = (inner.x + prompt_prefix.width() as u16 + cursor_x_offset as u16)
+        .min(inner.right().saturating_sub(1));
+    let cursor_y = inner.y + 2;
+    if cursor_y < inner.bottom() {
+        frame.set_cursor_position((cursor_x, cursor_y));
+    }
 }
 
 fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {

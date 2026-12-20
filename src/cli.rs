@@ -416,8 +416,8 @@ async fn cmd_explain(
         pane.pane_pb_state, pane.pane_last_output_time
     );
     println!(
-        "Hook options: @atm_agent={:?} @atm_state={:?} @atm_ts={:?} @atm_detail={:?} @atm_tokens={:?}",
-        pane.hook_agent, pane.hook_state, pane.hook_ts, pane.hook_detail, pane.hook_tokens
+        "Hook options: @atm_agent={:?} @atm_state={:?} @atm_ts={:?} @atm_detail={:?} @atm_tokens={:?} @atm_name={:?}",
+        pane.hook_agent, pane.hook_state, pane.hook_ts, pane.hook_detail, pane.hook_tokens, pane.custom_name
     );
     for meta in &pane.agent_metadata {
         println!(

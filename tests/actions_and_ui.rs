@@ -9,9 +9,10 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use atm::actions::{
-    format_pane_locator, parse_png_dimensions, sanitize_prompt_for_paste, send_prompt,
-    send_prompt_with_attachments, send_quick_key, try_load_image_from_pasted_path,
-    verify_pane_is_agent, ActionError, ImageAttachment, QuickKey, MAX_IMAGE_ATTACHMENT_BYTES,
+    format_pane_locator, parse_png_dimensions, rename_agent_pane, sanitize_agent_name,
+    sanitize_prompt_for_paste, send_prompt, send_prompt_with_attachments, send_quick_key,
+    try_load_image_from_pasted_path, verify_pane_is_agent, ActionError, ImageAttachment, QuickKey,
+    MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use atm::config::Config;
 use atm::model::{
@@ -3536,6 +3537,7 @@ fn vim_pane_focus_navigation_and_ctrl_hjkl_invariant() {
         InputMode::Visual,
         InputMode::QuickAction,
         InputMode::Compose,
+        InputMode::Rename,
         InputMode::Launch,
         InputMode::Help,
     ] {
@@ -3875,4 +3877,125 @@ fn visual_selection_char_line_and_block_modes_navigate_highlight_and_yank() {
         SelectionMode::Block,
     );
     assert_eq!(block, "111\n222\n333");
+}
+
+#[tokio::test]
+async fn rename_agent_pane_sets_and_resets_tmux_option_and_window_name() {
+    assert_eq!(
+        sanitize_agent_name("  auth\trefactor\n\x1b[31m  "),
+        "auth refactor [31m"
+    );
+    assert_eq!(sanitize_agent_name("   \n\t  "), "");
+
+    let transport = MockTransport::new("devbox", vec![make_sample_snapshot().panes[1].raw.clone()]);
+
+    let renamed = rename_agent_pane(&transport, "%12", "  API   Refactor  ")
+        .await
+        .expect("rename succeeds");
+    assert_eq!(renamed.as_deref(), Some("API Refactor"));
+    let calls = transport.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].args,
+        vec!["set-option", "-p", "-t", "%12", "@atm_name", "API Refactor"]
+    );
+    assert_eq!(
+        calls[1].args,
+        vec!["rename-window", "-t", "%12", "API Refactor"]
+    );
+
+    // Empty name clears @atm_name and restores automatic-rename.
+    let reset = rename_agent_pane(&transport, "%12", "   ")
+        .await
+        .expect("reset succeeds");
+    assert_eq!(reset, None);
+    let calls = transport.recorded_calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls[2].args,
+        vec!["set-option", "-pu", "-t", "%12", "@atm_name"]
+    );
+    assert_eq!(
+        calls[3].args,
+        vec!["set-window-option", "-t", "%12", "automatic-rename", "on"]
+    );
+}
+
+#[test]
+fn rename_modal_keybindings_editing_rendering_and_title_override() {
+    // Both `,` and `R` open Rename mode from either pane.
+    for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char(','), KeyModifiers::NONE)
+            ),
+            UiCommand::EnterRename
+        );
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('R'), KeyModifiers::SHIFT)
+            ),
+            UiCommand::EnterRename
+        );
+    }
+
+    assert_eq!(
+        map_key_event(InputMode::Rename, key(KeyCode::Enter, KeyModifiers::NONE)),
+        UiCommand::RenameSubmit
+    );
+    assert_eq!(
+        map_key_event(InputMode::Rename, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::CancelModal
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Rename,
+            key(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::RenameClear
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Rename,
+            key(KeyCode::Char('w'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::RenameDeleteWord
+    );
+
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    assert!(app.enter_rename());
+    assert_eq!(app.mode, InputMode::Rename);
+
+    app.rename_clear();
+    app.rename_insert_str("Auth Fix");
+    app.rename_delete_word();
+    app.rename_insert_str("Service");
+    assert_eq!(app.rename_input, "Auth Service");
+
+    let backend = TestBackend::new(110, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render rename modal");
+    let modal_out = buffer_to_string(terminal.backend().buffer());
+    assert!(modal_out.contains("Rename Agent ->"));
+    assert!(modal_out.contains("Auth Service"));
+    assert!(modal_out.contains(" RENAME "));
+
+    // Applying optimistic rename displays custom name in both Agents list and Preview header.
+    let target = app.modal_target.clone().expect("modal target");
+    app.apply_optimistic_rename(&target, Some("Auth Service".to_string()));
+    app.cancel_modal();
+    assert_eq!(app.mode, InputMode::Browse);
+
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render custom name");
+    let renamed_out = buffer_to_string(terminal.backend().buffer());
+    assert!(renamed_out.contains("Auth Service"));
 }
