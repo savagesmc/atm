@@ -69,7 +69,8 @@ impl Default for DashboardSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SupervisorEvent {
     State(StateEvent),
     HostOffline { host: String, error: String },

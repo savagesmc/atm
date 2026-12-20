@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::agents::registered_launch_specs;
 use crate::config::CustomAgentConfig;
@@ -11,14 +12,15 @@ use crate::transport::HostTransport;
 const PROTECTED_BRANCHES: &[&str] = &["main", "master", "develop", "dev", "staging", "trunk"];
 const RECENT_SESSIONS_PROBE_PY: &str = include_str!("agents/probes/recent_sessions.py");
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumableSession {
     pub session_id: String,
     pub title: String,
     pub updated_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SessionStartMode {
     #[default]
     New,
@@ -100,7 +102,7 @@ fn validate_session_id(raw: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledAgent {
     pub kind: AgentKind,
     pub display_name: String,
@@ -108,7 +110,7 @@ pub struct InstalledAgent {
     pub launch_command: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostLaunchInfo {
     pub host: String,
     pub home_dir: String,
@@ -117,14 +119,14 @@ pub struct HostLaunchInfo {
     pub suggested_dirs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirListing {
     pub query_parent: String,
     pub abs_parent: String,
     pub subdirs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirGitInfo {
     pub abs_path: String,
     pub project_name: String,
@@ -139,7 +141,8 @@ pub struct DirGitInfo {
     pub recent_sessions: Vec<ResumableSession>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum GitLaunchAction {
     UseAsIs,
     CreateBranch {
@@ -151,7 +154,8 @@ pub enum GitLaunchAction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "placement", rename_all = "snake_case")]
 pub enum TmuxPlacement {
     NewSession { session_name: String },
     NewWindowInSession { session_name: String },
@@ -173,7 +177,7 @@ pub struct LaunchRequest {
     pub initial_size: Option<(u16, u16)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchResult {
     pub host: String,
     pub agent: AgentKind,

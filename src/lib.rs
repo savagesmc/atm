@@ -14,3 +14,4 @@ pub mod supervisor;
 pub mod transport;
 pub mod ui;
 pub mod update;
+pub mod web;

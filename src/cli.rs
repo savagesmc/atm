@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
@@ -13,6 +14,7 @@ use crate::hooks::{run_install_hooks, HookActionKind, HookAgent, InstallOptions}
 use crate::model::{DetectionResult, HostHealth, RawPane};
 use crate::supervisor::{probe_all_once, probe_hosts_once, probe_hosts_once_with_deep};
 use crate::update::{run_update_command, UpdateOptions};
+use crate::web::{run_web_command, WebServerConfig, DEFAULT_WEB_PORT};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -126,6 +128,56 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// Start the local HTTP + SSE API server (and embedded web UI).
+    Serve {
+        /// IP address to bind (defaults to 127.0.0.1).
+        #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+        bind: IpAddr,
+
+        /// TCP port to listen on (0 selects an ephemeral port).
+        #[arg(long, default_value_t = DEFAULT_WEB_PORT)]
+        port: u16,
+
+        /// Disable all mutating API endpoints (monitoring only).
+        #[arg(long)]
+        read_only: bool,
+
+        /// Explicit bearer token (at least 12 characters). Generates a random token if omitted.
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+
+        /// Additional remote SSH host(s) to monitor (repeatable).
+        #[arg(long = "host", value_name = "SSH_TARGET")]
+        hosts: Vec<String>,
+    },
+
+    /// Start the embedded web UI server and open it in the default browser.
+    Web {
+        /// IP address to bind (defaults to 127.0.0.1).
+        #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+        bind: IpAddr,
+
+        /// TCP port to listen on (0 selects an ephemeral port).
+        #[arg(long, default_value_t = DEFAULT_WEB_PORT)]
+        port: u16,
+
+        /// Disable all mutating API endpoints (monitoring only).
+        #[arg(long)]
+        read_only: bool,
+
+        /// Explicit bearer token (at least 12 characters). Generates a random token if omitted.
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+
+        /// Do not open the system browser automatically.
+        #[arg(long)]
+        no_open: bool,
+
+        /// Additional remote SSH host(s) to monitor (repeatable).
+        #[arg(long = "host", value_name = "SSH_TARGET")]
+        hosts: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -198,6 +250,43 @@ pub async fn run(cli: Cli) -> Result<()> {
                 json,
             };
             run_update_command(&opts).await
+        }
+        Some(Command::Serve {
+            bind,
+            port,
+            read_only,
+            token,
+            mut hosts,
+        }) => {
+            let mut merged_hosts = cli.hosts;
+            merged_hosts.append(&mut hosts);
+            let web_cfg = WebServerConfig {
+                bind,
+                port,
+                read_only,
+                token,
+                open_browser: false,
+            };
+            run_web_command(config, merged_hosts, web_cfg).await
+        }
+        Some(Command::Web {
+            bind,
+            port,
+            read_only,
+            token,
+            no_open,
+            mut hosts,
+        }) => {
+            let mut merged_hosts = cli.hosts;
+            merged_hosts.append(&mut hosts);
+            let web_cfg = WebServerConfig {
+                bind,
+                port,
+                read_only,
+                token,
+                open_browser: !no_open,
+            };
+            run_web_command(config, merged_hosts, web_cfg).await
         }
     }
 }

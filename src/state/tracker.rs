@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::mem;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 
 use crate::detector::parsers::strip_ansi_lines;
 use crate::detector::summary::extract_done_outcome_summary;
@@ -12,7 +13,8 @@ use crate::model::{
     TrackedPane, WaitKind,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateEvent {
     BecameDone {
         key: PaneKey,
