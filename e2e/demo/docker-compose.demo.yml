@@ -1,0 +1,20 @@
+services:
+  demo-recorder:
+    build:
+      context: ../..
+      dockerfile: e2e/demo/demo.Dockerfile
+    hostname: demo-recorder
+    depends_on:
+      remote-ubuntu:
+        condition: service_healthy
+      remote-fedora:
+        condition: service_healthy
+    environment:
+      ATM_E2E_DOCKER: "1"
+      ATM_E2E_UBUNTU_HOST: "remote-ubuntu"
+      ATM_E2E_FEDORA_HOST: "remote-fedora"
+    volumes:
+      - ssh-keys:/ssh-keys:ro
+      - ../../docs/assets:/output
+    networks:
+      - atm-e2e-net
