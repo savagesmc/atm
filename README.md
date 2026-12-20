@@ -23,6 +23,36 @@
 
 ## Installation
 
+### Shell Installer (macOS and Linux)
+
+Install the latest GitHub Release with SHA-256 verification:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/savagesmc/atm/main/install.sh | sh
+```
+
+Override the version or destination directory with environment variables:
+
+```sh
+ATM_VERSION=v0.2.0 ATM_INSTALL_DIR="$HOME/.local/bin" \
+  curl -fsSL https://raw.githubusercontent.com/savagesmc/atm/main/install.sh | sh
+```
+
+### Homebrew (macOS and Linux)
+
+```sh
+brew tap savagesmc/tap
+brew install atm
+```
+
+To upgrade a Homebrew installation:
+
+```sh
+brew upgrade atm
+```
+
+### Build from Source
+
 Build a release binary in `target/release/atm`:
 
 ```sh
@@ -34,6 +64,17 @@ Install `atm` into Cargo's binary directory:
 ```sh
 cargo install --path .
 ```
+
+### Updating `atm`
+
+Check GitHub Releases for a newer version or self-update an existing binary (verifying `SHA256SUMS.txt`):
+
+```sh
+atm update --check
+atm update
+```
+
+The TUI performs a cached 24-hour background update check and shows a subtle `update vX.Y.Z (atm update)` indicator in the top bar when a newer release exists. Set `check_for_updates = false` in `~/.config/atm/config.toml` or export `ATM_NO_UPDATE_CHECK=1` to disable it.
 
 ## Quick Start
 
@@ -86,6 +127,7 @@ atm install-hooks
 | `atm list` | `--config <PATH>`, `--host <SSH_TARGET>` (repeatable), `--json`, `--all-panes` | Print detected agents sorted by urgency. |
 | `atm explain <HOST> <PANE_ID>` | `--config <PATH>` | Show tmux capabilities, metadata, process tree, detection tier, and last 20 captured lines. |
 | `atm install-hooks` | `--config <PATH>`, `--host <HOST>`, `--agent <AGENT>` (repeatable), `--all`, `--dry-run`, `--uninstall` | Install, update, preview, or remove optional lifecycle hooks. |
+| `atm update` | `--check`, `--version <TAG>`, `--force`, `--json` | Check GitHub Releases for a newer version or self-update the binary with SHA-256 verification. |
 
 ## Supported Coding Agents
 

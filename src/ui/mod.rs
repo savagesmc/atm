@@ -48,6 +48,7 @@ use crate::ui::app::{AppState, DragState, InputMode};
 use crate::ui::keymap::{map_key_event_for_context, UiCommand};
 use crate::ui::launch_modal::LaunchTransition;
 use crate::ui::mouse::{map_mouse_event, MouseAction};
+use crate::update::check_for_update_tui;
 
 const UI_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -230,6 +231,15 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<ClipboardReadOutcome>();
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<LaunchAsyncOutcome>();
     let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<DiffAsyncOutcome>();
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
+    if config.check_for_updates {
+        let tx = update_tx.clone();
+        tokio::spawn(async move {
+            if let Some(tag) = check_for_update_tui().await {
+                let _ = tx.send(tag);
+            }
+        });
+    }
     let mut ui_tick = tokio::time::interval(UI_TICK_INTERVAL);
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -488,6 +498,12 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                     ) {
                         needs_redraw = true;
                     }
+                }
+            }
+            maybe_update = update_rx.recv() => {
+                if let Some(tag) = maybe_update {
+                    app.available_update = Some(tag);
+                    needs_redraw = true;
                 }
             }
             _ = ui_tick.tick() => {

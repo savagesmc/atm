@@ -191,6 +191,7 @@ jobs:
     needs: [linux, macos, windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -198,8 +199,60 @@ jobs:
       - name: Generate SHA256 checksums
         working-directory: artifacts
         run: sha256sum * > SHA256SUMS.txt
+      - name: Generate Homebrew formula and bundle install.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./packaging/homebrew/generate-formula.sh \
+            "${GITHUB_REF_NAME}" \
+            "artifacts/SHA256SUMS.txt" \
+            "artifacts/atm.rb" \
+            "${GITHUB_REPOSITORY}"
+          cp install.sh artifacts/install.sh
       - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
             artifacts/*
+      - name: Upload generated Homebrew formula
+        uses: actions/upload-artifact@v7
+        with:
+          name: homebrew-formula
+          path: artifacts/atm.rb
+
+  homebrew:
+    name: Update Homebrew Tap
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: homebrew-formula
+          path: formula
+      - name: Publish Formula/atm.rb to homebrew-tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'savagesmc/homebrew-tap' }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not configured; skipping Homebrew tap push."
+            echo "Generated Formula/atm.rb is attached to the GitHub Release."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cp formula/atm.rb tap/Formula/atm.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet Formula/atm.rb; then
+            echo "Formula/atm.rb already up to date."
+            exit 0
+          fi
+          git add Formula/atm.rb
+          git commit -m "atm ${TAG}"
+          git push origin HEAD

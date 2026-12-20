@@ -12,6 +12,7 @@ use crate::detector::parsers::strip_ansi_lines;
 use crate::hooks::{run_install_hooks, HookActionKind, HookAgent, InstallOptions};
 use crate::model::{DetectionResult, HostHealth, RawPane};
 use crate::supervisor::{probe_all_once, probe_hosts_once, probe_hosts_once_with_deep};
+use crate::update::{run_update_command, UpdateOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -106,6 +107,25 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Check GitHub Releases for a newer version of atm and optionally self-update.
+    Update {
+        /// Check for updates without downloading or modifying the installed binary.
+        #[arg(long)]
+        check: bool,
+
+        /// Install a specific release tag (for example: "v0.2.0").
+        #[arg(long, value_name = "TAG")]
+        version: Option<String>,
+
+        /// Reinstall even when already up to date or installed via Homebrew.
+        #[arg(long)]
+        force: bool,
+
+        /// Output update status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +180,20 @@ pub async fn run(cli: Cli) -> Result<()> {
         }) => {
             let effective_host = resolve_single_host_arg(host, &cli.hosts, "uninstall-hooks")?;
             cmd_install_hooks(&config, effective_host, agents, all, dry_run, true).await
+        }
+        Some(Command::Update {
+            check,
+            version,
+            force,
+            json,
+        }) => {
+            let opts = UpdateOptions {
+                check_only: check,
+                target_version: version,
+                force,
+                json,
+            };
+            run_update_command(&opts).await
         }
     }
 }
