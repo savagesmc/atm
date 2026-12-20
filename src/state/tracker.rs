@@ -5,6 +5,8 @@ use std::mem;
 
 use chrono::{DateTime, Utc};
 
+use crate::detector::parsers::strip_ansi_lines;
+use crate::detector::summary::extract_done_outcome_summary;
 use crate::model::{
     AgentKind, AgentState, DetectionResult, DetectionSource, HostProbeResult, PaneKey, RawPane,
     TrackedPane, WaitKind,
@@ -350,9 +352,15 @@ fn resolve_transition(
                     }
 
                     meta.quiet_since = None;
+                    let summary = raw
+                        .captured_ansi
+                        .as_deref()
+                        .map(strip_ansi_lines)
+                        .and_then(|lines| extract_done_outcome_summary(&lines))
+                        .unwrap_or_else(|| "task completed".to_string());
                     return (
                         AgentState::Done {
-                            detail: Some("task completed".to_string()),
+                            detail: Some(summary),
                         },
                         DetectionSource::Heuristic,
                         "working settled to done after hysteresis".to_string(),
