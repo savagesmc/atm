@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::actions::SessionLifecycleAction;
 use crate::detector::parsers::strip_ansi_lines;
+use crate::git_diff::conflicts_for_pane;
 use crate::model::{
     AgentKind, AgentState, DetectionSource, HostHealth, TokenUsage, TrackedPane, UnmanagedAgent,
     WaitKind,
@@ -534,11 +535,14 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
             .map(|(idx, pane)| {
                 let is_fav = state.session_meta.is_favorite(pane);
                 let group = state.session_meta.group_for(pane);
+                let conflict_count =
+                    conflicts_for_pane(&state.snapshot.worktree_conflicts, &pane.key).len();
                 build_roster_item(
                     pane,
                     Some(idx) == selected_idx,
                     is_fav,
                     group,
+                    conflict_count,
                     inner_width,
                     now,
                     theme,
@@ -610,11 +614,13 @@ pub fn format_unmanaged_notice(unmanaged: &[UnmanagedAgent]) -> Option<String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_roster_item<'a>(
     pane: &'a TrackedPane,
     selected: bool,
     is_favorite: bool,
     group: Option<&str>,
+    conflict_count: usize,
     inner_width: usize,
     now: DateTime<Utc>,
     theme: &Theme,
@@ -763,6 +769,13 @@ fn build_roster_item<'a>(
 
     let agent_name = pane.agent.as_str().to_string();
     let group_tag = group.map(|g| format!("[{g}]"));
+    let conflict_tag = (conflict_count > 0).then(|| {
+        if conflict_count == 1 {
+            "[!1 conflict]".to_string()
+        } else {
+            format!("[!{conflict_count} conflicts]")
+        }
+    });
     let loc = format!(
         "{} / {}:{}.{}",
         pane.key.host, pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index
@@ -773,10 +786,11 @@ fn build_roster_item<'a>(
         .as_ref()
         .and_then(TokenUsage::format_compact_badge);
 
-    // Line 2: [group] agent · host / session:w.p · elapsed · ctx (truncating `loc` first if narrow so
-    // group, agent, elapsed time, and context badge stay visible).
+    // Line 2: [group] [!conflict] agent · host / session:w.p · elapsed · ctx (truncating `loc`
+    // first if narrow so group, conflict warning, agent, elapsed time, and context badge stay visible).
     let group_w = group_tag.as_ref().map(|g| g.width() + 1).unwrap_or(0);
-    let fixed_w = 4 + group_w + agent_name.width() + 3 + elapsed.width();
+    let conflict_w = conflict_tag.as_ref().map(|c| c.width() + 1).unwrap_or(0);
+    let fixed_w = 4 + group_w + conflict_w + agent_name.width() + 3 + elapsed.width();
     let badge_w = token_badge.as_ref().map(|b| 3 + b.width()).unwrap_or(0);
     let include_badge =
         token_badge.is_some() && (inner_width == 0 || fixed_w + badge_w <= inner_width);
@@ -794,6 +808,13 @@ fn build_roster_item<'a>(
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
+        ));
+        line2_spans.push(Span::raw(" "));
+    }
+    if let Some(ctag) = conflict_tag {
+        line2_spans.push(Span::styled(
+            ctag,
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
         ));
         line2_spans.push(Span::raw(" "));
     }
@@ -1167,16 +1188,32 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
     }
 
     let inner_full = block.inner(area);
+    let pane_conflicts: Vec<String> =
+        conflicts_for_pane(&state.snapshot.worktree_conflicts, &pane.key)
+            .into_iter()
+            .map(|c| c.path.clone())
+            .collect();
+    let (conflict_bar_area, inner_after_conflict) =
+        if !pane_conflicts.is_empty() && inner_full.height >= 4 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(2)])
+                .split(inner_full);
+            (Some(chunks[0]), chunks[1])
+        } else {
+            (None, inner_full)
+        };
     let pane_note = state.session_meta.note_for(&pane).map(ToString::to_string);
-    let (note_bar_area, inner_after_note) = if pane_note.is_some() && inner_full.height >= 4 {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(2)])
-            .split(inner_full);
-        (Some(chunks[0]), chunks[1])
-    } else {
-        (None, inner_full)
-    };
+    let (note_bar_area, inner_after_note) =
+        if pane_note.is_some() && inner_after_conflict.height >= 4 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(2)])
+                .split(inner_after_conflict);
+            (Some(chunks[0]), chunks[1])
+        } else {
+            (None, inner_after_conflict)
+        };
     let show_preview_search_bar = preview_search_editing && inner_after_note.height >= 3;
     let (inner, search_bar_area) = if show_preview_search_bar {
         let chunks = Layout::default()
@@ -1289,6 +1326,29 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
     }
 
     frame.render_widget(block, area);
+    if let Some(conflict_rect) = conflict_bar_area {
+        let first = pane_conflicts.first().map(String::as_str).unwrap_or("");
+        let extra = pane_conflicts.len().saturating_sub(1);
+        let msg = if extra > 0 {
+            format!(
+                " ! Worktree conflict: {first} (+{extra} more) also modified in another worktree"
+            )
+        } else {
+            format!(" ! Worktree conflict: {first} also modified in another worktree")
+        };
+        let fitted = truncate_to_width(&msg, conflict_rect.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                fitted,
+                Style::default()
+                    .fg(theme.err)
+                    .bg(theme.header_bg)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(theme.header_bg)),
+            conflict_rect,
+        );
+    }
     if let (Some(note_rect), Some(note_text)) = (note_bar_area, pane_note) {
         let prefix = " Note: ";
         let budget = (note_rect.width as usize).saturating_sub(prefix.width());
