@@ -238,6 +238,7 @@ Use `h`/`Left` to focus the **Agents** pane and `l`/`Right` (or `Enter` from Age
 | `gg` / `Home` | Jump preview to the top of captured scrollback (`gg` in Working pane). |
 | `G` / `End` | Snap live preview back to the bottom. |
 | `v` / `V` / `Ctrl+v` | Enter Visual character, line, or column/block selection in the Working pane. |
+| `D` | Toggle the in-preview Git Diff viewer for the selected agent's repository. |
 | `[` / `]` | Narrow or widen the roster pane by 3% (clamped to 15%-75%). |
 | `m` | Toggle mouse capture on or off (displays `[mouse:off]` in the header when disabled). |
 | `y` | Copy the active preview text selection to the clipboard (OSC 52 fallback). |
@@ -268,6 +269,21 @@ Press `v` (characterwise), `V` (linewise), or `Ctrl+v` (column/block) in the Wor
 | `v` / `V` / `Ctrl+v` | Switch selection mode (or cancel if pressing the active mode key). |
 | `y` / `Enter` | Yank selected text to clipboard (native + OSC 52) and return to Navigate mode. |
 | `Esc` / `q` / `Ctrl+c` | Cancel selection and return to Navigate mode. |
+
+### Git Diff Viewer (`D`)
+
+Press `D` to toggle the Working pane between live terminal output and a read-only Git Diff view for the selected agent's repository. It runs read-only `git --no-optional-locks` commands over the active local or SSH transport.
+
+| Key | Action |
+|-----|--------|
+| `D` / `Esc` | Close the Git Diff view and return to live terminal output. |
+| `b` | Toggle scope between `Working Tree` (staged + unstaged + untracked) and `Branch vs Base` (`merge-base`). |
+| `S` | Toggle layout between `Unified` and `Side-by-Side` (requires Working pane width >= 76 columns). |
+| `F` | Show or hide the clickable Changed-Files summary strip. |
+| `)` / `(` | Jump to the next or previous changed file. |
+| `}` / `{` | Jump to the next or previous diff hunk. |
+| `r` | Refresh the git diff immediately. |
+| `j` / `k` / `Ctrl+b` / `Ctrl+f` / `v` | Scroll, page, and visually select/yank diff lines using Working-pane controls. |
 
 Terminal bracketed paste in Browse mode opens the Prompt Composer for the selected pane. It inserts pasted text, attaches a dropped or pasted local image path, or reads the system clipboard on an empty paste.
 

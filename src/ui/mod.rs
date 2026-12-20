@@ -1,4 +1,5 @@
 pub mod app;
+pub mod diff_view;
 pub mod keymap;
 pub mod launch_modal;
 pub mod mouse;
@@ -34,6 +35,7 @@ use crate::actions::{
     MAX_COMPOSER_ATTACHMENTS,
 };
 use crate::config::{log_path, Config, CustomAgentConfig};
+use crate::git_diff::{fetch_git_diff, DiffLayout, GitDiffReport};
 use crate::launch::{
     execute_launch, inspect_dir_for_launch, inspect_host_for_launch, list_subdirs_for_launch,
     resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo, DirListing, HostLaunchInfo,
@@ -60,6 +62,12 @@ struct ActionFeedback {
 struct ClipboardReadOutcome {
     open_composer_if_browse: bool,
     result: Result<ClipboardContent, String>,
+}
+
+struct DiffAsyncOutcome {
+    generation: u64,
+    pane_key: PaneKey,
+    result: Result<GitDiffReport, String>,
 }
 
 enum LaunchAsyncOutcome {
@@ -221,6 +229,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionFeedback>();
     let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<ClipboardReadOutcome>();
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<LaunchAsyncOutcome>();
+    let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<DiffAsyncOutcome>();
     let mut ui_tick = tokio::time::interval(UI_TICK_INTERVAL);
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -269,10 +278,12 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                             &action_tx,
                             &paste_tx,
                             &launch_tx,
+                            &diff_tx,
                         ) {
                             break;
                         }
                         supervisor.set_selected_pane(app.selected_key.clone());
+                        maybe_refresh_diff_for_selected(&mut app, &supervisor, &diff_tx);
                         needs_redraw = true;
                     }
                     Event::Mouse(mouse) => {
@@ -294,6 +305,9 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                             }
                         }
                         supervisor.set_selected_pane(app.selected_key.clone());
+                        if maybe_refresh_diff_for_selected(&mut app, &supervisor, &diff_tx) {
+                            needs_redraw = true;
+                        }
                     }
                     Event::Paste(text) => match app.mode {
                         InputMode::Compose => {
@@ -465,6 +479,17 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                     }
                 }
             }
+            maybe_diff = diff_rx.recv() => {
+                if let Some(outcome) = maybe_diff {
+                    if app.diff_view.apply_result(
+                        outcome.generation,
+                        &outcome.pane_key,
+                        outcome.result,
+                    ) {
+                        needs_redraw = true;
+                    }
+                }
+            }
             _ = ui_tick.tick() => {
                 needs_redraw = true;
             }
@@ -488,6 +513,7 @@ fn handle_command(
     action_tx: &mpsc::UnboundedSender<ActionFeedback>,
     paste_tx: &mpsc::UnboundedSender<ClipboardReadOutcome>,
     launch_tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
+    diff_tx: &mpsc::UnboundedSender<DiffAsyncOutcome>,
 ) -> bool {
     if !matches!(cmd, UiCommand::PreviewChordG | UiCommand::VisualChordG) {
         app.pending_g_chord = false;
@@ -578,8 +604,88 @@ fn handle_command(
         UiCommand::PreviewEscape => {
             if app.preview_selection.is_some() {
                 app.clear_preview_selection();
+            } else if app.diff_view.open {
+                app.close_diff_view();
             } else {
                 app.focus_roster();
+            }
+            false
+        }
+        UiCommand::ToggleDiffView => {
+            if app.selected_pane().is_none() && !app.diff_view.open {
+                app.set_toast("No pane selected", true, Instant::now());
+                return false;
+            }
+            if app.toggle_diff_view() {
+                trigger_diff_fetch(app, supervisor, diff_tx);
+            }
+            false
+        }
+        UiCommand::ToggleDiffScope => {
+            if !app.diff_view.open {
+                return false;
+            }
+            let scope = app.toggle_diff_scope();
+            app.set_toast(
+                format!("Diff scope: {}", scope.label()),
+                false,
+                Instant::now(),
+            );
+            trigger_diff_fetch(app, supervisor, diff_tx);
+            false
+        }
+        UiCommand::ToggleDiffLayout => {
+            if !app.diff_view.open {
+                return false;
+            }
+            let layout = app.toggle_diff_layout();
+            let msg = if layout == DiffLayout::SideBySide
+                && app.layout.preview_area.width.saturating_sub(2) < 76
+            {
+                "Split diff selected (widen pane >= 76 cols for side-by-side)"
+            } else {
+                match layout {
+                    DiffLayout::Unified => "Diff layout: Unified",
+                    DiffLayout::SideBySide => "Diff layout: Side-by-Side",
+                }
+            };
+            app.set_toast(msg, false, Instant::now());
+            false
+        }
+        UiCommand::ToggleDiffFileSummary => {
+            if !app.diff_view.open {
+                return false;
+            }
+            let visible = app.toggle_diff_file_summary();
+            let msg = if visible {
+                "Changed-files summary shown"
+            } else {
+                "Changed-files summary hidden"
+            };
+            app.set_toast(msg, false, Instant::now());
+            false
+        }
+        UiCommand::DiffNextFile => {
+            if app.diff_view.open {
+                app.diff_jump_next_file();
+            }
+            false
+        }
+        UiCommand::DiffPrevFile => {
+            if app.diff_view.open {
+                app.diff_jump_prev_file();
+            }
+            false
+        }
+        UiCommand::DiffNextHunk => {
+            if app.diff_view.open {
+                app.diff_jump_next_hunk();
+            }
+            false
+        }
+        UiCommand::DiffPrevHunk => {
+            if app.diff_view.open {
+                app.diff_jump_prev_hunk();
             }
             false
         }
@@ -643,6 +749,9 @@ fn handle_command(
             app.last_synced_pane_size = None;
             app.resize_sync_not_before = None;
             supervisor.refresh_now();
+            if app.diff_view.open {
+                trigger_diff_fetch(app, supervisor, diff_tx);
+            }
             app.set_toast("Refreshing all hosts...", false, Instant::now());
             false
         }
@@ -1419,6 +1528,64 @@ fn spawn_clipboard_paste(
             .map_err(|err| format!("Paste failed: {err}"));
         let _ = paste_tx.send(ClipboardReadOutcome {
             open_composer_if_browse,
+            result,
+        });
+    });
+}
+
+fn maybe_refresh_diff_for_selected(
+    app: &mut AppState,
+    supervisor: &SupervisorHandle,
+    diff_tx: &mpsc::UnboundedSender<DiffAsyncOutcome>,
+) -> bool {
+    if !app.diff_view.open {
+        return false;
+    }
+    if app.selected_key != app.diff_view.target_pane {
+        app.diff_view.report = None;
+        app.preview_scroll = Some(0);
+        trigger_diff_fetch(app, supervisor, diff_tx);
+        return true;
+    }
+    false
+}
+
+fn trigger_diff_fetch(
+    app: &mut AppState,
+    supervisor: &SupervisorHandle,
+    diff_tx: &mpsc::UnboundedSender<DiffAsyncOutcome>,
+) {
+    let Some(pane) = app.selected_pane().cloned() else {
+        app.diff_view.loading = false;
+        app.diff_view.target_pane = None;
+        app.diff_view.report = None;
+        return;
+    };
+    let pane_key = pane.key.clone();
+    let cwd = pane.raw.pane_current_path.clone();
+    let scope = app.diff_view.scope;
+    let generation = app.diff_view.begin_fetch(pane_key.clone());
+
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        app.diff_view.apply_result(
+            generation,
+            &pane_key,
+            Err(format!(
+                "No transport available for host '{}'",
+                pane.key.host
+            )),
+        );
+        return;
+    };
+
+    let tx = diff_tx.clone();
+    tokio::spawn(async move {
+        let result = fetch_git_diff(transport.as_ref(), &cwd, scope)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(DiffAsyncOutcome {
+            generation,
+            pane_key,
             result,
         });
     });

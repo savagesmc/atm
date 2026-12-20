@@ -139,6 +139,19 @@ fn handle_browse_left_down(app: &mut AppState, col: u16, row: u16) -> MouseActio
         return MouseAction::Redraw;
     }
 
+    if let Some(summary) = app.diff_view.summary_area {
+        if rect_contains(summary, col, row) {
+            app.focus_preview();
+            let rel_row = row.saturating_sub(summary.y) as usize;
+            // Row 0 is the "Changed Files" header; file rows start at rel_row >= 1.
+            if rel_row >= 1 {
+                let file_idx = app.diff_view.summary_scroll_offset + (rel_row - 1);
+                app.diff_jump_to_file_index(file_idx);
+            }
+            return MouseAction::Redraw;
+        }
+    }
+
     if rect_contains(app.layout.preview_inner, col, row) {
         app.focus_preview();
         if app.mode == InputMode::Visual {
