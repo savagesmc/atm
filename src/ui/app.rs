@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
@@ -152,6 +152,7 @@ pub enum FocusedPane {
     #[default]
     Roster,
     Preview,
+    PinnedPreview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -223,8 +224,11 @@ pub struct UiLayoutGeometry {
     pub roster_scroll_offset: usize,
     pub preview_area: Rect,
     pub preview_inner: Rect,
+    pub pinned_preview_area: Option<Rect>,
+    pub pinned_preview_inner: Option<Rect>,
     pub composer_area: Option<Rect>,
     pub preview_scroll_y: u16,
+    pub pinned_preview_scroll_y: u16,
     pub split_divider_x: u16,
 }
 
@@ -291,6 +295,7 @@ impl SoftWrapKind {
 pub struct AppState {
     pub snapshot: DashboardSnapshot,
     pub selected_key: Option<PaneKey>,
+    pub pinned_pane_key: Option<PaneKey>,
     pub pending_select_key: Option<PaneKey>,
     pub modal_target: Option<PaneKey>,
     pub launch_modal: Option<LaunchModalState>,
@@ -313,6 +318,8 @@ pub struct AppState {
     pub available_update: Option<String>,
     pub preview_scroll: Option<u16>,
     pub last_preview_max_scroll: u16,
+    pub pinned_preview_scroll: Option<u16>,
+    pub last_pinned_preview_max_scroll: u16,
     pub composer_lines: Vec<String>,
     pub composer_row: usize,
     pub composer_col: usize,
@@ -352,6 +359,7 @@ impl AppState {
         Self {
             snapshot: DashboardSnapshot::default(),
             selected_key: None,
+            pinned_pane_key: None,
             pending_select_key: None,
             modal_target: None,
             launch_modal: None,
@@ -374,6 +382,8 @@ impl AppState {
             available_update: None,
             preview_scroll: None,
             last_preview_max_scroll: 0,
+            pinned_preview_scroll: None,
+            last_pinned_preview_max_scroll: 0,
             composer_lines: vec![String::new()],
             composer_row: 0,
             composer_col: 0,
@@ -410,6 +420,19 @@ impl AppState {
             pending == Some(key) || self.snapshot.panes.iter().any(|p| &p.key == key)
         });
         self.reconcile_selection();
+        if let Some(pinned) = &self.pinned_pane_key {
+            if !self.snapshot.panes.iter().any(|p| &p.key == pinned) {
+                self.pinned_pane_key = None;
+                self.pinned_preview_scroll = None;
+                self.last_pinned_preview_max_scroll = 0;
+                if self.focus == FocusedPane::PinnedPreview {
+                    self.focus = FocusedPane::Preview;
+                }
+            }
+        }
+        if !self.is_pinned_split_active() && self.focus == FocusedPane::PinnedPreview {
+            self.focus = FocusedPane::Preview;
+        }
         self.reconcile_modal_target();
     }
 
@@ -643,6 +666,124 @@ impl AppState {
         self.preview_wrap = !self.preview_wrap;
         self.clear_preview_selection();
         self.preview_wrap
+    }
+
+    pub fn pinned_pane(&self) -> Option<&TrackedPane> {
+        let key = self.pinned_pane_key.as_ref()?;
+        self.snapshot.panes.iter().find(|p| &p.key == key)
+    }
+
+    pub fn is_pinned_split_active(&self) -> bool {
+        let Some(pinned) = self.pinned_pane_key.as_ref() else {
+            return false;
+        };
+        self.selected_key.as_ref() != Some(pinned) && self.pinned_pane().is_some()
+    }
+
+    pub fn watched_pane_keys(&self) -> HashSet<PaneKey> {
+        let mut keys = HashSet::new();
+        if let Some(sel) = &self.selected_key {
+            keys.insert(sel.clone());
+        }
+        if let Some(pin) = &self.pinned_pane_key {
+            keys.insert(pin.clone());
+        }
+        keys
+    }
+
+    /// Pins the currently selected pane for side-by-side monitoring, or unpins it if
+    /// it is already the pinned pane. Returns `true` when pinned, `false` when unpinned
+    /// or no pane is selected.
+    pub fn toggle_pin_selected(&mut self) -> bool {
+        let Some(sel) = self.selected_key.clone() else {
+            return false;
+        };
+        if self.pinned_pane_key.as_ref() == Some(&sel) {
+            self.pinned_pane_key = None;
+            self.pinned_preview_scroll = None;
+            self.last_pinned_preview_max_scroll = 0;
+            if self.focus == FocusedPane::PinnedPreview {
+                self.focus = FocusedPane::Preview;
+            }
+            return false;
+        }
+        self.pinned_pane_key = Some(sel);
+        self.pinned_preview_scroll = None;
+        self.last_pinned_preview_max_scroll = 0;
+        true
+    }
+
+    pub fn toggle_pinned_focus(&mut self) -> bool {
+        if !self.is_pinned_split_active() {
+            return false;
+        }
+        self.pending_g_chord = false;
+        self.focus = if self.focus == FocusedPane::PinnedPreview {
+            FocusedPane::Preview
+        } else {
+            FocusedPane::PinnedPreview
+        };
+        true
+    }
+
+    pub fn scroll_pinned_preview_up(&mut self, lines: u16) {
+        let current = self
+            .pinned_preview_scroll
+            .unwrap_or(self.last_pinned_preview_max_scroll)
+            .min(self.last_pinned_preview_max_scroll);
+        self.pinned_preview_scroll = Some(current.saturating_sub(lines));
+    }
+
+    pub fn scroll_pinned_preview_down(&mut self, lines: u16) {
+        let Some(current) = self.pinned_preview_scroll else {
+            return;
+        };
+        let next = current.saturating_add(lines);
+        if next >= self.last_pinned_preview_max_scroll {
+            self.pinned_preview_scroll = None;
+        } else {
+            self.pinned_preview_scroll = Some(next);
+        }
+    }
+
+    pub fn snap_pinned_preview_top(&mut self) {
+        self.pinned_preview_scroll = Some(0);
+    }
+
+    pub fn snap_pinned_preview_bottom(&mut self) {
+        self.pinned_preview_scroll = None;
+    }
+
+    pub fn scroll_active_preview_up(&mut self, lines: u16) {
+        if self.focus == FocusedPane::PinnedPreview && self.is_pinned_split_active() {
+            self.scroll_pinned_preview_up(lines);
+        } else {
+            self.scroll_preview_up(lines);
+        }
+    }
+
+    pub fn scroll_active_preview_down(&mut self, lines: u16) {
+        if self.focus == FocusedPane::PinnedPreview && self.is_pinned_split_active() {
+            self.scroll_pinned_preview_down(lines);
+        } else {
+            self.scroll_preview_down(lines);
+        }
+    }
+
+    pub fn snap_active_preview_top(&mut self) {
+        if self.focus == FocusedPane::PinnedPreview && self.is_pinned_split_active() {
+            self.snap_pinned_preview_top();
+        } else {
+            self.snap_preview_top();
+        }
+    }
+
+    pub fn snap_active_preview_bottom(&mut self) {
+        if self.focus == FocusedPane::PinnedPreview && self.is_pinned_split_active() {
+            self.snap_pinned_preview_bottom();
+        } else {
+            self.snap_preview_bottom();
+        }
     }
 
     pub fn scroll_preview_up(&mut self, lines: u16) {
@@ -1887,7 +2028,7 @@ impl AppState {
         self.pending_g_chord = false;
         self.search_target = match self.focus {
             FocusedPane::Roster => SearchTarget::Roster,
-            FocusedPane::Preview => SearchTarget::Preview,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => SearchTarget::Preview,
         };
         match self.search_target {
             SearchTarget::Roster => {

@@ -21,6 +21,8 @@ Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from
 | `G` / `End` | Snap live preview back to the bottom. |
 | `v` / `V` / `Ctrl+v` | Enter Visual character, line, or column/block selection in the Working pane. |
 | `D` | Toggle the in-preview Git Diff viewer for the selected agent's repository. |
+| `p` | Pin or unpin the selected pane for side-by-side split preview monitoring. |
+| `P` | Toggle focus between the pinned preview pane and the active preview pane for independent scrolling. |
 | `[` / `]` | Narrow or widen the Agents pane by 3% (clamped to 15%–75%). |
 | `m` | Toggle mouse capture on or off (`[mouse:off]` indicator in header). |
 | `y` | Copy the active preview text selection to the clipboard (OSC 52 fallback). |

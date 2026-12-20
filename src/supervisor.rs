@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinSet;
 use tracing::debug;
 
@@ -85,10 +85,11 @@ pub struct InitialHost {
 
 pub struct SupervisorHandle {
     pub snapshot_rx: watch::Receiver<DashboardSnapshot>,
-    pub events_rx: mpsc::UnboundedReceiver<SupervisorEvent>,
+    pub events_rx: broadcast::Receiver<SupervisorEvent>,
+    events_tx: broadcast::Sender<SupervisorEvent>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
-    selected_pane_tx: watch::Sender<Option<PaneKey>>,
+    watched_panes_tx: watch::Sender<HashSet<PaneKey>>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     shutdown_tx: watch::Sender<bool>,
     transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
@@ -100,12 +101,28 @@ impl SupervisorHandle {
         self.refresh_notify.notify_waiters();
     }
 
+    pub fn snapshot(&self) -> DashboardSnapshot {
+        self.snapshot_rx.borrow().clone()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.events_tx.subscribe()
+    }
+
     pub fn set_selected_pane(&self, key: Option<PaneKey>) {
-        let _ = self.selected_pane_tx.send_if_modified(|current| {
-            if *current == key {
+        let mut set = HashSet::new();
+        if let Some(k) = key {
+            set.insert(k);
+        }
+        self.set_watched_panes(set);
+    }
+
+    pub fn set_watched_panes(&self, keys: HashSet<PaneKey>) {
+        let _ = self.watched_panes_tx.send_if_modified(|current| {
+            if *current == keys {
                 false
             } else {
-                *current = key;
+                *current = keys;
                 true
             }
         });
@@ -141,10 +158,11 @@ impl Supervisor {
     ) -> SupervisorHandle {
         let refresh_notify = Arc::new(Notify::new());
         let refresh_epoch = Arc::new(AtomicU64::new(0));
-        let (selected_pane_tx, selected_pane_rx) = watch::channel::<Option<PaneKey>>(None);
+        let (watched_panes_tx, watched_panes_rx) =
+            watch::channel::<HashSet<PaneKey>>(HashSet::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<CoordinatorMsg>();
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
+        let (events_tx, events_rx) = broadcast::channel::<SupervisorEvent>(256);
         let transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>> =
             Arc::new(RwLock::new(HashMap::new()));
 
@@ -166,7 +184,7 @@ impl Supervisor {
                 host.poll_interval,
                 config.preview_scrollback_lines,
                 known_panes_rx,
-                selected_pane_rx.clone(),
+                watched_panes_rx.clone(),
                 cmd_tx.clone(),
                 Arc::clone(&refresh_notify),
                 Arc::clone(&refresh_epoch),
@@ -249,6 +267,7 @@ impl Supervisor {
         let coordinator_refresh = Arc::clone(&refresh_notify);
         let coordinator_epoch = Arc::clone(&refresh_epoch);
         let coordinator_cmd_tx = cmd_tx.clone();
+        let coordinator_events_tx = events_tx.clone();
 
         tokio::spawn(async move {
             run_coordinator(
@@ -257,11 +276,11 @@ impl Supervisor {
                 cmd_rx,
                 coordinator_cmd_tx,
                 snapshot_tx,
-                events_tx,
+                coordinator_events_tx,
                 coordinator_transports,
                 coordinator_refresh,
                 coordinator_epoch,
-                selected_pane_rx,
+                watched_panes_rx,
                 shutdown_rx,
             )
             .await;
@@ -270,9 +289,10 @@ impl Supervisor {
         SupervisorHandle {
             snapshot_rx,
             events_rx,
+            events_tx,
             refresh_notify,
             refresh_epoch,
-            selected_pane_tx,
+            watched_panes_tx,
             cmd_tx,
             shutdown_tx,
             transports,
@@ -440,11 +460,11 @@ async fn run_coordinator(
     mut cmd_rx: mpsc::UnboundedReceiver<CoordinatorMsg>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     snapshot_tx: watch::Sender<DashboardSnapshot>,
-    events_tx: mpsc::UnboundedSender<SupervisorEvent>,
+    events_tx: broadcast::Sender<SupervisorEvent>,
     transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
-    selected_pane_rx: watch::Receiver<Option<PaneKey>>,
+    watched_panes_rx: watch::Receiver<HashSet<PaneKey>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut tracker = StateTracker::new(config.working_hysteresis_ms);
@@ -595,7 +615,7 @@ async fn run_coordinator(
                         remote_poll_interval(&config),
                         config.preview_scrollback_lines,
                         known_panes_rx,
-                        selected_pane_rx.clone(),
+                        watched_panes_rx.clone(),
                         cmd_tx.clone(),
                         Arc::clone(&refresh_notify),
                         Arc::clone(&refresh_epoch),
@@ -669,7 +689,7 @@ fn spawn_host_worker(
     poll_interval: Duration,
     deep_scrollback_lines: u32,
     known_panes_rx: watch::Receiver<Vec<String>>,
-    mut selected_pane_rx: watch::Receiver<Option<PaneKey>>,
+    mut watched_panes_rx: watch::Receiver<HashSet<PaneKey>>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
@@ -686,14 +706,8 @@ fn spawn_host_worker(
 
             let epoch_before = refresh_epoch.load(Ordering::SeqCst);
             let known_panes = known_panes_rx.borrow().clone();
-            let deep_pane_for_host: Option<String> = selected_pane_rx
-                .borrow_and_update()
-                .as_ref()
-                .filter(|key| key.host == host)
-                .map(|key| key.pane_id.clone());
-            let deep_capture = deep_pane_for_host
-                .as_deref()
-                .map(|pane_id| (pane_id, deep_scrollback_lines));
+            let deep_panes_for_host =
+                watched_panes_for_host(&watched_panes_rx.borrow_and_update(), &host);
 
             let probe_result = tokio::select! {
                 biased;
@@ -703,7 +717,7 @@ fn spawn_host_worker(
                     }
                     continue;
                 }
-                res = transport.probe(&known_panes, deep_capture) => res,
+                res = transport.probe_multi(&known_panes, &deep_panes_for_host, deep_scrollback_lines) => res,
             };
 
             let wait = match probe_result {
@@ -749,12 +763,12 @@ fn spawn_host_worker(
             let mut should_stop = false;
 
             loop {
-                let next_deep_pane = selected_pane_rx
-                    .borrow_and_update()
-                    .as_ref()
-                    .filter(|key| key.host == host)
-                    .map(|key| key.pane_id.clone());
-                if next_deep_pane.is_some() && next_deep_pane != deep_pane_for_host {
+                let next_deep_panes =
+                    watched_panes_for_host(&watched_panes_rx.borrow_and_update(), &host);
+                if next_deep_panes
+                    .iter()
+                    .any(|id| !deep_panes_for_host.contains(id))
+                {
                     consecutive_failures = 0;
                     break;
                 }
@@ -771,7 +785,7 @@ fn spawn_host_worker(
                         consecutive_failures = 0;
                         break;
                     }
-                    changed = selected_pane_rx.changed() => {
+                    changed = watched_panes_rx.changed() => {
                         if changed.is_err() {
                             break;
                         }
@@ -789,6 +803,16 @@ fn spawn_host_worker(
 
         debug!(host = %host, "host worker stopped");
     });
+}
+
+fn watched_panes_for_host(watched: &HashSet<PaneKey>, host: &str) -> Vec<String> {
+    let mut ids: Vec<String> = watched
+        .iter()
+        .filter(|key| key.host == host)
+        .map(|key| key.pane_id.clone())
+        .collect();
+    ids.sort();
+    ids
 }
 
 async fn run_ssh_detector(
@@ -1047,7 +1071,7 @@ fn prune_host(
     hosts: &mut HashMap<String, ManagedHost>,
     transports: &Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
     tracker: &mut StateTracker,
-    events_tx: &mpsc::UnboundedSender<SupervisorEvent>,
+    events_tx: &broadcast::Sender<SupervisorEvent>,
 ) {
     if let Some(removed) = hosts.remove(name) {
         let _ = removed.stop_tx.send(true);

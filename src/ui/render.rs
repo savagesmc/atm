@@ -335,7 +335,28 @@ fn render_main_split(
 
     render_roster(frame, state, split[0], theme);
 
-    let work_area = split[1];
+    let full_work_area = split[1];
+    let work_area = if state.is_pinned_split_active()
+        && full_work_area.width >= 30
+        && full_work_area.height >= 8
+    {
+        let direction = if full_work_area.width >= 96 {
+            Direction::Horizontal
+        } else {
+            Direction::Vertical
+        };
+        let panes = Layout::default()
+            .direction(direction)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(full_work_area);
+        state.layout.pinned_preview_area = Some(panes[0]);
+        render_pinned_preview(frame, state, panes[0], theme);
+        panes[1]
+    } else {
+        state.layout.pinned_preview_area = None;
+        state.layout.pinned_preview_inner = None;
+        full_work_area
+    };
     match state.mode {
         InputMode::Compose => {
             let inner_width = work_area.width.saturating_sub(2) as usize;
@@ -537,6 +558,7 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
             .enumerate()
             .map(|(idx, pane)| {
                 let is_fav = state.session_meta.is_favorite(pane);
+                let is_pinned = state.pinned_pane_key.as_ref() == Some(&pane.key);
                 let group = state.session_meta.group_for(pane);
                 let conflict_count =
                     conflicts_for_pane(&state.snapshot.worktree_conflicts, &pane.key).len();
@@ -545,6 +567,7 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
                     pane,
                     Some(idx) == selected_idx,
                     is_fav,
+                    is_pinned,
                     group,
                     conflict_count,
                     pr_status,
@@ -624,6 +647,7 @@ fn build_roster_item<'a>(
     pane: &'a TrackedPane,
     selected: bool,
     is_favorite: bool,
+    is_pinned: bool,
     group: Option<&str>,
     conflict_count: usize,
     pr_status: Option<&PanePrStatus>,
@@ -774,6 +798,7 @@ fn build_roster_item<'a>(
     }
 
     let agent_name = pane.agent.as_str().to_string();
+    let pin_tag = is_pinned.then(|| "[PIN]".to_string());
     let group_tag = group.map(|g| format!("[{g}]"));
     let conflict_tag = (conflict_count > 0).then(|| {
         if conflict_count == 1 {
@@ -793,12 +818,13 @@ fn build_roster_item<'a>(
         .as_ref()
         .and_then(TokenUsage::format_compact_badge);
 
-    // Line 2: [group] [!conflict] #PR ci agent · host / session:w.p · elapsed · ctx (truncating
-    // `loc` first if narrow so group, conflict warning, PR badge, agent, elapsed, and ctx stay visible).
+    // Line 2: [PIN] [group] [!conflict] #PR ci agent · host / session:w.p · elapsed · ctx
+    let pin_w = pin_tag.as_ref().map(|p| p.width() + 1).unwrap_or(0);
     let group_w = group_tag.as_ref().map(|g| g.width() + 1).unwrap_or(0);
     let conflict_w = conflict_tag.as_ref().map(|c| c.width() + 1).unwrap_or(0);
     let pr_w = pr_badge.as_ref().map(|(s, _)| s.width() + 1).unwrap_or(0);
-    let fixed_w = 4 + group_w + conflict_w + pr_w + agent_name.width() + 3 + elapsed.width();
+    let fixed_w =
+        4 + pin_w + group_w + conflict_w + pr_w + agent_name.width() + 3 + elapsed.width();
     let badge_w = token_badge.as_ref().map(|b| 3 + b.width()).unwrap_or(0);
     let include_badge =
         token_badge.is_some() && (inner_width == 0 || fixed_w + badge_w <= inner_width);
@@ -810,6 +836,13 @@ fn build_roster_item<'a>(
     };
 
     let mut line2_spans = vec![Span::raw("    ")];
+    if let Some(ptag) = pin_tag {
+        line2_spans.push(Span::styled(
+            ptag,
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+        ));
+        line2_spans.push(Span::raw(" "));
+    }
     if let Some(tag) = group_tag {
         line2_spans.push(Span::styled(
             tag,
@@ -986,6 +1019,119 @@ fn clean_pane_title(raw: &str, host: &str, agent: &AgentKind) -> Option<String> 
     }
 
     Some(cleaned)
+}
+
+fn render_pinned_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
+    let Some(pane) = state.pinned_pane().cloned() else {
+        state.layout.pinned_preview_inner = None;
+        state.last_pinned_preview_max_scroll = 0;
+        return;
+    };
+
+    let is_focused = state.focus == FocusedPane::PinnedPreview && state.mode == InputMode::Browse;
+    let border_color = if is_focused {
+        theme.border_focus
+    } else {
+        theme.wait
+    };
+
+    let state_desc = match format_state_detail(&pane.state, &pane.agent) {
+        Some(detail) => format!("{} ({})", pane.state.label(), truncate_chars(&detail, 24)),
+        None => pane.state.label().to_string(),
+    };
+    let pane_loc = format!(
+        "{}:{}.{} ({})",
+        pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index, pane.raw.pane_id
+    );
+    let raw_title = format!(
+        " [PIN] {} | {} | {} | {} ",
+        pane.key.host, pane_loc, pane.agent, state_desc
+    );
+    let max_title_w = (area.width as usize).saturating_sub(4);
+    let title = if raw_title.width() > max_title_w && max_title_w > 1 {
+        format!("{} ", truncate_to_width(&raw_title, max_title_w - 1))
+    } else {
+        raw_title
+    };
+
+    let mut block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+    if theme.preview_bg != Color::Reset {
+        block = block.style(Style::default().bg(theme.preview_bg));
+    }
+
+    if state.pinned_preview_scroll.is_some() {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                " [SCROLLED - P focus / G bottom] ",
+                Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        );
+    } else {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                " [P focus split | p unpin] ",
+                Style::default().fg(theme.muted),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
+
+    let inner = block.inner(area);
+    state.layout.pinned_preview_inner = Some(inner);
+
+    let mut raw_text = match pane.raw.captured_ansi.as_deref() {
+        Some(raw_ansi) if !raw_ansi.is_empty() => {
+            let mut parsed = parse_ansi_preview(raw_ansi);
+            adapt_preview_colors(&mut parsed, theme, state.preview_colors);
+            parsed
+        }
+        _ => Text::from(Line::from(Span::styled(
+            "(waiting for pinned pane capture...)",
+            Style::default().fg(theme.muted),
+        ))),
+    };
+
+    if pane.raw.pane_alternate_on {
+        if let Some(history) = pane.raw.history_text.as_deref() {
+            if !history.trim().is_empty() {
+                let mut combined =
+                    build_history_preview_lines(history, inner.width as usize, theme);
+                combined.extend(raw_text.lines);
+                raw_text = Text::from(combined);
+            }
+        }
+    }
+
+    let wrap_width = if state.preview_wrap {
+        inner.width as usize
+    } else {
+        0
+    };
+    let wrapped = wrap_styled_text(raw_text, wrap_width);
+    let preview_text = Text::from(wrapped.lines);
+    let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
+    let max_scroll = total_lines.saturating_sub(inner.height);
+    state.last_pinned_preview_max_scroll = max_scroll;
+
+    let scroll_y = match state.pinned_preview_scroll {
+        Some(offset) => offset.min(max_scroll),
+        None => max_scroll,
+    };
+    state.layout.pinned_preview_scroll_y = scroll_y;
+
+    frame.render_widget(block, area);
+    let mut paragraph = Paragraph::new(preview_text).scroll((scroll_y, 0));
+    if theme.preview_bg != Color::Reset {
+        paragraph = paragraph.style(Style::default().bg(theme.preview_bg));
+    }
+    frame.render_widget(paragraph, inner);
 }
 
 fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
@@ -1481,6 +1627,11 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             theme.accent,
             " D live  b scope  S split  F files  (/) file  {/} hunk  j/k scroll  v select  r refresh  h agents  ? help",
         ),
+        InputMode::Browse if state.focus == FocusedPane::PinnedPreview => (
+            " PINNED ",
+            theme.wait,
+            " P active preview  p unpin  h agents  j/k scroll  Ctrl+b/f page  gg/G top/bot  ? help",
+        ),
         InputMode::Browse if state.focus == FocusedPane::Preview => (
             " NORMAL ",
             theme.border_focus,
@@ -1827,6 +1978,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         help_row(
             "D / b / S / F",
             "Toggle Git Diff / scope (working/branch) / split / files",
+            theme,
+        ),
+        help_row(
+            "p / P",
+            "Pin or unpin pane for split preview / toggle split focus",
             theme,
         ),
         help_row(
