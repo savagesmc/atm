@@ -13,7 +13,7 @@ use crate::agents::{builtin_plugin_for, ImageDeliveryStyle};
 use crate::config::Config;
 use crate::detector::identify::identify_agent_from_processes;
 use crate::model::{AgentKind, TrackedPane};
-use crate::transport::probe_script::shell_quote;
+use crate::transport::probe_script::{generate_sentinel, shell_quote};
 use crate::transport::HostTransport;
 
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
@@ -79,6 +79,20 @@ pub enum ActionError {
         pane_id: String,
         command: String,
     },
+    #[error(
+        "session '{session_name}' on host '{host}' contains {non_agent_count} non-agent pane(s); use Kill Pane instead"
+    )]
+    SessionContainsNonAgentPanes {
+        host: String,
+        session_name: String,
+        non_agent_count: usize,
+    },
+    #[error(
+        "worktree '{path}' has {dirty_count} uncommitted change(s); confirm forced removal to delete it"
+    )]
+    WorktreeDirty { path: String, dirty_count: usize },
+    #[error("worktree cleanup blocked: {0}")]
+    WorktreeCleanupBlocked(String),
     #[error("cannot jump to local pane: $TMUX is not set (run atm inside local tmux)")]
     NotInsideTmux,
     #[error("clipboard unavailable: {0}")]
@@ -383,6 +397,375 @@ async fn bracketed_paste_to_pane(
 }
 
 const MAX_AGENT_NAME_CHARS: usize = 80;
+const GRACEFUL_STOP_DELAY: Duration = Duration::from_millis(150);
+const POST_KILL_WORKTREE_DELAY: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLifecycleAction {
+    GracefulStop,
+    KillPane,
+    KillSession,
+}
+
+impl SessionLifecycleAction {
+    pub const ALL: [Self; 3] = [Self::GracefulStop, Self::KillPane, Self::KillSession];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GracefulStop => "Graceful Stop",
+            Self::KillPane => "Kill Pane",
+            Self::KillSession => "Kill Session",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::GracefulStop => "Send Ctrl+C / Ctrl+D to exit the agent without closing tmux",
+            Self::KillPane => "Terminate only this tmux pane (tmux kill-pane)",
+            Self::KillSession => "Terminate the entire tmux session (agents-only sessions)",
+        }
+    }
+
+    pub fn allows_worktree_cleanup(self) -> bool {
+        matches!(self, Self::KillPane | Self::KillSession)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorktreeInspection {
+    pub is_linked_worktree: bool,
+    pub worktree_path: Option<String>,
+    pub main_repo_root: Option<String>,
+    pub branch: Option<String>,
+    pub is_dirty: bool,
+    pub dirty_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRemovalRequest {
+    pub inspection: WorktreeInspection,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleOutcome {
+    pub agent: AgentKind,
+    pub action: SessionLifecycleAction,
+    pub removed_worktree: Option<String>,
+}
+
+/// Inspects `pane_path` on `transport` to determine whether it belongs to a
+/// linked (sibling) git worktree and whether uncommitted changes exist.
+///
+/// Always uses read-only `git --no-optional-locks` commands so local and SSH
+/// hosts share identical non-destructive inspection.
+pub async fn inspect_pane_worktree(
+    transport: &dyn HostTransport,
+    pane_path: &str,
+) -> Result<WorktreeInspection, ActionError> {
+    let trimmed = pane_path.trim();
+    if trimmed.is_empty() {
+        return Ok(WorktreeInspection::default());
+    }
+
+    let sentinel = generate_sentinel();
+    let script = build_inspect_worktree_script(trimmed, &sentinel);
+    let stdout = transport
+        .exec_shell(&script)
+        .await
+        .map_err(|err| ActionError::Transport(err.to_string()))?;
+    parse_inspect_worktree_output(&stdout, &sentinel)
+}
+
+fn build_inspect_worktree_script(pane_path: &str, sentinel: &str) -> String {
+    let quoted_path = shell_quote(pane_path);
+    format!(
+        "printf '%s\\n' '{sentinel}_START'\n\
+if cd {quoted_path} 2>/dev/null; then\n\
+  TOP=$(git --no-optional-locks rev-parse --show-toplevel 2>/dev/null || true)\n\
+  if [ -n \"$TOP\" ]; then\n\
+    GIT_DIR_RAW=$(git --no-optional-locks rev-parse --git-dir 2>/dev/null || true)\n\
+    COMMON_RAW=$(git --no-optional-locks rev-parse --git-common-dir 2>/dev/null || true)\n\
+    GIT_DIR_ABS=$(cd \"$GIT_DIR_RAW\" 2>/dev/null && pwd -P || true)\n\
+    COMMON_ABS=$(cd \"$COMMON_RAW\" 2>/dev/null && pwd -P || true)\n\
+    TOP_ABS=$(cd \"$TOP\" 2>/dev/null && pwd -P || printf '%s' \"$TOP\")\n\
+    MAIN_ROOT=$(cd \"$COMMON_ABS/..\" 2>/dev/null && pwd -P || true)\n\
+    BRANCH=$(git --no-optional-locks rev-parse --abbrev-ref HEAD 2>/dev/null || true)\n\
+    DIRTY=$(git --no-optional-locks status --porcelain 2>/dev/null | wc -l | tr -d '[:space:]')\n\
+    if [ -n \"$GIT_DIR_ABS\" ] && [ -n \"$COMMON_ABS\" ] && [ \"$GIT_DIR_ABS\" != \"$COMMON_ABS\" ]; then\n\
+      printf 'LINKED\\t1\\n'\n\
+    else\n\
+      printf 'LINKED\\t0\\n'\n\
+    fi\n\
+    printf 'WORKTREE\\t%s\\n' \"$TOP_ABS\"\n\
+    printf 'MAIN_ROOT\\t%s\\n' \"$MAIN_ROOT\"\n\
+    printf 'BRANCH\\t%s\\n' \"$BRANCH\"\n\
+    printf 'DIRTY\\t%s\\n' \"${{DIRTY:-0}}\"\n\
+  fi\n\
+fi\n\
+printf '%s\\n' '{sentinel}_END'\n"
+    )
+}
+
+fn parse_inspect_worktree_output(
+    stdout: &str,
+    sentinel: &str,
+) -> Result<WorktreeInspection, ActionError> {
+    let start_marker = format!("{sentinel}_START");
+    let end_marker = format!("{sentinel}_END");
+
+    let mut in_block = false;
+    let mut saw_end = false;
+    let mut info = WorktreeInspection::default();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed == start_marker {
+            in_block = true;
+            continue;
+        }
+        if trimmed == end_marker {
+            saw_end = true;
+            break;
+        }
+        if !in_block {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        let val = val.trim();
+        match key {
+            "LINKED" => info.is_linked_worktree = val == "1",
+            "WORKTREE" if !val.is_empty() => info.worktree_path = Some(val.to_string()),
+            "MAIN_ROOT" if !val.is_empty() => info.main_repo_root = Some(val.to_string()),
+            "BRANCH" if !val.is_empty() && val != "HEAD" => info.branch = Some(val.to_string()),
+            "DIRTY" => {
+                info.dirty_count = val.parse::<usize>().unwrap_or(0);
+                info.is_dirty = info.dirty_count > 0;
+            }
+            _ => {}
+        }
+    }
+
+    if !in_block || !saw_end {
+        return Err(ActionError::Transport(
+            "failed to parse worktree inspection output".to_string(),
+        ));
+    }
+
+    Ok(info)
+}
+
+/// Safely removes a linked git worktree via `git worktree remove`.
+///
+/// Refuses to remove the main checkout and refuses to remove dirty worktrees
+/// unless `force` is explicitly `true`.
+pub async fn remove_linked_worktree(
+    transport: &dyn HostTransport,
+    inspection: &WorktreeInspection,
+    force: bool,
+) -> Result<String, ActionError> {
+    if !inspection.is_linked_worktree {
+        return Err(ActionError::WorktreeCleanupBlocked(
+            "target directory is not a linked git worktree".to_string(),
+        ));
+    }
+    let Some(wt_path) = inspection
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ActionError::WorktreeCleanupBlocked(
+            "missing linked worktree path".to_string(),
+        ));
+    };
+    let Some(main_root) = inspection
+        .main_repo_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ActionError::WorktreeCleanupBlocked(
+            "missing main repository root".to_string(),
+        ));
+    };
+    if wt_path == main_root {
+        return Err(ActionError::WorktreeCleanupBlocked(
+            "refusing to remove main repository checkout".to_string(),
+        ));
+    }
+
+    // Re-check live dirty state right before removal so late edits cannot be lost silently.
+    let fresh = inspect_pane_worktree(transport, wt_path).await?;
+    if !fresh.is_linked_worktree {
+        return Err(ActionError::WorktreeCleanupBlocked(
+            "directory is no longer a linked git worktree".to_string(),
+        ));
+    }
+    if fresh.is_dirty && !force {
+        return Err(ActionError::WorktreeDirty {
+            path: wt_path.to_string(),
+            dirty_count: fresh.dirty_count,
+        });
+    }
+
+    let sentinel = generate_sentinel();
+    let force_flag = if force { " --force" } else { "" };
+    let script = format!(
+        "printf '%s\\n' '{sentinel}_START'\n\
+if git -C {main} worktree remove{force_flag} -- {wt} 2>&1; then\n\
+  printf 'OK\\n'\n\
+else\n\
+  printf 'ERR\\n'\n\
+fi\n\
+printf '%s\\n' '{sentinel}_END'\n",
+        main = shell_quote(main_root),
+        wt = shell_quote(wt_path),
+    );
+
+    let stdout = transport
+        .exec_shell(&script)
+        .await
+        .map_err(|err| ActionError::Transport(err.to_string()))?;
+
+    let start_marker = format!("{sentinel}_START");
+    let end_marker = format!("{sentinel}_END");
+    let mut in_block = false;
+    let mut lines = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed == start_marker {
+            in_block = true;
+            continue;
+        }
+        if trimmed == end_marker {
+            break;
+        }
+        if in_block {
+            lines.push(trimmed.to_string());
+        }
+    }
+
+    if lines.last().map(String::as_str) == Some("OK") {
+        Ok(wt_path.to_string())
+    } else {
+        let detail = lines
+            .into_iter()
+            .filter(|l| l != "ERR")
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .to_string();
+        Err(ActionError::Transport(if detail.is_empty() {
+            format!("git worktree remove failed for '{wt_path}'")
+        } else {
+            detail
+        }))
+    }
+}
+
+/// Executes a session lifecycle action (`GracefulStop`, `KillPane`, or
+/// `KillSession`) after verifying the target pane still runs a coding agent.
+///
+/// For `KillSession`, refuses if any other pane in the same tmux session is not
+/// a verified coding agent.
+pub async fn execute_session_lifecycle(
+    transport: &dyn HostTransport,
+    pane_id: &str,
+    session_name: &str,
+    action: SessionLifecycleAction,
+    remove_worktree: Option<WorktreeRemovalRequest>,
+    config: &Config,
+) -> Result<LifecycleOutcome, ActionError> {
+    let probe = transport
+        .probe(&[pane_id.to_string()], None)
+        .await
+        .map_err(|err| ActionError::Transport(err.to_string()))?;
+
+    let Some(pane) = probe.panes.iter().find(|p| p.pane_id == pane_id) else {
+        return Err(ActionError::PaneNotFound {
+            host: transport.host_name().to_string(),
+            pane_id: pane_id.to_string(),
+        });
+    };
+
+    let agent = identify_agent_from_processes(pane, &config.custom_agents).ok_or_else(|| {
+        ActionError::AgentExitedToShell {
+            host: transport.host_name().to_string(),
+            pane_id: pane_id.to_string(),
+            command: pane.pane_current_command.clone(),
+        }
+    })?;
+
+    let effective_session = if pane.session_name.trim().is_empty() {
+        session_name
+    } else {
+        pane.session_name.as_str()
+    };
+
+    if action == SessionLifecycleAction::KillSession {
+        let non_agent_count = probe
+            .panes
+            .iter()
+            .filter(|p| p.session_name == effective_session && p.pane_id != pane_id)
+            .filter(|p| identify_agent_from_processes(p, &config.custom_agents).is_none())
+            .count();
+        if non_agent_count > 0 {
+            return Err(ActionError::SessionContainsNonAgentPanes {
+                host: transport.host_name().to_string(),
+                session_name: effective_session.to_string(),
+                non_agent_count,
+            });
+        }
+    }
+
+    match action {
+        SessionLifecycleAction::GracefulStop => {
+            transport
+                .exec_tmux(&["send-keys", "-t", pane_id, "C-c"], None)
+                .await
+                .map_err(|err| ActionError::Transport(err.to_string()))?;
+            tokio::time::sleep(GRACEFUL_STOP_DELAY).await;
+            if verify_pane_is_agent(transport, pane_id, config)
+                .await
+                .is_ok()
+            {
+                let _ = transport
+                    .exec_tmux(&["send-keys", "-t", pane_id, "C-d"], None)
+                    .await;
+            }
+        }
+        SessionLifecycleAction::KillPane => {
+            transport
+                .exec_tmux(&["kill-pane", "-t", pane_id], None)
+                .await
+                .map_err(|err| ActionError::Transport(err.to_string()))?;
+        }
+        SessionLifecycleAction::KillSession => {
+            transport
+                .exec_tmux(&["kill-session", "-t", effective_session], None)
+                .await
+                .map_err(|err| ActionError::Transport(err.to_string()))?;
+        }
+    }
+
+    let mut removed_worktree = None;
+    if action.allows_worktree_cleanup() {
+        if let Some(req) = remove_worktree {
+            tokio::time::sleep(POST_KILL_WORKTREE_DELAY).await;
+            let removed = remove_linked_worktree(transport, &req.inspection, req.force).await?;
+            removed_worktree = Some(removed);
+        }
+    }
+
+    Ok(LifecycleOutcome {
+        agent,
+        action,
+        removed_worktree,
+    })
+}
 
 /// Sanitizes a user-supplied agent display / tmux window name by stripping control
 /// characters, collapsing whitespace runs to single spaces, trimming, and capping length.

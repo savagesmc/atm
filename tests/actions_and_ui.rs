@@ -9,10 +9,11 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use atm::actions::{
-    format_pane_locator, parse_png_dimensions, rename_agent_pane, sanitize_agent_name,
-    sanitize_prompt_for_paste, send_prompt, send_prompt_with_attachments, send_quick_key,
-    try_load_image_from_pasted_path, verify_pane_is_agent, ActionError, ImageAttachment, QuickKey,
-    MAX_IMAGE_ATTACHMENT_BYTES,
+    execute_session_lifecycle, format_pane_locator, inspect_pane_worktree, parse_png_dimensions,
+    remove_linked_worktree, rename_agent_pane, sanitize_agent_name, sanitize_prompt_for_paste,
+    send_prompt, send_prompt_with_attachments, send_quick_key, try_load_image_from_pasted_path,
+    verify_pane_is_agent, ActionError, ImageAttachment, QuickKey, SessionLifecycleAction,
+    WorktreeInspection, WorktreeRemovalRequest, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use atm::config::Config;
 use atm::model::{
@@ -24,8 +25,8 @@ use atm::supervisor::{DashboardSnapshot, HostInfo};
 use atm::transport::HostTransport;
 use atm::ui::app::{
     extract_selected_text, extract_selected_text_with_mode, AppState, DragState, FilterMode,
-    FocusedPane, InputMode, PreviewSelection, SearchTarget, SelectionMode, SortMode, TextPos,
-    MAX_SPLIT_PERCENT, MIN_SPLIT_PERCENT,
+    FocusedPane, InputMode, LifecycleConfirmGuard, PreviewSelection, SearchTarget, SelectionMode,
+    SortMode, TextPos, MAX_SPLIT_PERCENT, MIN_SPLIT_PERCENT,
 };
 use atm::ui::keymap::{map_key_event, map_key_event_for_context, UiCommand};
 use atm::ui::mouse::{map_mouse_event, MouseAction};
@@ -617,6 +618,7 @@ fn keymap_never_binds_ctrl_hjkl_in_any_mode() {
         InputMode::QuickAction,
         InputMode::Compose,
         InputMode::Rename,
+        InputMode::Lifecycle,
         InputMode::Search,
         InputMode::Launch,
         InputMode::Help,
@@ -3541,6 +3543,7 @@ fn vim_pane_focus_navigation_and_ctrl_hjkl_invariant() {
         InputMode::QuickAction,
         InputMode::Compose,
         InputMode::Rename,
+        InputMode::Lifecycle,
         InputMode::Search,
         InputMode::Launch,
         InputMode::Help,
@@ -4260,4 +4263,322 @@ fn preview_history_search_finds_navigates_and_renders_matches() {
     let roster_out = buffer_to_string(terminal.backend().buffer());
     assert!(roster_out.contains("/devbox"));
     assert!(roster_out.contains(" SEARCH "));
+}
+
+#[test]
+fn lifecycle_keymap_and_ctrl_hjkl_invariant() {
+    for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('x'), KeyModifiers::NONE)
+            ),
+            UiCommand::EnterLifecycle
+        );
+        for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+            assert_eq!(
+                map_key_event_for_context(
+                    InputMode::Lifecycle,
+                    focus,
+                    key(KeyCode::Char(ch), KeyModifiers::CONTROL)
+                ),
+                UiCommand::None,
+                "Ctrl+{ch} must never bind in Lifecycle mode"
+            );
+        }
+    }
+
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Char('j'), KeyModifiers::NONE)
+        ),
+        UiCommand::LifecycleNext
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Char('k'), KeyModifiers::NONE)
+        ),
+        UiCommand::LifecyclePrev
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Char(' '), KeyModifiers::NONE)
+        ),
+        UiCommand::LifecycleToggleWorktree
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Char('f'), KeyModifiers::NONE)
+        ),
+        UiCommand::LifecycleToggleForceDirty
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        UiCommand::LifecycleConfirm
+    );
+    assert_eq!(
+        map_key_event(InputMode::Lifecycle, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::CancelModal
+    );
+}
+
+#[tokio::test]
+async fn session_lifecycle_guards_non_agent_panes_and_mixed_sessions() {
+    let config = Config::default();
+
+    // 1. Bare shell pane is blocked for GracefulStop, KillPane, and KillSession.
+    let shell_transport =
+        MockTransport::new("local", vec![make_raw_pane("%5", "zsh", "dev", 0, 0)]);
+    for action in [
+        SessionLifecycleAction::GracefulStop,
+        SessionLifecycleAction::KillPane,
+        SessionLifecycleAction::KillSession,
+    ] {
+        let err = execute_session_lifecycle(&shell_transport, "%5", "dev", action, None, &config)
+            .await
+            .expect_err("must block terminating non-agent pane");
+        assert!(matches!(err, ActionError::AgentExitedToShell { .. }));
+    }
+    assert!(shell_transport.recorded_calls().is_empty());
+
+    // 2. KillSession is blocked when session contains another non-agent pane.
+    let mixed_transport = MockTransport::new(
+        "local",
+        vec![
+            make_raw_pane("%1", "claude", "mixed", 0, 0),
+            make_raw_pane("%2", "vim", "mixed", 1, 0),
+        ],
+    );
+    let err = execute_session_lifecycle(
+        &mixed_transport,
+        "%1",
+        "mixed",
+        SessionLifecycleAction::KillSession,
+        None,
+        &config,
+    )
+    .await
+    .expect_err("must block killing session with non-agent panes");
+    assert!(matches!(
+        err,
+        ActionError::SessionContainsNonAgentPanes {
+            non_agent_count: 1,
+            ..
+        }
+    ));
+    assert!(mixed_transport.recorded_calls().is_empty());
+
+    // 3. KillPane succeeds on verified agent pane even in mixed session.
+    execute_session_lifecycle(
+        &mixed_transport,
+        "%1",
+        "mixed",
+        SessionLifecycleAction::KillPane,
+        None,
+        &config,
+    )
+    .await
+    .expect("kill-pane succeeds on verified agent");
+    assert_eq!(
+        mixed_transport.recorded_calls()[0].args,
+        vec!["kill-pane", "-t", "%1"]
+    );
+
+    // 4. KillSession succeeds when all panes in the session are verified agents.
+    let agent_only_transport = MockTransport::new(
+        "devbox",
+        vec![
+            make_raw_pane("%10", "claude", "agents", 0, 0),
+            make_raw_pane("%11", "codex", "agents", 1, 0),
+        ],
+    );
+    execute_session_lifecycle(
+        &agent_only_transport,
+        "%10",
+        "agents",
+        SessionLifecycleAction::KillSession,
+        None,
+        &config,
+    )
+    .await
+    .expect("kill-session succeeds when all panes are agents");
+    assert_eq!(
+        agent_only_transport.recorded_calls()[0].args,
+        vec!["kill-session", "-t", "agents"]
+    );
+
+    // 5. GracefulStop sends C-c (and C-d while still running agent).
+    let stop_transport =
+        MockTransport::new("local", vec![make_raw_pane("%7", "codex", "run", 0, 0)]);
+    execute_session_lifecycle(
+        &stop_transport,
+        "%7",
+        "run",
+        SessionLifecycleAction::GracefulStop,
+        None,
+        &config,
+    )
+    .await
+    .expect("graceful stop succeeds");
+    let calls = stop_transport.recorded_calls();
+    assert_eq!(calls[0].args, vec!["send-keys", "-t", "%7", "C-c"]);
+    assert_eq!(calls[1].args, vec!["send-keys", "-t", "%7", "C-d"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_inspection_and_safe_removal_enforce_dirty_and_main_repo_guards() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let main_repo = tmp.path().join("repo");
+    let wt_dir = tmp.path().join("repo-feat-clean");
+    std::fs::create_dir_all(&main_repo).expect("create repo dir");
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git cmd");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    std::fs::write(main_repo.join("README.md"), "hello\n").expect("write readme");
+    run_git(&main_repo, &["add", "README.md"]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/test-wt",
+            wt_dir.to_str().expect("wt path"),
+        ],
+    );
+
+    let transport = atm::transport::local::LocalTransport::new();
+
+    // Main repo is NOT a linked worktree and must never be removed.
+    let main_info = inspect_pane_worktree(&transport, main_repo.to_str().expect("main"))
+        .await
+        .expect("inspect main repo");
+    assert!(!main_info.is_linked_worktree);
+    let main_err = remove_linked_worktree(&transport, &main_info, true)
+        .await
+        .expect_err("must block removing main repo");
+    assert!(matches!(main_err, ActionError::WorktreeCleanupBlocked(_)));
+
+    // Sibling linked worktree is detected cleanly.
+    let wt_info = inspect_pane_worktree(&transport, wt_dir.to_str().expect("wt"))
+        .await
+        .expect("inspect linked worktree");
+    assert!(wt_info.is_linked_worktree);
+    assert!(!wt_info.is_dirty);
+    assert_eq!(wt_info.branch.as_deref(), Some("feat/test-wt"));
+
+    // Dirtying the worktree blocks non-forced removal.
+    std::fs::write(wt_dir.join("dirty.txt"), "uncommitted\n").expect("write dirty");
+    let dirty_info = inspect_pane_worktree(&transport, wt_dir.to_str().expect("wt"))
+        .await
+        .expect("inspect dirty worktree");
+    assert!(dirty_info.is_dirty);
+    assert!(dirty_info.dirty_count >= 1);
+
+    let dirty_err = remove_linked_worktree(&transport, &dirty_info, false)
+        .await
+        .expect_err("must block non-forced removal of dirty worktree");
+    assert!(matches!(dirty_err, ActionError::WorktreeDirty { .. }));
+    assert!(wt_dir.exists(), "dirty worktree must remain on disk");
+
+    // Explicit force=true removes the linked worktree cleanly.
+    remove_linked_worktree(&transport, &dirty_info, true)
+        .await
+        .expect("forced removal of linked worktree succeeds");
+    assert!(!wt_dir.exists(), "linked worktree must be removed");
+    assert!(main_repo.exists(), "main repo must remain untouched");
+}
+
+#[test]
+fn lifecycle_modal_requires_explicit_force_for_dirty_worktree_and_renders() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    assert!(app.enter_lifecycle());
+    assert_eq!(app.mode, InputMode::Lifecycle);
+
+    let generation = app.lifecycle_modal.as_ref().expect("modal").generation;
+    app.apply_lifecycle_worktree_info(
+        generation,
+        Ok(WorktreeInspection {
+            is_linked_worktree: true,
+            worktree_path: Some("/tmp/repo-feat-x".to_string()),
+            main_repo_root: Some("/tmp/repo".to_string()),
+            branch: Some("feat/x".to_string()),
+            is_dirty: true,
+            dirty_count: 2,
+        }),
+    );
+
+    // Move to KillPane, toggle worktree removal ON.
+    app.lifecycle_select_action(SessionLifecycleAction::KillPane);
+    app.lifecycle_toggle_worktree();
+    assert_eq!(
+        app.lifecycle_confirm_guard(),
+        LifecycleConfirmGuard::NeedsDirtyWorktreeForce(2)
+    );
+
+    // Render modal showing dirty warning.
+    let backend = TestBackend::new(110, 28);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render lifecycle modal");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains("Session Lifecycle"));
+    assert!(rendered.contains("Kill Pane"));
+    assert!(rendered.contains("uncommitted"));
+    assert!(rendered.contains(" CLOSE "));
+
+    // Enabling force_dirty_worktree allows confirmation.
+    app.lifecycle_toggle_force_dirty();
+    assert_eq!(
+        app.lifecycle_confirm_guard(),
+        LifecycleConfirmGuard::Ready(Some(WorktreeRemovalRequest {
+            inspection: WorktreeInspection {
+                is_linked_worktree: true,
+                worktree_path: Some("/tmp/repo-feat-x".to_string()),
+                main_repo_root: Some("/tmp/repo".to_string()),
+                branch: Some("feat/x".to_string()),
+                is_dirty: true,
+                dirty_count: 2,
+            },
+            force: true,
+        }))
+    );
+
+    // Disappearing target pane auto-cancels modal safely.
+    let mut empty_snap = make_sample_snapshot();
+    empty_snap.panes.clear();
+    app.update_snapshot(empty_snap);
+    assert_eq!(app.mode, InputMode::Browse);
+    assert!(app.lifecycle_modal.is_none());
 }

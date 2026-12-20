@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::actions::QuickKey;
+use crate::actions::{QuickKey, SessionLifecycleAction};
 use crate::ui::app::{FocusedPane, InputMode, SelectionMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +43,13 @@ pub enum UiCommand {
     RenameClear,
     RenameDeleteWord,
     RenameSubmit,
+    EnterLifecycle,
+    LifecycleNext,
+    LifecyclePrev,
+    LifecycleSelect(SessionLifecycleAction),
+    LifecycleToggleWorktree,
+    LifecycleToggleForceDirty,
+    LifecycleConfirm,
     EnterSearch,
     SearchChar(char),
     SearchBackspace,
@@ -145,6 +152,7 @@ pub fn map_key_event_for_context(mode: InputMode, focus: FocusedPane, key: KeyEv
         InputMode::QuickAction => map_quick_action_key(key),
         InputMode::Compose => map_compose_key(key),
         InputMode::Rename => map_rename_key(key),
+        InputMode::Lifecycle => map_lifecycle_key(key),
         InputMode::Search => map_search_key(key),
         InputMode::Launch => map_launch_key(key),
         InputMode::Help => map_help_key(key),
@@ -203,6 +211,7 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('G') | KeyCode::End => UiCommand::SnapPreviewBottom,
         KeyCode::Char('i') => UiCommand::EnterCompose,
         KeyCode::Char(',') | KeyCode::Char('R') => UiCommand::EnterRename,
+        KeyCode::Char('x') | KeyCode::Char('X') => UiCommand::EnterLifecycle,
         KeyCode::Char('D') => UiCommand::ToggleDiffView,
         KeyCode::Char('b') => UiCommand::ToggleDiffScope,
         KeyCode::Char('S') => UiCommand::ToggleDiffLayout,
@@ -369,6 +378,28 @@ fn map_rename_key(key: KeyEvent) -> UiCommand {
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
             UiCommand::RenameChar(ch)
         }
+        _ => UiCommand::None,
+    }
+}
+
+fn map_lifecycle_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => UiCommand::CancelModal,
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => UiCommand::LifecycleNext,
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => UiCommand::LifecyclePrev,
+        KeyCode::Char('1') => UiCommand::LifecycleSelect(SessionLifecycleAction::GracefulStop),
+        KeyCode::Char('2') => UiCommand::LifecycleSelect(SessionLifecycleAction::KillPane),
+        KeyCode::Char('3') => UiCommand::LifecycleSelect(SessionLifecycleAction::KillSession),
+        KeyCode::Char(' ') | KeyCode::Char('w') => UiCommand::LifecycleToggleWorktree,
+        KeyCode::Char('f') => UiCommand::LifecycleToggleForceDirty,
+        KeyCode::Enter => UiCommand::LifecycleConfirm,
         _ => UiCommand::None,
     }
 }
