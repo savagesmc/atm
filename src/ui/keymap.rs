@@ -50,6 +50,12 @@ pub enum UiCommand {
     LifecycleToggleWorktree,
     LifecycleToggleForceDirty,
     LifecycleConfirm,
+    EnterHandoff,
+    HandoffNext,
+    HandoffPrev,
+    HandoffTogglePrompt,
+    HandoffTogglePlacement,
+    HandoffConfirm,
     ToggleFavorite,
     EnterSessionMeta,
     ToggleGroupCollapse,
@@ -168,6 +174,7 @@ pub fn map_key_event_for_context(mode: InputMode, focus: FocusedPane, key: KeyEv
         InputMode::Compose => map_compose_key(key),
         InputMode::Rename => map_rename_key(key),
         InputMode::Lifecycle => map_lifecycle_key(key),
+        InputMode::Handoff => map_handoff_key(key),
         InputMode::SessionMeta => map_session_meta_key(key),
         InputMode::Search => map_search_key(key),
         InputMode::Launch => map_launch_key(key),
@@ -228,6 +235,7 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('i') => UiCommand::EnterCompose,
         KeyCode::Char(',') | KeyCode::Char('R') => UiCommand::EnterRename,
         KeyCode::Char('x') | KeyCode::Char('X') => UiCommand::EnterLifecycle,
+        KeyCode::Char('H') => UiCommand::EnterHandoff,
         KeyCode::Char('*') => UiCommand::ToggleFavorite,
         KeyCode::Char('M') => UiCommand::EnterSessionMeta,
         KeyCode::Char('z') => UiCommand::ToggleGroupCollapse,
@@ -503,6 +511,27 @@ fn map_launch_key(key: KeyEvent) -> UiCommand {
         KeyCode::BackTab => UiCommand::LaunchBack,
         KeyCode::Backspace => UiCommand::LaunchBackspace,
         KeyCode::Char(ch) => UiCommand::LaunchChar(ch),
+        _ => UiCommand::None,
+    }
+}
+
+fn map_handoff_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => UiCommand::CancelModal,
+        KeyCode::Down | KeyCode::Char('j') => UiCommand::HandoffNext,
+        KeyCode::Up | KeyCode::Char('k') => UiCommand::HandoffPrev,
+        KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char(' ') => {
+            UiCommand::HandoffTogglePrompt
+        }
+        KeyCode::Char('w') | KeyCode::Char('W') | KeyCode::Tab => UiCommand::HandoffTogglePlacement,
+        KeyCode::Enter => UiCommand::HandoffConfirm,
         _ => UiCommand::None,
     }
 }

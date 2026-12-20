@@ -38,6 +38,7 @@ use crate::actions::{
 use crate::config::{log_path, session_meta_path, Config, CustomAgentConfig};
 use crate::git_diff::{fetch_git_diff, DiffLayout, GitDiffReport};
 use crate::github::{fetch_github_issues, GithubIssue};
+use crate::handoff::{inspect_handoff_source, HandoffInspection};
 use crate::launch::{
     execute_launch, inspect_dir_for_launch_for_agent, inspect_host_for_launch,
     list_subdirs_for_launch, resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo,
@@ -97,6 +98,15 @@ enum LaunchAsyncOutcome {
     },
     Launched {
         generation: u64,
+        result: Result<LaunchResult, String>,
+    },
+    HandoffInspected {
+        generation: u64,
+        result: Result<HandoffInspection, String>,
+    },
+    HandoffLaunched {
+        generation: u64,
+        staged_prompt: Option<String>,
         result: Result<LaunchResult, String>,
     },
     DetachedPaneResized,
@@ -382,6 +392,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         InputMode::Visual
                         | InputMode::QuickAction
                         | InputMode::Lifecycle
+                        | InputMode::Handoff
                         | InputMode::Help => {}
                     },
                     Event::Resize(_, _) => {
@@ -519,6 +530,55 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                     Err(err) => {
                                         if let Some(modal) = app.launch_modal.as_mut() {
                                             modal.apply_launch_error(generation, err);
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        LaunchAsyncOutcome::HandoffInspected { generation, result } => {
+                            app.apply_handoff_inspection(generation, result);
+                            needs_redraw = true;
+                        }
+                        LaunchAsyncOutcome::HandoffLaunched {
+                            generation,
+                            staged_prompt,
+                            result,
+                        } => {
+                            let active_gen = app.handoff_modal.as_ref().map(|m| m.generation);
+                            if active_gen == Some(generation) {
+                                match result {
+                                    Ok(launched) => {
+                                        let key = PaneKey {
+                                            host: launched.host.clone(),
+                                            pane_id: launched.pane_id.clone(),
+                                        };
+                                        app.cancel_modal();
+                                        app.pending_select_key = Some(key.clone());
+                                        let suffix = if let Some(prompt) = staged_prompt {
+                                            app.stage_composer_draft(key, &prompt);
+                                            " — press i to review/send handoff prompt"
+                                        } else {
+                                            ""
+                                        };
+                                        app.set_toast(
+                                            format!(
+                                                "Handed off to {} on {} ({}, {}){suffix}",
+                                                launched.agent,
+                                                launched.host,
+                                                launched.session_name,
+                                                launched.pane_id
+                                            ),
+                                            false,
+                                            Instant::now(),
+                                        );
+                                        supervisor.refresh_now();
+                                        needs_redraw = true;
+                                    }
+                                    Err(err) => {
+                                        if let Some(modal) = app.handoff_modal.as_mut() {
+                                            modal.launching = false;
+                                            modal.error = Some(err);
                                             needs_redraw = true;
                                         }
                                     }
@@ -832,6 +892,65 @@ fn handle_command(
             ) {
                 spawn_inspect_worktree(pane, modal.generation, supervisor, lifecycle_tx.clone());
             }
+            false
+        }
+        UiCommand::EnterHandoff => {
+            let Some(generation) = app.enter_handoff() else {
+                app.set_toast("No pane selected", true, Instant::now());
+                return false;
+            };
+            if let Some(pane) = app.modal_target_pane().cloned() {
+                spawn_inspect_handoff(
+                    pane,
+                    config.custom_agents.clone(),
+                    generation,
+                    supervisor,
+                    launch_tx.clone(),
+                );
+            }
+            false
+        }
+        UiCommand::HandoffNext => {
+            app.handoff_next();
+            false
+        }
+        UiCommand::HandoffPrev => {
+            app.handoff_prev();
+            false
+        }
+        UiCommand::HandoffTogglePrompt => {
+            app.handoff_toggle_prompt();
+            false
+        }
+        UiCommand::HandoffTogglePlacement => {
+            app.handoff_toggle_placement();
+            false
+        }
+        UiCommand::HandoffConfirm => {
+            let Some((mut req, staged_prompt)) = app.build_handoff_submission() else {
+                return false;
+            };
+            let generation = match app.handoff_modal.as_mut() {
+                Some(modal) => {
+                    modal.launching = true;
+                    modal.error = None;
+                    modal.generation
+                }
+                None => return false,
+            };
+            if app.layout.preview_inner.width >= 40 && app.layout.preview_inner.height >= 12 {
+                req.initial_size = Some((
+                    app.layout.preview_inner.width,
+                    app.layout.preview_inner.height,
+                ));
+            }
+            spawn_execute_handoff(
+                req,
+                staged_prompt,
+                generation,
+                supervisor,
+                launch_tx.clone(),
+            );
             false
         }
         UiCommand::LifecycleNext => {
@@ -1539,6 +1658,56 @@ fn maybe_spawn_github_issues(
         .await
         .unwrap_or_default();
         let _ = tx.send(LaunchAsyncOutcome::GithubIssuesLoaded { generation, issues });
+    });
+}
+
+fn spawn_inspect_handoff(
+    pane: TrackedPane,
+    custom_agents: Vec<CustomAgentConfig>,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = tx.send(LaunchAsyncOutcome::HandoffInspected {
+            generation,
+            result: Err(format!("Host '{}' is unavailable", pane.key.host)),
+        });
+        return;
+    };
+    let cwd = pane.raw.pane_current_path.clone();
+    tokio::spawn(async move {
+        let result = inspect_handoff_source(transport.as_ref(), &cwd, &custom_agents)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LaunchAsyncOutcome::HandoffInspected { generation, result });
+    });
+}
+
+fn spawn_execute_handoff(
+    req: LaunchRequest,
+    staged_prompt: Option<String>,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&req.host) else {
+        let _ = tx.send(LaunchAsyncOutcome::HandoffLaunched {
+            generation,
+            staged_prompt,
+            result: Err(format!("Host '{}' is unavailable", req.host)),
+        });
+        return;
+    };
+    tokio::spawn(async move {
+        let result = execute_launch(transport.as_ref(), &req)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LaunchAsyncOutcome::HandoffLaunched {
+            generation,
+            staged_prompt,
+            result,
+        });
     });
 }
 
