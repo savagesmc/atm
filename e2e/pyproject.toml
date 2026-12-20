@@ -1,0 +1,21 @@
+[project]
+name = "atm-e2e"
+version = "0.1.0"
+description = "End-to-end PTY, tmux, and multi-host SSH test suite for atm"
+requires-python = ">=3.10"
+dependencies = [
+    "pytest>=8.3,<10",
+    "pyte>=0.8.2,<1",
+    "pywinpty>=2.0.14,<4; sys_platform == 'win32'",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"
+markers = [
+    "local: runs natively on any Unix host with tmux (Linux or macOS)",
+    "docker: requires the multi-host Docker Compose test network",
+    "ssh: exercises real OpenSSH transport against remote containers",
+    "fault: exercises SSH disconnect, offline backoff, and recovery",
+    "windows: runs natively inside a Windows host or Vagrant Windows VM (ConPTY + MSI)",
+]

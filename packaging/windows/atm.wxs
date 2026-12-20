@@ -21,16 +21,19 @@
             Action="set"
             System="yes" />
         </Component>
-        <Component Id="Docs" Guid="*">
-          <File Id="ReadmeFile" Source="$(var.ReadmePath)" />
-          <File Id="LicenseFile" Source="$(var.LicensePath)" />
+        <Component Id="ReadmeDoc">
+          <File Id="ReadmeFile" Source="$(var.ReadmePath)" KeyPath="yes" />
+        </Component>
+        <Component Id="LicenseDoc">
+          <File Id="LicenseFile" Source="$(var.LicensePath)" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
 
     <Feature Id="MainFeature" Title="atm" Level="1">
       <ComponentRef Id="MainExecutable" />
-      <ComponentRef Id="Docs" />
+      <ComponentRef Id="ReadmeDoc" />
+      <ComponentRef Id="LicenseDoc" />
     </Feature>
   </Package>
 </Wix>

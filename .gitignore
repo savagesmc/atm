@@ -4,3 +4,9 @@
 *.swo
 *.bak
 /feature_research/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.box
+e2e/vagrant/.vagrant/
+e2e/vagrant/.ephemeral/

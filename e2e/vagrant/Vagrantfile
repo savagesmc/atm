@@ -1,0 +1,108 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+#
+# Vagrantfile for Windows end-to-end testing of atm.exe (ConPTY, Windows OpenSSH,
+# and WiX MSI packaging).
+#
+# Environment variables:
+#   ATM_WIN_BOX           Override the Windows Vagrant box name.
+#                         Defaults:
+#                           - Apple Silicon (arm64): parallels/windows-11-arm64
+#                           - x86_64 hosts:          gusztavvargadr/windows-11
+#   ATM_VAGRANT_COMM      Communicator: "winrm" (default) or "ssh".
+#   ATM_WIN_CPUS          Guest vCPU count (default: 4).
+#   ATM_WIN_MEMORY        Guest RAM in MB (default: 4096).
+
+IS_ARM64 = RbConfig::CONFIG["host_cpu"].to_s.match?(/arm64|aarch64/i)
+DEFAULT_BOX = IS_ARM64 ? "parallels/windows-11-arm64" : "gusztavvargadr/windows-11"
+WIN_BOX = ENV.fetch("ATM_WIN_BOX", DEFAULT_BOX)
+WIN_CPUS = Integer(ENV.fetch("ATM_WIN_CPUS", "4"))
+WIN_MEMORY = Integer(ENV.fetch("ATM_WIN_MEMORY", "4096"))
+COMM = ENV.fetch("ATM_VAGRANT_COMM", "winrm")
+
+# Work around a vagrant-parallels + WinRM bug where Parallels reports an IPv6
+# address (fe80:: / fdb2::) before IPv4 DHCP finishes, crashing Ruby's URI.parse
+# on unbracketed IPv6 http://<ipv6>:5985/wsman endpoints.
+module AtmParallelsIpv4Only
+  IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/
+
+  def read_guest_ip_prlctl
+    ip = super.to_s.strip
+    return ip if ip.match?(/\A(?:\d{1,3}\.){3}\d{1,3}\z/) && !ip.start_with?("169.254.")
+
+    # Fall back to scanning `prlctl list -i <uuid>` for a valid non-APIPA IPv4 address.
+    info = execute_prlctl("list", "-i", @uuid)
+    if (line = info.lines.find { |l| l.include?("IP Addresses:") })
+      ipv4 = line.scan(IPV4_RE).find { |addr| !addr.start_with?("169.254.", "127.") }
+      return ipv4 if ipv4
+    end
+    ""
+  end
+end
+
+begin
+  require "vagrant-parallels/driver/base"
+  unless VagrantPlugins::Parallels::Driver::Base.ancestors.include?(AtmParallelsIpv4Only)
+    VagrantPlugins::Parallels::Driver::Base.prepend(AtmParallelsIpv4Only)
+  end
+rescue LoadError
+  # vagrant-parallels is not installed on non-Parallels hosts.
+end
+
+Vagrant.configure("2") do |config|
+  config.vm.define "windows" do |win|
+    win.vm.box = WIN_BOX
+    win.vm.guest = :windows
+    win.vm.communicator = COMM.to_sym
+    win.vm.boot_timeout = 600
+    win.vm.usable_port_range = 10200..10500
+
+    if COMM == "winrm"
+      win.winrm.retry_limit = 30
+      win.winrm.retry_delay = 5
+      win.winrm.timeout = 1800
+    end
+
+    # Disable hypervisor shared folders on Windows guests; scripts/e2e.sh syncs the
+    # repo via `vagrant upload` directly onto native NTFS C:\workspace so Cargo builds
+    # run at native disk speed without UNC/SMB/prl_fs issues.
+    win.vm.synced_folder ".", "/vagrant", disabled: true
+
+    # Parallels Desktop (recommended for Apple Silicon macOS with Windows 11 ARM64).
+    # Parallels Shared Network exposes a direct guest IP, so default WinRM host
+    # forwarded ports are unnecessary and avoid host port-collision false positives.
+    win.vm.provider "parallels" do |prl, override|
+      prl.name = "atm-e2e-windows"
+      prl.cpus = WIN_CPUS
+      prl.memory = WIN_MEMORY
+      prl.update_guest_tools = false
+      override.vm.network "forwarded_port", guest: 5985, host: 55985, id: "winrm", disabled: true
+      override.vm.network "forwarded_port", guest: 5986, host: 55986, id: "winrm-ssl", disabled: true
+    end
+
+    # VirtualBox (x86_64 macOS / Linux / Windows hosts).
+    win.vm.provider "virtualbox" do |vb|
+      vb.name = "atm-e2e-windows"
+      vb.cpus = WIN_CPUS
+      vb.memory = WIN_MEMORY
+      vb.gui = false
+    end
+
+    # VMware Desktop / Fusion.
+    win.vm.provider "vmware_desktop" do |vmw|
+      vmw.vmx["numvcpus"] = WIN_CPUS.to_s
+      vmw.vmx["memsize"] = WIN_MEMORY.to_s
+      vmw.gui = false
+    end
+
+    # libvirt / KVM (Linux hosts).
+    win.vm.provider "libvirt" do |lv|
+      lv.cpus = WIN_CPUS
+      lv.memory = WIN_MEMORY
+    end
+
+    win.vm.provision "shell",
+      path: "provision-windows.ps1",
+      privileged: true
+  end
+end

@@ -145,6 +145,10 @@ struct ListEntry<'a> {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
+    if let Some(Command::Init { force }) = cli.command {
+        return cmd_init(cli.config, force);
+    }
+
     let config = load_config(cli.config.as_deref())?;
 
     match cli.command {
@@ -161,7 +165,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Some(Command::Explain { host, pane_id }) => {
             cmd_explain(&config, &host, &pane_id, &cli.hosts).await
         }
-        Some(Command::Init { force }) => cmd_init(cli.config, force),
+        Some(Command::Init { .. }) => unreachable!("handled before config load"),
         Some(Command::InstallHooks {
             host,
             agents,
@@ -646,5 +650,31 @@ mod tests {
             }
             other => panic!("expected UninstallHooks command, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cli_run_init_with_nonexistent_explicit_config_path_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("nested").join("config.toml");
+
+        let cli = Cli::try_parse_from(["atm", "--config", cfg_path.to_str().unwrap(), "init"])
+            .expect("parse init");
+        run(cli).await.expect("init should create missing config");
+        assert!(cfg_path.is_file());
+
+        let cli_no_force =
+            Cli::try_parse_from(["atm", "--config", cfg_path.to_str().unwrap(), "init"])
+                .expect("parse second init");
+        assert!(run(cli_no_force).await.is_err());
+
+        let cli_force = Cli::try_parse_from([
+            "atm",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "init",
+            "--force",
+        ])
+        .expect("parse force init");
+        run(cli_force).await.expect("init --force should overwrite");
     }
 }

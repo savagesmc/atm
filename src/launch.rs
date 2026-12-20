@@ -219,7 +219,9 @@ fn tmux_helper_fn(tmux_bin: Option<&str>, tmux_socket: Option<&str>) -> String {
         Some(sock) => format!(" -L {}", shell_quote(sock)),
         None => String::new(),
     };
-    format!("run_tmux() {{\n  {quoted_bin}{socket_clause} \"$@\"\n}}\n")
+    // Pass `-u` so tmux preserves UTF-8 and literal `\t` format delimiters even
+    // when non-interactive SSH (for example from Windows OpenSSH) runs in C locale.
+    format!("run_tmux() {{\n  {quoted_bin} -u{socket_clause} \"$@\"\n}}\n")
 }
 
 fn login_path_preamble() -> &'static str {

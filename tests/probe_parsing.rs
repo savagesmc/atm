@@ -274,6 +274,8 @@ fn probe_script_quotes_socket_and_binary_safely() {
         },
     );
     assert!(script_path.contains("'tmux' -S '/tmp/custom tmux.sock' \"$@\""));
+    assert!(script_path.contains("run_tmux -u list-panes -a -F \"$FMT\""));
+    assert!(script_path.contains("run_tmux -u capture-pane -e -p -J"));
     assert!(script_path.contains("$6 ~ /^%[0-9]+$/"));
     assert!(script_path.contains("while IFS= read -r PANE_ID; do"));
 }
@@ -539,7 +541,7 @@ con.close()
     fs::write(
         &fake_tmux,
         format!(
-            "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n' '{pane_row}' ;;\n  capture-pane) printf '❯ \\n' ;;\nesac\n"
+            "#!/bin/sh\n[ \"$1\" = \"-u\" ] && shift\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n' '{pane_row}' ;;\n  capture-pane) printf '❯ \\n' ;;\nesac\n"
         ),
     )
     .expect("write fake tmux");
@@ -689,7 +691,7 @@ con.close()
     fs::write(
         &fake_tmux,
         format!(
-            "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n%s\\n' '{claude_row}' '{hermes_row}' ;;\n  capture-pane) printf 'live viewport\\n' ;;\nesac\n"
+            "#!/bin/sh\n[ \"$1\" = \"-u\" ] && shift\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n%s\\n' '{claude_row}' '{hermes_row}' ;;\n  capture-pane) printf 'live viewport\\n' ;;\nesac\n"
         ),
     )
     .expect("write fake tmux");
@@ -843,7 +845,7 @@ con.close()
         fs::write(
             &fake_tmux,
             format!(
-                "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n' '{pane_row}' ;;\n  capture-pane) printf 'args:%s\\nlive viewport line\\n' \"$*\" ;;\nesac\n"
+                "#!/bin/sh\n[ \"$1\" = \"-u\" ] && shift\ncase \"$1\" in\n  -V) echo 'tmux 3.6a' ;;\n  list-panes) printf '%s\\n' '{pane_row}' ;;\n  capture-pane) printf 'args:%s\\nlive viewport line\\n' \"$*\" ;;\nesac\n"
             ),
         )
         .expect("write tmux");

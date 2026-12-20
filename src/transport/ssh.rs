@@ -349,11 +349,6 @@ pub(crate) fn current_uid() -> u32 {
     unsafe { geteuid() }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn current_uid() -> u32 {
-    0
-}
-
 fn ensure_control_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {

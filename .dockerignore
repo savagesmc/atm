@@ -1,0 +1,14 @@
+target/
+.git/
+.git
+dist/
+pkgroot/
+.pytest_cache/
+**/__pycache__/
+**/*.pyc
+*.deb
+*.rpm
+*.tar.gz
+*.box
+e2e/vagrant/.vagrant/
+e2e/vagrant/.ephemeral/

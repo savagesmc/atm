@@ -1,0 +1,69 @@
+services:
+  keygen:
+    build:
+      context: ../..
+      dockerfile: e2e/docker/controller.Dockerfile
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        rm -f /ssh-keys/id_ed25519 /ssh-keys/id_ed25519.pub
+        ssh-keygen -t ed25519 -N "" -f /ssh-keys/id_ed25519 >/dev/null
+        chmod 644 /ssh-keys/id_ed25519 /ssh-keys/id_ed25519.pub
+    volumes:
+      - ssh-keys:/ssh-keys
+    networks:
+      - atm-e2e-net
+
+  remote-ubuntu:
+    build:
+      context: ../..
+      dockerfile: e2e/docker/remote-ubuntu.Dockerfile
+    hostname: remote-ubuntu
+    depends_on:
+      keygen:
+        condition: service_completed_successfully
+    volumes:
+      - ssh-keys:/ssh-keys:ro
+    networks:
+      - atm-e2e-net
+
+  remote-fedora:
+    build:
+      context: ../..
+      dockerfile: e2e/docker/remote-fedora.Dockerfile
+    hostname: remote-fedora
+    depends_on:
+      keygen:
+        condition: service_completed_successfully
+    volumes:
+      - ssh-keys:/ssh-keys:ro
+    networks:
+      - atm-e2e-net
+
+  controller:
+    build:
+      context: ../..
+      dockerfile: e2e/docker/controller.Dockerfile
+    hostname: controller
+    depends_on:
+      remote-ubuntu:
+        condition: service_healthy
+      remote-fedora:
+        condition: service_healthy
+    environment:
+      ATM_E2E_DOCKER: "1"
+      ATM_E2E_UBUNTU_HOST: "remote-ubuntu"
+      ATM_E2E_FEDORA_HOST: "remote-fedora"
+    volumes:
+      - ssh-keys:/ssh-keys:ro
+    networks:
+      - atm-e2e-net
+
+volumes:
+  ssh-keys:
+
+networks:
+  atm-e2e-net:
+    driver: bridge

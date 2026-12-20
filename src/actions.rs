@@ -24,6 +24,9 @@ const IMAGE_PASTE_DELAY: Duration = Duration::from_millis(300);
 const IMAGE_PROMPT_ENTER_DELAY: Duration = Duration::from_millis(200);
 const HERMES_IMAGE_CMD_ENTER_DELAY: Duration = Duration::from_millis(150);
 const HERMES_IMAGE_POST_ENTER_DELAY: Duration = Duration::from_millis(200);
+#[cfg(target_os = "windows")]
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(target_os = "windows"))]
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
 
@@ -502,8 +505,8 @@ pub fn format_pane_locator(pane: &TrackedPane, ssh_target: Option<&str>) -> Stri
     }
 }
 
-/// Copies `text` to the system clipboard using platform utilities (`pbcopy`,
-/// `wl-copy`, `xclip`, or `xsel`).
+/// Copies `text` to the system clipboard using platform utilities
+/// (`pbcopy`, `clip.exe`, `wl-copy`, `xclip`, or `xsel`).
 pub async fn copy_to_clipboard(text: &str) -> Result<(), ActionError> {
     #[cfg(target_os = "macos")]
     {
@@ -515,7 +518,17 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), ActionError> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if pipe_to_command("clip.exe", &[], text.as_bytes())
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let candidates: &[(&str, &[&str])] = &[
             ("wl-copy", &[]),
@@ -530,12 +543,12 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), ActionError> {
     }
 
     Err(ActionError::ClipboardUnavailable(
-        "no clipboard utility succeeded (pbcopy/wl-copy/xclip/xsel)".to_string(),
+        "no clipboard utility succeeded (pbcopy/clip.exe/wl-copy/xclip/xsel)".to_string(),
     ))
 }
 
 /// Reads UTF-8 text from the system clipboard using platform utilities
-/// (`pbpaste`, `wl-paste`, `xclip`, or `xsel`).
+/// (`pbpaste`, PowerShell `Get-Clipboard`, `wl-paste`, `xclip`, or `xsel`).
 pub async fn read_from_clipboard() -> Result<String, ActionError> {
     #[cfg(target_os = "macos")]
     {
@@ -544,7 +557,20 @@ pub async fn read_from_clipboard() -> Result<String, ActionError> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let args = [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $t=Get-Clipboard -Raw -ErrorAction SilentlyContinue; if ($null -ne $t) { [Console]::Out.Write($t) }",
+        ];
+        if let Ok(text) = read_from_command("powershell.exe", &args).await {
+            return Ok(text);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let candidates: &[(&str, &[&str])] = &[
             ("wl-paste", &["--no-newline"]),
@@ -559,7 +585,7 @@ pub async fn read_from_clipboard() -> Result<String, ActionError> {
     }
 
     Err(ActionError::ClipboardUnavailable(
-        "no clipboard reader succeeded (pbpaste/wl-paste/xclip/xsel)".to_string(),
+        "no clipboard reader succeeded (pbpaste/powershell/wl-paste/xclip/xsel)".to_string(),
     ))
 }
 
@@ -575,7 +601,14 @@ pub async fn read_clipboard_content() -> Result<ClipboardContent, ActionError> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(content) = read_windows_clipboard_content().await? {
+            return Ok(content);
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         if let Some(content) = read_linux_clipboard_image().await? {
             return Ok(content);
@@ -796,7 +829,68 @@ if (!pb || pb.isNil()) {
     Ok(None)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+async fn read_windows_clipboard_content() -> Result<Option<ClipboardContent>, ActionError> {
+    // Use single quotes only on one line so Windows CreateProcessW quoting
+    // cannot strip double quotes inside `powershell.exe -Command`.
+    let script = concat!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ",
+        "try { ",
+        "Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop; ",
+        "Add-Type -AssemblyName System.Drawing -ErrorAction Stop; ",
+        "$img=[System.Windows.Forms.Clipboard]::GetImage(); ",
+        "if ($null -ne $img) { ",
+        "$ms=New-Object System.IO.MemoryStream; ",
+        "$img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); ",
+        "[Console]::Out.Write('IMG:'+[Convert]::ToBase64String($ms.ToArray())); ",
+        "exit 0 } ",
+        "} catch {} ",
+        "$txt=Get-Clipboard -Raw -ErrorAction SilentlyContinue; ",
+        "if ($null -ne $txt -and $txt.Length -gt 0) { ",
+        "[Console]::Out.Write('TXT:'+$txt) ",
+        "} else { ",
+        "[Console]::Out.Write('EMPTY:') ",
+        "}"
+    );
+
+    let raw = read_from_command(
+        "powershell.exe",
+        &["-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+    )
+    .await?;
+
+    if let Some(b64) = raw.strip_prefix("IMG:") {
+        let bytes = base64_decode(b64.trim())?;
+        if bytes.is_empty() {
+            return Ok(Some(ClipboardContent::Empty));
+        }
+        if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            return Err(ActionError::InvalidImage(format!(
+                "clipboard image exceeds {} MiB limit",
+                MAX_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        let (width, height) = match parse_png_dimensions(&bytes) {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        };
+        return Ok(Some(ClipboardContent::Image(ImageAttachment {
+            filename: "clipboard.png".to_string(),
+            extension: "png".to_string(),
+            bytes,
+            width,
+            height,
+        })));
+    }
+
+    if let Some(txt) = raw.strip_prefix("TXT:") {
+        return Ok(Some(ClipboardContent::Text(txt.to_string())));
+    }
+
+    Ok(Some(ClipboardContent::Empty))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn read_linux_clipboard_image() -> Result<Option<ClipboardContent>, ActionError> {
     let candidates: Vec<(&str, &[&str])> = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         vec![
@@ -1060,7 +1154,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
@@ -1094,7 +1188,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, ActionError> {
     Ok(out)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn b64_val(byte: u8) -> Result<u8, ActionError> {
     match byte {
         b'A'..=b'Z' => Ok(byte - b'A'),

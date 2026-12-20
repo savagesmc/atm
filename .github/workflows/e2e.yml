@@ -1,0 +1,79 @@
+name: E2E Suite
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+  pull_request:
+    branches: [main, staging]
+    paths:
+      - "src/**"
+      - "e2e/**"
+      - "scripts/e2e.sh"
+      - "packaging/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/e2e.yml"
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  docker-e2e:
+    name: Multi-Host Docker E2E (Linux + SSH)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Docker Compose E2E suite
+        run: ./scripts/e2e.sh docker
+
+  package-smoke:
+    name: Package Install Smoke Tests (.deb & .rpm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and verify .deb and .rpm packages
+        run: ./scripts/e2e.sh packages
+
+  macos-local-e2e:
+    name: Native Local PTY E2E (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install tmux and uv
+        run: |
+          if ! command -v tmux >/dev/null 2>&1; then
+            brew install tmux
+          fi
+          if ! command -v uv >/dev/null 2>&1; then
+            brew install uv
+          fi
+          tmux -V
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run native macOS PTY E2E tests
+        run: ./scripts/e2e.sh local
+
+  windows-e2e:
+    name: Native Windows ConPTY & MSI E2E
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Python E2E dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pytest>=8.3,<10" "pyte>=0.8.2,<1" "pywinpty>=2.0.14,<4"
+      - name: Build atm.exe, test MSI install/uninstall, and run ConPTY E2E tests
+        shell: pwsh
+        run: |
+          .\e2e\vagrant\run-windows-e2e.ps1 -RepoRoot (Get-Location).Path

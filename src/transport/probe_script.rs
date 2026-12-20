@@ -121,7 +121,7 @@ printf '%s VERSION\n' "$S"
 run_tmux -V 2>/dev/null || true
 TAB=$(printf '\t')
 FMT="#{{session_name}}${{TAB}}#{{session_attached}}${{TAB}}#{{window_index}}${{TAB}}#{{window_name}}${{TAB}}#{{window_bell_flag}}${{TAB}}#{{pane_id}}${{TAB}}#{{pane_index}}${{TAB}}#{{pane_pid}}${{TAB}}#{{pane_current_command}}${{TAB}}#{{pane_title}}${{TAB}}#{{pane_current_path}}${{TAB}}#{{pane_program_state}}${{TAB}}#{{pane_program_name}}${{TAB}}#{{pane_program_message}}${{TAB}}#{{pane_pb_state}}${{TAB}}#{{pane_last_output_time}}${{TAB}}#{{@atm_state}}${{TAB}}#{{@atm_agent}}${{TAB}}#{{@atm_ts}}${{TAB}}#{{@atm_detail}}${{TAB}}#{{@atm_tokens}}${{TAB}}#{{alternate_on}}${{TAB}}#{{pane_width}}${{TAB}}#{{pane_height}}${{TAB}}#{{@atm_launched}}${{TAB}}#{{@atm_name}}"
-PANES_OUT=$(run_tmux list-panes -a -F "$FMT" 2>/dev/null || true)
+PANES_OUT=$(run_tmux -u list-panes -a -F "$FMT" 2>/dev/null || true)
 printf '%s PANES\n' "$S"
 if [ -n "$PANES_OUT" ]; then
   printf '%s\n' "$PANES_OUT"
@@ -172,12 +172,12 @@ if [ -n "$PANES_OUT" ]; then
     printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
     if [ -n "$DEEP_PANE_ID" ] && [ "$PANE_ID" = "$DEEP_PANE_ID" ]; then
       if [ -n "$DEEP_ALT_ROW" ]; then
-        run_tmux capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null || true
+        run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null || true
       else
-        run_tmux capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
+        run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
       fi
     else
-      run_tmux capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
+      run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
     fi
   done
   OC_DIR="${{XDG_DATA_HOME:-$HOME/.local/share}}/opencode"

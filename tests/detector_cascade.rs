@@ -1153,3 +1153,30 @@ esc to cancel
         idle_det.state
     );
 }
+
+#[test]
+fn osc94_accepts_tmux_3_8_named_progress_bar_states() {
+    let cfg = Config::default();
+    let now = Utc::now();
+
+    for (raw, check) in [
+        ("normal", "working"),
+        ("error", "error"),
+        ("indeterminate", "working"),
+        ("paused", "waiting"),
+    ] {
+        let mut pane = base_pane("codex");
+        pane.pane_pb_state = Some(raw.to_string());
+        let det = detect_pane(&pane, &cfg, now).expect("detected");
+        assert_eq!(det.source, DetectionSource::Osc94);
+        assert_eq!(det.state.label(), check);
+    }
+
+    // "hidden" falls through to heuristics.
+    let mut hidden = base_pane("codex");
+    hidden.pane_pb_state = Some("hidden".to_string());
+    hidden.captured_ansi = Some("› ".to_string());
+    let det = detect_pane(&hidden, &cfg, now).expect("detected");
+    assert_eq!(det.source, DetectionSource::Heuristic);
+    assert!(det.state.is_idle());
+}
