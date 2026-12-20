@@ -564,6 +564,7 @@ mod tests {
             panes: vec![pane],
             unmanaged_agents: Vec::new(),
             worktree_conflicts: Vec::new(),
+            pr_statuses: Vec::new(),
             updated_at: Utc::now(),
         }
     }

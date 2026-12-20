@@ -69,6 +69,7 @@ fn make_pane_snapshot(cwd: &str) -> DashboardSnapshot {
         }],
         unmanaged_agents: Vec::new(),
         worktree_conflicts: Vec::new(),
+        pr_statuses: Vec::new(),
         updated_at: now,
     }
 }

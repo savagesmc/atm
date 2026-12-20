@@ -13,6 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::actions::SessionLifecycleAction;
 use crate::detector::parsers::strip_ansi_lines;
 use crate::git_diff::conflicts_for_pane;
+use crate::github::{pr_status_for_pane, CiCheckState, PanePrStatus};
 use crate::model::{
     AgentKind, AgentState, DetectionSource, HostHealth, TokenUsage, TrackedPane, UnmanagedAgent,
     WaitKind,
@@ -537,12 +538,14 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
                 let group = state.session_meta.group_for(pane);
                 let conflict_count =
                     conflicts_for_pane(&state.snapshot.worktree_conflicts, &pane.key).len();
+                let pr_status = pr_status_for_pane(&state.snapshot.pr_statuses, &pane.key);
                 build_roster_item(
                     pane,
                     Some(idx) == selected_idx,
                     is_fav,
                     group,
                     conflict_count,
+                    pr_status,
                     inner_width,
                     now,
                     theme,
@@ -621,6 +624,7 @@ fn build_roster_item<'a>(
     is_favorite: bool,
     group: Option<&str>,
     conflict_count: usize,
+    pr_status: Option<&PanePrStatus>,
     inner_width: usize,
     now: DateTime<Utc>,
     theme: &Theme,
@@ -776,6 +780,7 @@ fn build_roster_item<'a>(
             format!("[!{conflict_count} conflicts]")
         }
     });
+    let pr_badge = pr_status.map(|p| (p.badge.format_compact(), pr_ci_color(p.badge.ci, theme)));
     let loc = format!(
         "{} / {}:{}.{}",
         pane.key.host, pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index
@@ -786,11 +791,12 @@ fn build_roster_item<'a>(
         .as_ref()
         .and_then(TokenUsage::format_compact_badge);
 
-    // Line 2: [group] [!conflict] agent · host / session:w.p · elapsed · ctx (truncating `loc`
-    // first if narrow so group, conflict warning, agent, elapsed time, and context badge stay visible).
+    // Line 2: [group] [!conflict] #PR ci agent · host / session:w.p · elapsed · ctx (truncating
+    // `loc` first if narrow so group, conflict warning, PR badge, agent, elapsed, and ctx stay visible).
     let group_w = group_tag.as_ref().map(|g| g.width() + 1).unwrap_or(0);
     let conflict_w = conflict_tag.as_ref().map(|c| c.width() + 1).unwrap_or(0);
-    let fixed_w = 4 + group_w + conflict_w + agent_name.width() + 3 + elapsed.width();
+    let pr_w = pr_badge.as_ref().map(|(s, _)| s.width() + 1).unwrap_or(0);
+    let fixed_w = 4 + group_w + conflict_w + pr_w + agent_name.width() + 3 + elapsed.width();
     let badge_w = token_badge.as_ref().map(|b| 3 + b.width()).unwrap_or(0);
     let include_badge =
         token_badge.is_some() && (inner_width == 0 || fixed_w + badge_w <= inner_width);
@@ -815,6 +821,13 @@ fn build_roster_item<'a>(
         line2_spans.push(Span::styled(
             ctag,
             Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        ));
+        line2_spans.push(Span::raw(" "));
+    }
+    if let Some((pr_text, pr_color)) = pr_badge {
+        line2_spans.push(Span::styled(
+            pr_text,
+            Style::default().fg(pr_color).add_modifier(Modifier::BOLD),
         ));
         line2_spans.push(Span::raw(" "));
     }
@@ -1035,6 +1048,9 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         "{}:{}.{} ({})",
         pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index, pane.raw.pane_id
     );
+    let pr_suffix = pr_status_for_pane(&state.snapshot.pr_statuses, &pane.key)
+        .map(|p| format!(" | {} ({})", p.branch, p.badge.format_compact()))
+        .unwrap_or_default();
     let raw_title = match pane
         .raw
         .custom_name
@@ -1043,20 +1059,22 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         .filter(|s| !s.is_empty())
     {
         Some(custom) => format!(
-            " {} | {} | {} | {} | {} | {} ",
+            " {} | {} | {} | {} | {}{} | {} ",
             pane.key.host,
             custom,
             pane_loc,
             pane.agent,
             compact_path(&pane.raw.pane_current_path),
+            pr_suffix,
             state_desc,
         ),
         None => format!(
-            " {} | {} | {} | {} | {} ",
+            " {} | {} | {} | {}{} | {} ",
             pane.key.host,
             pane_loc,
             pane.agent,
             compact_path(&pane.raw.pane_current_path),
+            pr_suffix,
             state_desc,
         ),
     };
@@ -2782,6 +2800,57 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                     Span::styled(wt_preview, Style::default().fg(theme.done)),
                 ]));
             }
+
+            if modal.github_issues_loading {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Loading open GitHub issues via gh...",
+                    Style::default().fg(theme.muted),
+                )));
+            } else if !modal.github_issues.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Open GitHub issues (Up/Down to populate branch):",
+                    Style::default().fg(theme.muted),
+                )));
+                let max_rows = (inner.height as usize)
+                    .saturating_sub(lines.len() + 2)
+                    .clamp(1, 8);
+                let sel = modal.selected_issue_idx.unwrap_or(0);
+                let start = if sel >= max_rows {
+                    sel + 1 - max_rows
+                } else {
+                    0
+                };
+                for (offset, issue) in modal
+                    .github_issues
+                    .iter()
+                    .skip(start)
+                    .take(max_rows)
+                    .enumerate()
+                {
+                    let idx = start + offset;
+                    let selected = modal.selected_issue_idx == Some(idx);
+                    let marker = if selected { "▸ " } else { "  " };
+                    let label_suffix = if issue.labels.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", issue.labels.join(", "))
+                    };
+                    let row_text =
+                        format!("{marker}#{} {}{label_suffix}", issue.number, issue.title);
+                    let fitted = truncate_to_width(&row_text, inner.width as usize);
+                    let style = if selected {
+                        Style::default()
+                            .bg(theme.selected_bg)
+                            .fg(theme.text)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    lines.push(Line::from(Span::styled(fitted, style)));
+                }
+            }
         }
         LaunchStep::TmuxTarget => {
             let host = modal.selected_host().unwrap_or("host");
@@ -4428,6 +4497,15 @@ fn highlight_line_columns(
     }
 
     line.spans = new_spans;
+}
+
+fn pr_ci_color(ci: CiCheckState, theme: &Theme) -> Color {
+    match ci {
+        CiCheckState::Passing => theme.done,
+        CiCheckState::Pending => theme.wait,
+        CiCheckState::Failing => theme.err,
+        CiCheckState::Unknown => theme.accent,
+    }
 }
 
 fn state_badge(state: &AgentState, theme: &Theme) -> (&'static str, Color) {

@@ -226,6 +226,7 @@ fn make_sample_snapshot() -> DashboardSnapshot {
         ],
         unmanaged_agents: Vec::new(),
         worktree_conflicts: Vec::new(),
+        pr_statuses: Vec::new(),
         updated_at: Utc::now(),
     }
 }
