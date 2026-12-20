@@ -1,7 +1,10 @@
 pub mod agy;
+pub mod aider;
+pub mod amazonq;
 pub mod claude;
 pub mod codex;
 pub mod custom;
+pub mod gemini;
 pub mod hermes;
 pub mod opencode;
 pub mod pi;
@@ -228,6 +231,9 @@ static OPENCODE_PLUGIN: opencode::OpenCodePlugin = opencode::OpenCodePlugin;
 static PI_PLUGIN: pi::PiPlugin = pi::PiPlugin;
 static HERMES_PLUGIN: hermes::HermesPlugin = hermes::HermesPlugin;
 static AGY_PLUGIN: agy::AgyPlugin = agy::AgyPlugin;
+static GEMINI_PLUGIN: gemini::GeminiPlugin = gemini::GeminiPlugin;
+static AIDER_PLUGIN: aider::AiderPlugin = aider::AiderPlugin;
+static AMAZONQ_PLUGIN: amazonq::AmazonQPlugin = amazonq::AmazonQPlugin;
 
 static BUILTIN_PLUGINS: &[&'static dyn AgentPlugin] = &[
     &CLAUDE_PLUGIN,
@@ -236,6 +242,9 @@ static BUILTIN_PLUGINS: &[&'static dyn AgentPlugin] = &[
     &PI_PLUGIN,
     &HERMES_PLUGIN,
     &AGY_PLUGIN,
+    &GEMINI_PLUGIN,
+    &AIDER_PLUGIN,
+    &AMAZONQ_PLUGIN,
 ];
 
 /// Ordered registry of all built-in agent plugins.
@@ -252,6 +261,9 @@ pub fn builtin_plugin_for(agent: &AgentKind) -> Option<&'static dyn AgentPlugin>
         AgentKind::Pi => Some(&PI_PLUGIN),
         AgentKind::Hermes => Some(&HERMES_PLUGIN),
         AgentKind::Agy => Some(&AGY_PLUGIN),
+        AgentKind::Gemini => Some(&GEMINI_PLUGIN),
+        AgentKind::Aider => Some(&AIDER_PLUGIN),
+        AgentKind::AmazonQ => Some(&AMAZONQ_PLUGIN),
         AgentKind::Custom(_) => None,
     }
 }
@@ -265,6 +277,9 @@ pub fn plugin_for(agent: &AgentKind, custom_agents: &[CustomAgentConfig]) -> Box
         AgentKind::Pi => Box::new(pi::PiPlugin),
         AgentKind::Hermes => Box::new(hermes::HermesPlugin),
         AgentKind::Agy => Box::new(agy::AgyPlugin),
+        AgentKind::Gemini => Box::new(gemini::GeminiPlugin),
+        AgentKind::Aider => Box::new(aider::AiderPlugin),
+        AgentKind::AmazonQ => Box::new(amazonq::AmazonQPlugin),
         AgentKind::Custom(name) => {
             let cfg = custom_agents.iter().find(|c| c.name == *name).cloned();
             Box::new(custom::CustomAgentPlugin::new(name.clone(), cfg))

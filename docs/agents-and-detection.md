@@ -12,6 +12,9 @@
 | Pi Coding Agent | `pi` | `pi`, `pi-coding-agent` |
 | Hermes Agent | `hermes` | `hermes`, `hermes-agent`, `hermes_cli` |
 | Antigravity CLI | `agy` | `agy`, `antigravity-cli` |
+| Gemini CLI | `gemini` | `gemini`, `gemini-cli`, `@google/gemini-cli` |
+| Aider | `aider` | `aider`, `aider-chat`, `aider_chat` |
+| Amazon Q Developer CLI | `amazonq` | `q`, `q chat`, `amazon-q`, `qterm`, `qchat`, `kiro-cli` |
 
 Additional agents can be registered with `[[custom_agents]]` in [configuration.md](configuration.md).
 

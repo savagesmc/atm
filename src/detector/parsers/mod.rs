@@ -1,6 +1,9 @@
 pub mod agy;
+pub mod aider;
+pub mod amazonq;
 pub mod claude;
 pub mod codex;
+pub mod gemini;
 pub mod hermes;
 pub mod opencode;
 pub mod pi;
@@ -50,6 +53,9 @@ pub fn parser_for_agent(
         AgentKind::Pi => Box::new(pi::PiParser),
         AgentKind::Hermes => Box::new(hermes::HermesParser),
         AgentKind::Agy => Box::new(agy::AgyParser),
+        AgentKind::Gemini => Box::new(gemini::GeminiParser),
+        AgentKind::Aider => Box::new(aider::AiderParser),
+        AgentKind::AmazonQ => Box::new(amazonq::AmazonQParser),
         AgentKind::Custom(name) => {
             let cfg = custom_agents.iter().find(|c| c.name == *name).cloned();
             Box::new(CustomAgentParser { config: cfg })
