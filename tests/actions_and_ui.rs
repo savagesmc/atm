@@ -24,8 +24,8 @@ use atm::supervisor::{DashboardSnapshot, HostInfo};
 use atm::transport::HostTransport;
 use atm::ui::app::{
     extract_selected_text, extract_selected_text_with_mode, AppState, DragState, FilterMode,
-    FocusedPane, InputMode, PreviewSelection, SelectionMode, SortMode, TextPos, MAX_SPLIT_PERCENT,
-    MIN_SPLIT_PERCENT,
+    FocusedPane, InputMode, PreviewSelection, SearchTarget, SelectionMode, SortMode, TextPos,
+    MAX_SPLIT_PERCENT, MIN_SPLIT_PERCENT,
 };
 use atm::ui::keymap::{map_key_event, map_key_event_for_context, UiCommand};
 use atm::ui::mouse::{map_mouse_event, MouseAction};
@@ -613,8 +613,11 @@ fn app_tab_jumps_between_attention_panes_and_filter_cycles() {
 fn keymap_never_binds_ctrl_hjkl_in_any_mode() {
     let modes = [
         InputMode::Browse,
+        InputMode::Visual,
         InputMode::QuickAction,
         InputMode::Compose,
+        InputMode::Rename,
+        InputMode::Search,
         InputMode::Launch,
         InputMode::Help,
     ];
@@ -3538,6 +3541,7 @@ fn vim_pane_focus_navigation_and_ctrl_hjkl_invariant() {
         InputMode::QuickAction,
         InputMode::Compose,
         InputMode::Rename,
+        InputMode::Search,
         InputMode::Launch,
         InputMode::Help,
     ] {
@@ -3998,4 +4002,262 @@ fn rename_modal_keybindings_editing_rendering_and_title_override() {
         .expect("render custom name");
     let renamed_out = buffer_to_string(terminal.backend().buffer());
     assert!(renamed_out.contains("Auth Service"));
+}
+
+#[test]
+fn search_keymap_bindings_and_ctrl_hjkl_invariant() {
+    for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('/'), KeyModifiers::NONE)
+            ),
+            UiCommand::EnterSearch
+        );
+        for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+            assert_eq!(
+                map_key_event_for_context(
+                    InputMode::Search,
+                    focus,
+                    key(KeyCode::Char(ch), KeyModifiers::CONTROL)
+                ),
+                UiCommand::None,
+                "Ctrl+{ch} must never bind in Search mode"
+            );
+        }
+    }
+
+    // n / N remain attention / launch in Roster, and map to preview search jumps in Preview.
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Roster,
+            key(KeyCode::Char('n'), KeyModifiers::NONE)
+        ),
+        UiCommand::SelectNextAttention
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Roster,
+            key(KeyCode::Char('N'), KeyModifiers::SHIFT)
+        ),
+        UiCommand::EnterLaunch
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('n'), KeyModifiers::NONE)
+        ),
+        UiCommand::PreviewSearchNext
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('N'), KeyModifiers::SHIFT)
+        ),
+        UiCommand::PreviewSearchPrev
+    );
+
+    assert_eq!(
+        map_key_event(
+            InputMode::Search,
+            key(KeyCode::Char('a'), KeyModifiers::NONE)
+        ),
+        UiCommand::SearchChar('a')
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Search,
+            key(KeyCode::Backspace, KeyModifiers::NONE)
+        ),
+        UiCommand::SearchBackspace
+    );
+    assert_eq!(
+        map_key_event(InputMode::Search, key(KeyCode::Enter, KeyModifiers::NONE)),
+        UiCommand::SearchLock
+    );
+    assert_eq!(
+        map_key_event(InputMode::Search, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::SearchCancel
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Search,
+            key(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::SearchClear
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Search,
+            key(KeyCode::Char('w'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::SearchDeleteWord
+    );
+}
+
+#[test]
+fn roster_incremental_search_filters_across_fields_and_scrollback() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[0].raw.custom_name = Some("Auth Migration".to_string());
+    snap.panes[0].raw.pane_current_path = "/workspace/billing-service".to_string();
+    snap.panes[0].raw.history_text = Some("Completed OAuth token refresh migration".to_string());
+    snap.panes[1].raw.pane_current_path = "/srv/payments-api".to_string();
+    snap.panes[1].raw.captured_ansi = Some("\x1b[31mERROR: timeout on postgres\x1b[0m".to_string());
+    snap.panes[2].raw.pane_title = "Frontend Checkout Redesign".to_string();
+    snap.panes[2].raw.pane_current_path = "/workspace/web-app".to_string();
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    assert_eq!(app.visible_panes().len(), 3);
+
+    // Open incremental search in Roster pane.
+    app.focus_roster();
+    app.enter_search();
+    assert_eq!(app.mode, InputMode::Search);
+    assert_eq!(app.search_target, SearchTarget::Roster);
+
+    // Match by custom title.
+    app.search_insert_str("auth mig");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%1")));
+
+    // Match by directory.
+    app.search_clear_input();
+    app.search_insert_str("payments-api");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("devbox", "%12")));
+
+    // Match by host + agent type (multi-token).
+    app.search_clear_input();
+    app.search_insert_str("local opencode");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%2")));
+
+    // Match by tmux session name.
+    app.search_clear_input();
+    app.search_insert_str("api-server");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("devbox", "%12")));
+
+    // Match by pane title.
+    app.search_clear_input();
+    app.search_insert_str("checkout");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%2")));
+
+    // Cross-session scrollback/history search via `~` prefix.
+    app.search_clear_input();
+    app.search_insert_str("~postgres");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("devbox", "%12")));
+
+    app.search_clear_input();
+    app.search_insert_str("~oauth");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%1")));
+
+    // Lock filter with Enter: exits Search mode but preserves filtered roster.
+    app.lock_search();
+    assert_eq!(app.mode, InputMode::Browse);
+    assert!(app.has_active_roster_search());
+    assert_eq!(app.visible_panes().len(), 1);
+
+    // Clear locked filter.
+    assert!(app.clear_roster_search());
+    assert!(!app.has_active_roster_search());
+    assert_eq!(app.visible_panes().len(), 3);
+
+    // Esc while searching clears filter immediately.
+    app.enter_search();
+    app.search_insert_str("devbox");
+    assert_eq!(app.visible_panes().len(), 1);
+    app.clear_active_search();
+    assert_eq!(app.mode, InputMode::Browse);
+    assert!(!app.has_active_roster_search());
+    assert_eq!(app.visible_panes().len(), 3);
+}
+
+#[test]
+fn preview_history_search_finds_navigates_and_renders_matches() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(
+        [
+            "line 0: starting build",
+            "line 1: warning: unused token in parser",
+            "line 2: running tests",
+            "line 3: error: TOKEN expired (token retry)",
+            "line 4: done",
+        ]
+        .join("\n"),
+    );
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    app.focus_preview();
+
+    let backend = TestBackend::new(110, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let now = Instant::now();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("initial draw");
+
+    app.enter_search();
+    assert_eq!(app.mode, InputMode::Search);
+    assert_eq!(app.search_target, SearchTarget::Preview);
+
+    app.search_insert_str("token");
+    assert_eq!(app.preview_search_matches.len(), 3);
+    assert_eq!(app.preview_search_matches[0].line, 1);
+    assert_eq!(app.preview_search_matches[1].line, 3);
+    assert_eq!(app.preview_search_matches[2].line, 3);
+    assert!(app.preview_search_index.is_some());
+
+    // Render while typing in Preview search mode.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render preview search input");
+    let typing_out = buffer_to_string(terminal.backend().buffer());
+    assert!(typing_out.contains(" SEARCH "));
+    assert!(typing_out.contains("/token"));
+    assert!(typing_out.contains("/3"));
+
+    // Lock search and cycle through matches with n / N.
+    app.lock_search();
+    assert_eq!(app.mode, InputMode::Browse);
+    let idx0 = app.preview_search_index.expect("active match");
+    let idx1 = app.preview_search_next().expect("next match");
+    assert_eq!(idx1, (idx0 + 1) % 3);
+    let idx2 = app.preview_search_next().expect("next match 2");
+    assert_eq!(idx2, (idx0 + 2) % 3);
+    let back = app.preview_search_prev().expect("prev match");
+    assert_eq!(back, idx1);
+
+    // Render locked preview search badge.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render locked preview search");
+    let locked_out = buffer_to_string(terminal.backend().buffer());
+    assert!(locked_out.contains("token"));
+
+    // Clear preview search.
+    assert!(app.clear_preview_search());
+    assert!(app.preview_search_matches.is_empty());
+    assert!(app.preview_search_index.is_none());
+
+    // Also render Roster search bar and verify layout renders cleanly.
+    app.focus_roster();
+    app.enter_search();
+    app.search_insert_str("devbox");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render roster search");
+    let roster_out = buffer_to_string(terminal.backend().buffer());
+    assert!(roster_out.contains("/devbox"));
+    assert!(roster_out.contains(" SEARCH "));
 }

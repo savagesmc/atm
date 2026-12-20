@@ -353,6 +353,12 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 needs_redraw = true;
                             }
                         }
+                        InputMode::Search => {
+                            if !text.is_empty() {
+                                app.search_insert_str(&text);
+                                needs_redraw = true;
+                            }
+                        }
                         InputMode::Visual | InputMode::QuickAction | InputMode::Help => {}
                     },
                     Event::Resize(_, _) => {
@@ -626,6 +632,8 @@ fn handle_command(
         UiCommand::PreviewEscape => {
             if app.preview_selection.is_some() {
                 app.clear_preview_selection();
+            } else if app.clear_preview_search() {
+                // Cleared active scrollback search highlights.
             } else if app.diff_view.open {
                 app.close_diff_view();
             } else {
@@ -776,6 +784,78 @@ fn handle_command(
             spawn_rename_agent(pane, sanitized, supervisor, action_tx.clone());
             false
         }
+        UiCommand::EnterSearch => {
+            app.enter_search();
+            false
+        }
+        UiCommand::SearchChar(ch) => {
+            app.search_insert_char(ch);
+            false
+        }
+        UiCommand::SearchBackspace => {
+            app.search_backspace();
+            false
+        }
+        UiCommand::SearchDelete => {
+            app.search_delete();
+            false
+        }
+        UiCommand::SearchLeft => {
+            app.search_move_left();
+            false
+        }
+        UiCommand::SearchRight => {
+            app.search_move_right();
+            false
+        }
+        UiCommand::SearchHome => {
+            app.search_move_home();
+            false
+        }
+        UiCommand::SearchEnd => {
+            app.search_move_end();
+            false
+        }
+        UiCommand::SearchClear => {
+            app.search_clear_input();
+            false
+        }
+        UiCommand::SearchDeleteWord => {
+            app.search_delete_word();
+            false
+        }
+        UiCommand::SearchLock => {
+            app.lock_search();
+            false
+        }
+        UiCommand::SearchCancel => {
+            app.clear_active_search();
+            false
+        }
+        UiCommand::PreviewSearchNext => {
+            if app.has_active_preview_search() {
+                if app.preview_search_next().is_none() {
+                    app.set_toast("No matching lines in preview", false, Instant::now());
+                }
+            } else if let Some(key) = app.select_next_attention() {
+                if let Some(ack_key) = app.unacked_done_key(&key) {
+                    supervisor.acknowledge(&ack_key);
+                }
+            } else {
+                app.set_toast("No panes currently need attention", false, Instant::now());
+            }
+            false
+        }
+        UiCommand::PreviewSearchPrev => {
+            if app.has_active_preview_search() {
+                if app.preview_search_prev().is_none() {
+                    app.set_toast("No matching lines in preview", false, Instant::now());
+                }
+            } else {
+                app.enter_launch();
+            }
+            false
+        }
         UiCommand::EnterQuickAction => {
             if !app.enter_quick_action() {
                 app.set_toast("No pane selected", true, Instant::now());
@@ -902,7 +982,11 @@ fn handle_command(
             false
         }
         UiCommand::ClearPreviewSelection => {
-            app.clear_preview_selection();
+            if app.preview_selection.is_some() {
+                app.clear_preview_selection();
+            } else {
+                app.clear_roster_search();
+            }
             false
         }
         UiCommand::EnterVisual(sel_mode) => {
