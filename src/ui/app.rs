@@ -10,6 +10,7 @@ use crate::actions::{
 };
 use crate::git_diff::{DiffLayout, DiffScope};
 use crate::model::{HostHealth, PaneKey, TrackedPane};
+use crate::state::{SessionMeta, SessionMetaStore};
 use crate::supervisor::DashboardSnapshot;
 use crate::ui::diff_view::DiffViewState;
 use crate::ui::launch_modal::LaunchModalState;
@@ -31,9 +32,26 @@ pub enum InputMode {
     Compose,
     Rename,
     Lifecycle,
+    SessionMeta,
     Search,
     Launch,
     Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionMetaField {
+    #[default]
+    Group,
+    Note,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionMetaModalState {
+    pub field: SessionMetaField,
+    pub group_input: String,
+    pub group_cursor: usize,
+    pub note_input: String,
+    pub note_cursor: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +251,8 @@ pub struct AppState {
     pub launch_modal: Option<LaunchModalState>,
     pub lifecycle_modal: Option<LifecycleModalState>,
     lifecycle_generation: u64,
+    pub session_meta: SessionMetaStore,
+    pub session_meta_modal: Option<SessionMetaModalState>,
     pub diff_view: DiffViewState,
     pub mode: InputMode,
     pub focus: FocusedPane,
@@ -290,6 +310,8 @@ impl AppState {
             launch_modal: None,
             lifecycle_modal: None,
             lifecycle_generation: 0,
+            session_meta: SessionMetaStore::default(),
+            session_meta_modal: None,
             diff_view: DiffViewState::new(),
             mode: InputMode::Browse,
             focus: FocusedPane::Roster,
@@ -351,15 +373,36 @@ impl AppState {
                 FilterMode::NeedsAttention => pane_needs_attention(pane),
                 FilterMode::Host(host) => pane.key.host == *host,
             })
-            .filter(|pane| search_query.is_empty() || pane_matches_roster_query(pane, search_query))
+            .filter(|pane| {
+                if !search_query.is_empty() {
+                    return true;
+                }
+                !self
+                    .session_meta
+                    .group_for(pane)
+                    .is_some_and(|g| self.session_meta.is_group_collapsed(g))
+            })
+            .filter(|pane| {
+                search_query.is_empty()
+                    || pane_matches_roster_query(
+                        pane,
+                        search_query,
+                        self.session_meta.get_for_pane(pane),
+                    )
+            })
             .collect();
 
         match self.sort {
             SortMode::Urgency => {
                 panes.sort_by(|a, b| {
-                    a.state
-                        .urgency_rank()
-                        .cmp(&b.state.urgency_rank())
+                    let a_urgent = a.state.is_waiting() || a.state.is_error();
+                    let b_urgent = b.state.is_waiting() || b.state.is_error();
+                    let a_fav = self.session_meta.is_favorite(a);
+                    let b_fav = self.session_meta.is_favorite(b);
+                    b_urgent
+                        .cmp(&a_urgent)
+                        .then_with(|| b_fav.cmp(&a_fav))
+                        .then_with(|| a.state.urgency_rank().cmp(&b.state.urgency_rank()))
                         .then_with(|| a.key.host.cmp(&b.key.host))
                         .then_with(|| a.raw.session_name.cmp(&b.raw.session_name))
                         .then_with(|| a.raw.window_index.cmp(&b.raw.window_index))
@@ -369,10 +412,13 @@ impl AppState {
             }
             SortMode::HostAndSession => {
                 panes.sort_by(|a, b| {
+                    let a_fav = self.session_meta.is_favorite(a);
+                    let b_fav = self.session_meta.is_favorite(b);
                     let a_local = a.key.host == "local";
                     let b_local = b.key.host == "local";
-                    b_local
-                        .cmp(&a_local)
+                    b_fav
+                        .cmp(&a_fav)
+                        .then_with(|| b_local.cmp(&a_local))
                         .then_with(|| a.key.host.cmp(&b.key.host))
                         .then_with(|| a.raw.session_name.cmp(&b.raw.session_name))
                         .then_with(|| a.raw.window_index.cmp(&b.raw.window_index))
@@ -383,6 +429,32 @@ impl AppState {
         }
 
         panes
+    }
+
+    pub fn collapsed_group_counts(&self) -> Vec<(String, usize)> {
+        if !self.roster_search_query.trim().is_empty()
+            || self.session_meta.collapsed_groups.is_empty()
+        {
+            return Vec::new();
+        }
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for pane in &self.snapshot.panes {
+            let matches_filter = match &self.filter {
+                FilterMode::All => true,
+                FilterMode::NeedsAttention => pane_needs_attention(pane),
+                FilterMode::Host(host) => pane.key.host == *host,
+            };
+            if !matches_filter {
+                continue;
+            }
+            if let Some(group) = self.session_meta.group_for(pane) {
+                if self.session_meta.is_group_collapsed(group) {
+                    *counts.entry(group.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts.into_iter().collect()
     }
 
     pub fn selected_pane(&self) -> Option<&TrackedPane> {
@@ -1433,6 +1505,192 @@ impl AppState {
         }
     }
 
+    pub fn toggle_selected_favorite(&mut self) -> Option<bool> {
+        let pane = self.selected_pane().cloned()?;
+        let is_fav = self.session_meta.toggle_favorite(&pane);
+        Some(is_fav)
+    }
+
+    pub fn toggle_selected_group_collapse(&mut self) -> Option<(String, bool)> {
+        let pane = self.selected_pane().cloned()?;
+        let group = self.session_meta.group_for(&pane)?.to_string();
+        let collapsed = self.session_meta.toggle_group_collapsed(&group);
+        self.reconcile_selection();
+        Some((group, collapsed))
+    }
+
+    pub fn expand_all_groups(&mut self) -> usize {
+        let count = self.session_meta.expand_all_groups();
+        if count > 0 {
+            self.reconcile_selection();
+        }
+        count
+    }
+
+    pub fn enter_session_meta(&mut self) -> bool {
+        let Some(pane) = self.selected_pane().cloned() else {
+            return false;
+        };
+        self.pending_g_chord = false;
+        let group = self
+            .session_meta
+            .group_for(&pane)
+            .unwrap_or_default()
+            .to_string();
+        let note = self
+            .session_meta
+            .note_for(&pane)
+            .unwrap_or_default()
+            .to_string();
+        self.session_meta_modal = Some(SessionMetaModalState {
+            field: SessionMetaField::Group,
+            group_cursor: group.chars().count(),
+            group_input: group,
+            note_cursor: note.chars().count(),
+            note_input: note,
+        });
+        self.modal_target = Some(pane.key);
+        self.mode = InputMode::SessionMeta;
+        true
+    }
+
+    pub fn session_meta_switch_field(&mut self) {
+        if let Some(modal) = self.session_meta_modal.as_mut() {
+            modal.field = match modal.field {
+                SessionMetaField::Group => SessionMetaField::Note,
+                SessionMetaField::Note => SessionMetaField::Group,
+            };
+        }
+    }
+
+    pub fn session_meta_insert_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let Some((input, cursor)) = self.active_session_meta_mut() else {
+            return;
+        };
+        let len = input.chars().count();
+        *cursor = (*cursor).min(len);
+        let byte_idx = char_to_byte_idx(input, *cursor);
+        input.insert(byte_idx, ch);
+        *cursor += 1;
+    }
+
+    pub fn session_meta_insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.session_meta_insert_char(ch);
+            }
+        }
+    }
+
+    pub fn session_meta_backspace(&mut self) {
+        let Some((input, cursor)) = self.active_session_meta_mut() else {
+            return;
+        };
+        let len = input.chars().count();
+        *cursor = (*cursor).min(len);
+        if *cursor == 0 {
+            return;
+        }
+        let byte_idx = char_to_byte_idx(input, *cursor - 1);
+        input.remove(byte_idx);
+        *cursor -= 1;
+    }
+
+    pub fn session_meta_delete(&mut self) {
+        let Some((input, cursor)) = self.active_session_meta_mut() else {
+            return;
+        };
+        let len = input.chars().count();
+        if *cursor >= len {
+            return;
+        }
+        let byte_idx = char_to_byte_idx(input, *cursor);
+        input.remove(byte_idx);
+    }
+
+    pub fn session_meta_move_left(&mut self) {
+        if let Some((_, cursor)) = self.active_session_meta_mut() {
+            *cursor = cursor.saturating_sub(1);
+        }
+    }
+
+    pub fn session_meta_move_right(&mut self) {
+        if let Some((input, cursor)) = self.active_session_meta_mut() {
+            let len = input.chars().count();
+            *cursor = (*cursor + 1).min(len);
+        }
+    }
+
+    pub fn session_meta_move_home(&mut self) {
+        if let Some((_, cursor)) = self.active_session_meta_mut() {
+            *cursor = 0;
+        }
+    }
+
+    pub fn session_meta_move_end(&mut self) {
+        if let Some((input, cursor)) = self.active_session_meta_mut() {
+            *cursor = input.chars().count();
+        }
+    }
+
+    pub fn session_meta_clear_field(&mut self) {
+        if let Some((input, cursor)) = self.active_session_meta_mut() {
+            input.clear();
+            *cursor = 0;
+        }
+    }
+
+    pub fn session_meta_delete_word(&mut self) {
+        let Some((input, cursor)) = self.active_session_meta_mut() else {
+            return;
+        };
+        let len = input.chars().count();
+        *cursor = (*cursor).min(len);
+        if *cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = input.chars().collect();
+        let mut new_pos = *cursor;
+        while new_pos > 0 && chars[new_pos - 1].is_whitespace() {
+            new_pos -= 1;
+        }
+        while new_pos > 0 && !chars[new_pos - 1].is_whitespace() {
+            new_pos -= 1;
+        }
+        let start_byte = char_to_byte_idx(input, new_pos);
+        let end_byte = char_to_byte_idx(input, *cursor);
+        input.replace_range(start_byte..end_byte, "");
+        *cursor = new_pos;
+    }
+
+    pub fn commit_session_meta(&mut self) -> bool {
+        let Some(pane) = self.modal_target_pane().cloned() else {
+            self.cancel_modal();
+            return false;
+        };
+        let Some(modal) = self.session_meta_modal.take() else {
+            self.cancel_modal();
+            return false;
+        };
+        self.session_meta.set_group(&pane, Some(modal.group_input));
+        self.session_meta.set_note(&pane, Some(modal.note_input));
+        self.modal_target = None;
+        self.mode = InputMode::Browse;
+        self.reconcile_selection();
+        true
+    }
+
+    fn active_session_meta_mut(&mut self) -> Option<(&mut String, &mut usize)> {
+        let modal = self.session_meta_modal.as_mut()?;
+        Some(match modal.field {
+            SessionMetaField::Group => (&mut modal.group_input, &mut modal.group_cursor),
+            SessionMetaField::Note => (&mut modal.note_input, &mut modal.note_cursor),
+        })
+    }
+
     pub fn enter_search(&mut self) {
         self.pending_g_chord = false;
         self.search_target = match self.focus {
@@ -1823,6 +2081,7 @@ impl AppState {
         self.pending_g_chord = false;
         self.launch_modal = None;
         self.lifecycle_modal = None;
+        self.session_meta_modal = None;
         self.modal_target = None;
         self.mode = InputMode::Browse;
     }
@@ -2091,7 +2350,11 @@ impl AppState {
     fn reconcile_modal_target(&mut self) {
         if !matches!(
             self.mode,
-            InputMode::Compose | InputMode::QuickAction | InputMode::Rename | InputMode::Lifecycle
+            InputMode::Compose
+                | InputMode::QuickAction
+                | InputMode::Rename
+                | InputMode::Lifecycle
+                | InputMode::SessionMeta
         ) {
             return;
         }
@@ -2133,7 +2396,7 @@ pub fn pane_needs_attention(pane: &TrackedPane) -> bool {
     pane.state.is_waiting() || pane.state.is_error() || (pane.state.is_done() && pane.unacked_done)
 }
 
-fn pane_matches_roster_query(pane: &TrackedPane, query: &str) -> bool {
+fn pane_matches_roster_query(pane: &TrackedPane, query: &str, meta: Option<&SessionMeta>) -> bool {
     let mut meta_haystack = String::new();
     let push_field = |buf: &mut String, val: &str| {
         if !val.is_empty() {
@@ -2141,6 +2404,15 @@ fn pane_matches_roster_query(pane: &TrackedPane, query: &str) -> bool {
             buf.push('\n');
         }
     };
+
+    if let Some(m) = meta {
+        if let Some(group) = m.group.as_deref() {
+            push_field(&mut meta_haystack, group);
+        }
+        if let Some(note) = m.note.as_deref() {
+            push_field(&mut meta_haystack, note);
+        }
+    }
 
     if let Some(custom) = pane.raw.custom_name.as_deref() {
         push_field(&mut meta_haystack, custom);

@@ -20,7 +20,7 @@ use atm::model::{
     AgentKind, AgentState, DetectionSource, HostHealth, HostProbeResult, PaneKey, RawPane,
     TrackedPane, WaitKind,
 };
-use atm::state::sanitize_osc_text;
+use atm::state::{sanitize_osc_text, session_meta_key, SessionMetaStore};
 use atm::supervisor::{DashboardSnapshot, HostInfo};
 use atm::transport::HostTransport;
 use atm::ui::app::{
@@ -619,6 +619,7 @@ fn keymap_never_binds_ctrl_hjkl_in_any_mode() {
         InputMode::Compose,
         InputMode::Rename,
         InputMode::Lifecycle,
+        InputMode::SessionMeta,
         InputMode::Search,
         InputMode::Launch,
         InputMode::Help,
@@ -3544,6 +3545,7 @@ fn vim_pane_focus_navigation_and_ctrl_hjkl_invariant() {
         InputMode::Compose,
         InputMode::Rename,
         InputMode::Lifecycle,
+        InputMode::SessionMeta,
         InputMode::Search,
         InputMode::Launch,
         InputMode::Help,
@@ -4609,4 +4611,192 @@ fn roster_displays_done_outcome_summary_while_preserving_wait_priority() {
         rendered.contains("Payments") && rendered.contains("needs permission"),
         "WAIT row must preserve alert detail priority: {rendered}"
     );
+}
+
+#[test]
+fn session_meta_store_persists_favorites_groups_notes_and_collapsed_groups() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("atm").join("session_meta.json");
+
+    let snap = make_sample_snapshot();
+    let p1 = &snap.panes[0];
+
+    let mut store = SessionMetaStore::default();
+    assert!(!store.is_favorite(p1));
+    assert!(store.toggle_favorite(p1));
+    assert!(store.is_favorite(p1));
+
+    store.set_group(p1, Some("  backend \t api \n".to_string()));
+    store.set_note(p1, Some("Check\x1b[31m migration PR #9".to_string()));
+    assert_eq!(store.group_for(p1), Some("backend api"));
+    assert_eq!(store.note_for(p1), Some("Check[31m migration PR #9"));
+
+    assert!(store.toggle_group_collapsed("backend api"));
+    assert!(store.is_group_collapsed("backend api"));
+
+    store.save_to(&path).expect("save store");
+    let loaded = SessionMetaStore::load_from(&path);
+    assert_eq!(loaded, store);
+    assert!(loaded.entries.contains_key(&session_meta_key(p1)));
+
+    // Clearing all fields prunes the empty entry cleanly.
+    let mut cleared = loaded;
+    assert!(!cleared.toggle_favorite(p1));
+    cleared.set_group(p1, Some("   ".to_string()));
+    cleared.set_note(p1, None);
+    assert!(!cleared.entries.contains_key(&session_meta_key(p1)));
+}
+
+#[test]
+fn session_organization_keymap_and_ctrl_hjkl_invariant() {
+    for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('*'), KeyModifiers::NONE)
+            ),
+            UiCommand::ToggleFavorite
+        );
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('M'), KeyModifiers::SHIFT)
+            ),
+            UiCommand::EnterSessionMeta
+        );
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('z'), KeyModifiers::NONE)
+            ),
+            UiCommand::ToggleGroupCollapse
+        );
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('Z'), KeyModifiers::SHIFT)
+            ),
+            UiCommand::ExpandAllGroups
+        );
+        for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+            assert_eq!(
+                map_key_event_for_context(
+                    InputMode::SessionMeta,
+                    focus,
+                    key(KeyCode::Char(ch), KeyModifiers::CONTROL)
+                ),
+                UiCommand::None,
+                "Ctrl+{ch} must never bind in SessionMeta mode"
+            );
+        }
+    }
+
+    assert_eq!(
+        map_key_event(
+            InputMode::SessionMeta,
+            key(KeyCode::Tab, KeyModifiers::NONE)
+        ),
+        UiCommand::SessionMetaSwitchField
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::SessionMeta,
+            key(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        UiCommand::SessionMetaSubmit
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::SessionMeta,
+            key(KeyCode::Esc, KeyModifiers::NONE)
+        ),
+        UiCommand::CancelModal
+    );
+}
+
+#[test]
+fn favorites_pin_near_top_groups_collapse_and_notes_render_and_search() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+
+    // Initially Urgency order: devbox:%12 (Waiting), local:%2 (Done), local:%1 (Working).
+    let initial: Vec<PaneKey> = app.visible_panes().iter().map(|p| p.key.clone()).collect();
+    assert_eq!(
+        initial,
+        vec![
+            PaneKey::new("devbox", "%12"),
+            PaneKey::new("local", "%2"),
+            PaneKey::new("local", "%1"),
+        ]
+    );
+
+    // Select local:%1 and toggle favorite: pins ahead of non-favorite Done pane while Waiting stays on top.
+    app.select_visible_index(2);
+    assert_eq!(app.toggle_selected_favorite(), Some(true));
+    let after_fav: Vec<PaneKey> = app.visible_panes().iter().map(|p| p.key.clone()).collect();
+    assert_eq!(
+        after_fav,
+        vec![
+            PaneKey::new("devbox", "%12"),
+            PaneKey::new("local", "%1"),
+            PaneKey::new("local", "%2"),
+        ]
+    );
+
+    // Open SessionMeta modal on local:%1, set group "infra" and note "canary rollout".
+    assert!(app.enter_session_meta());
+    assert_eq!(app.mode, InputMode::SessionMeta);
+    app.session_meta_insert_str("infra");
+    app.session_meta_switch_field();
+    app.session_meta_insert_str("canary rollout");
+
+    let backend = TestBackend::new(130, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render session meta modal");
+    let modal_out = buffer_to_string(terminal.backend().buffer());
+    assert!(modal_out.contains("Session Group & Note"));
+    assert!(modal_out.contains("infra"));
+    assert!(modal_out.contains("canary rollout"));
+
+    app.commit_session_meta();
+    assert_eq!(app.mode, InputMode::Browse);
+
+    // Browse view renders favorite marker, group badge, and note.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render browse with metadata");
+    let browse_out = buffer_to_string(terminal.backend().buffer());
+    assert!(browse_out.contains("* "));
+    assert!(browse_out.contains("[infra]"));
+    assert!(browse_out.contains("canary rollout"));
+
+    // Incremental search matches both group and note.
+    app.focus_roster();
+    app.enter_search();
+    app.search_insert_str("canary");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.visible_panes()[0].key, PaneKey::new("local", "%1"));
+    app.clear_active_search();
+
+    // Collapsing group hides its panes and renders collapsed indicator; expanding restores them.
+    app.select_visible_index(1); // local:%1 in group "infra"
+    assert_eq!(
+        app.toggle_selected_group_collapse(),
+        Some(("infra".to_string(), true))
+    );
+    assert_eq!(app.visible_panes().len(), 2);
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render collapsed group bar");
+    let collapsed_out = buffer_to_string(terminal.backend().buffer());
+    assert!(collapsed_out.contains("infra"));
+
+    assert_eq!(app.expand_all_groups(), 1);
+    assert_eq!(app.visible_panes().len(), 3);
 }
