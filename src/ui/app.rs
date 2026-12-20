@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Rect;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::actions::{ImageAttachment, MAX_COMPOSER_ATTACHMENTS};
+use crate::actions::{
+    ImageAttachment, SessionLifecycleAction, WorktreeInspection, WorktreeRemovalRequest,
+    MAX_COMPOSER_ATTACHMENTS,
+};
 use crate::git_diff::{DiffLayout, DiffScope};
 use crate::model::{HostHealth, PaneKey, TrackedPane};
 use crate::supervisor::DashboardSnapshot;
@@ -27,9 +30,44 @@ pub enum InputMode {
     QuickAction,
     Compose,
     Rename,
+    Lifecycle,
     Search,
     Launch,
     Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleConfirmGuard {
+    NoTarget,
+    NeedsDirtyWorktreeForce(usize),
+    Ready(Option<WorktreeRemovalRequest>),
+}
+
+#[derive(Debug, Clone)]
+pub struct LifecycleModalState {
+    pub generation: u64,
+    pub action: SessionLifecycleAction,
+    pub inspecting_worktree: bool,
+    pub worktree_info: Option<WorktreeInspection>,
+    pub worktree_error: Option<String>,
+    pub remove_worktree: bool,
+    pub force_dirty_worktree: bool,
+    pub other_panes_in_session: usize,
+}
+
+impl LifecycleModalState {
+    fn new(generation: u64, other_panes_in_session: usize) -> Self {
+        Self {
+            generation,
+            action: SessionLifecycleAction::GracefulStop,
+            inspecting_worktree: true,
+            worktree_info: None,
+            worktree_error: None,
+            remove_worktree: false,
+            force_dirty_worktree: false,
+            other_panes_in_session,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -193,6 +231,8 @@ pub struct AppState {
     pub pending_select_key: Option<PaneKey>,
     pub modal_target: Option<PaneKey>,
     pub launch_modal: Option<LaunchModalState>,
+    pub lifecycle_modal: Option<LifecycleModalState>,
+    lifecycle_generation: u64,
     pub diff_view: DiffViewState,
     pub mode: InputMode,
     pub focus: FocusedPane,
@@ -248,6 +288,8 @@ impl AppState {
             pending_select_key: None,
             modal_target: None,
             launch_modal: None,
+            lifecycle_modal: None,
+            lifecycle_generation: 0,
             diff_view: DiffViewState::new(),
             mode: InputMode::Browse,
             focus: FocusedPane::Roster,
@@ -1156,6 +1198,150 @@ impl AppState {
         true
     }
 
+    pub fn enter_lifecycle(&mut self) -> bool {
+        let Some(pane) = self.selected_pane().cloned() else {
+            return false;
+        };
+        self.pending_g_chord = false;
+        self.lifecycle_generation = self.lifecycle_generation.wrapping_add(1);
+        let other_panes = self
+            .snapshot
+            .panes
+            .iter()
+            .filter(|p| {
+                p.key.host == pane.key.host
+                    && p.raw.session_name == pane.raw.session_name
+                    && p.key != pane.key
+            })
+            .count();
+        self.lifecycle_modal = Some(LifecycleModalState::new(
+            self.lifecycle_generation,
+            other_panes,
+        ));
+        self.modal_target = Some(pane.key);
+        self.mode = InputMode::Lifecycle;
+        true
+    }
+
+    pub fn apply_lifecycle_worktree_info(
+        &mut self,
+        generation: u64,
+        result: Result<WorktreeInspection, String>,
+    ) {
+        let Some(modal) = self.lifecycle_modal.as_mut() else {
+            return;
+        };
+        if modal.generation != generation {
+            return;
+        }
+        modal.inspecting_worktree = false;
+        match result {
+            Ok(info) => {
+                modal.worktree_info = Some(info);
+                modal.worktree_error = None;
+            }
+            Err(err) => {
+                modal.worktree_info = None;
+                modal.worktree_error = Some(err);
+            }
+        }
+    }
+
+    pub fn lifecycle_select_action(&mut self, action: SessionLifecycleAction) {
+        if let Some(modal) = self.lifecycle_modal.as_mut() {
+            modal.action = action;
+            if !action.allows_worktree_cleanup() {
+                modal.remove_worktree = false;
+                modal.force_dirty_worktree = false;
+            }
+        }
+    }
+
+    pub fn lifecycle_next_action(&mut self) {
+        if let Some(modal) = self.lifecycle_modal.as_mut() {
+            let idx = SessionLifecycleAction::ALL
+                .iter()
+                .position(|&a| a == modal.action)
+                .unwrap_or(0);
+            let next = SessionLifecycleAction::ALL[(idx + 1) % SessionLifecycleAction::ALL.len()];
+            self.lifecycle_select_action(next);
+        }
+    }
+
+    pub fn lifecycle_prev_action(&mut self) {
+        if let Some(modal) = self.lifecycle_modal.as_mut() {
+            let idx = SessionLifecycleAction::ALL
+                .iter()
+                .position(|&a| a == modal.action)
+                .unwrap_or(0);
+            let prev = if idx == 0 {
+                SessionLifecycleAction::ALL.len() - 1
+            } else {
+                idx - 1
+            };
+            self.lifecycle_select_action(SessionLifecycleAction::ALL[prev]);
+        }
+    }
+
+    pub fn lifecycle_toggle_worktree(&mut self) {
+        let Some(modal) = self.lifecycle_modal.as_mut() else {
+            return;
+        };
+        if !modal.action.allows_worktree_cleanup() {
+            return;
+        }
+        let is_linked = modal
+            .worktree_info
+            .as_ref()
+            .is_some_and(|w| w.is_linked_worktree);
+        if !is_linked {
+            return;
+        }
+        modal.remove_worktree = !modal.remove_worktree;
+        if !modal.remove_worktree {
+            modal.force_dirty_worktree = false;
+        }
+    }
+
+    pub fn lifecycle_toggle_force_dirty(&mut self) {
+        let Some(modal) = self.lifecycle_modal.as_mut() else {
+            return;
+        };
+        if !modal.action.allows_worktree_cleanup() || !modal.remove_worktree {
+            return;
+        }
+        let is_dirty = modal
+            .worktree_info
+            .as_ref()
+            .is_some_and(|w| w.is_linked_worktree && w.is_dirty);
+        if is_dirty {
+            modal.force_dirty_worktree = !modal.force_dirty_worktree;
+        }
+    }
+
+    pub fn lifecycle_confirm_guard(&self) -> LifecycleConfirmGuard {
+        if self.modal_target_pane().is_none() {
+            return LifecycleConfirmGuard::NoTarget;
+        }
+        let Some(modal) = self.lifecycle_modal.as_ref() else {
+            return LifecycleConfirmGuard::NoTarget;
+        };
+        if modal.action.allows_worktree_cleanup() && modal.remove_worktree {
+            if let Some(info) = modal.worktree_info.as_ref() {
+                if info.is_linked_worktree {
+                    if info.is_dirty && !modal.force_dirty_worktree {
+                        return LifecycleConfirmGuard::NeedsDirtyWorktreeForce(info.dirty_count);
+                    }
+                    return LifecycleConfirmGuard::Ready(Some(WorktreeRemovalRequest {
+                        inspection: info.clone(),
+                        force: info.is_dirty && modal.force_dirty_worktree,
+                    }));
+                }
+            }
+        }
+        LifecycleConfirmGuard::Ready(None)
+    }
+
     pub fn rename_insert_char(&mut self, ch: char) {
         if ch.is_control() {
             return;
@@ -1636,6 +1822,7 @@ impl AppState {
         }
         self.pending_g_chord = false;
         self.launch_modal = None;
+        self.lifecycle_modal = None;
         self.modal_target = None;
         self.mode = InputMode::Browse;
     }
@@ -1904,7 +2091,7 @@ impl AppState {
     fn reconcile_modal_target(&mut self) {
         if !matches!(
             self.mode,
-            InputMode::Compose | InputMode::QuickAction | InputMode::Rename
+            InputMode::Compose | InputMode::QuickAction | InputMode::Rename | InputMode::Lifecycle
         ) {
             return;
         }

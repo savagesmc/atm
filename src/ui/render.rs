@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::actions::SessionLifecycleAction;
 use crate::detector::parsers::strip_ansi_lines;
 use crate::model::{
     AgentKind, AgentState, DetectionSource, HostHealth, TokenUsage, TrackedPane, UnmanagedAgent,
@@ -77,6 +78,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         render_launch_modal(frame, state, area, &theme);
     } else if state.mode == InputMode::Rename {
         render_rename_modal(frame, state, area, &theme);
+    } else if state.mode == InputMode::Lifecycle {
+        render_lifecycle_modal(frame, state, area, &theme);
     }
 }
 
@@ -1220,6 +1223,11 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             theme.accent,
             " Enter save (empty resets to auto)  Ctrl+U clear  Ctrl+W del word  Esc cancel",
         ),
+        InputMode::Lifecycle => (
+            " CLOSE ",
+            theme.err,
+            " j/k/1-3 choose action  Space/w toggle worktree  f force dirty  Enter confirm  Esc cancel",
+        ),
         InputMode::Search => match state.search_target {
             SearchTarget::Roster => (
                 " SEARCH ",
@@ -1556,7 +1564,7 @@ fn render_quick_action_bar(
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let popup = centered_rect(86, 32, area);
+    let popup = centered_rect(86, 33, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -1654,6 +1662,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             theme,
         ),
         help_row(
+            "x / X",
+            "Stop or kill agent session (optional linked worktree cleanup)",
+            theme,
+        ),
+        help_row(
             "g / c",
             "Jump to local tmux pane / copy pane locator",
             theme,
@@ -1676,7 +1689,6 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             "Screen heuristics with anti-flicker hysteresis",
             theme,
         ),
-        Line::from(""),
         Line::from(Span::styled(
             "Ctrl+h / Ctrl+j / Ctrl+k / Ctrl+l are unbound for tmux/nvim navigation.",
             Style::default().fg(theme.muted),
@@ -1803,6 +1815,196 @@ fn render_rename_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
     if cursor_y < inner.bottom() {
         frame.set_cursor_position((cursor_x, cursor_y));
     }
+}
+
+fn render_lifecycle_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let Some(modal) = state.lifecycle_modal.as_ref() else {
+        return;
+    };
+
+    let popup = centered_rect(82, 18, area);
+    frame.render_widget(Clear, popup);
+
+    let target_desc = state
+        .modal_target_pane()
+        .map(|p| {
+            format!(
+                "{} / {}:{}.{} ({}) [{}]",
+                p.key.host,
+                p.raw.session_name,
+                p.raw.window_index,
+                p.raw.pane_index,
+                p.agent,
+                p.state
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let target_dir = state
+        .modal_target_pane()
+        .map(|p| compact_path(&p.raw.pane_current_path))
+        .unwrap_or_default();
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Session Lifecycle — Confirm Action ",
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.err))
+        .style(Style::default().bg(theme.modal_bg));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width < 10 || inner.height < 6 {
+        return;
+    }
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" Target: ", Style::default().fg(theme.muted)),
+            Span::styled(
+                truncate_to_width(&target_desc, inner.width.saturating_sub(10) as usize),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" Dir:    ", Style::default().fg(theme.muted)),
+            Span::styled(
+                truncate_to_width(&target_dir, inner.width.saturating_sub(10) as usize),
+                Style::default().fg(theme.muted),
+            ),
+        ]),
+        Line::from(""),
+    ];
+
+    for (idx, action) in SessionLifecycleAction::ALL.iter().enumerate() {
+        let selected = *action == modal.action;
+        let marker = if selected { "▸ " } else { "  " };
+        let num = idx + 1;
+        let label_color = if selected {
+            if *action == SessionLifecycleAction::GracefulStop {
+                theme.accent
+            } else {
+                theme.err
+            }
+        } else {
+            theme.text
+        };
+        let row_bg = if selected {
+            theme.selected_bg
+        } else {
+            theme.modal_bg
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {marker}[{num}] "),
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<15}", action.label()),
+                Style::default()
+                    .fg(label_color)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                action.description(),
+                Style::default().fg(theme.muted).bg(row_bg),
+            ),
+        ]));
+    }
+
+    if modal.action == SessionLifecycleAction::KillSession && modal.other_panes_in_session > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " ! Session has {} other tracked pane(s); non-agent panes will block Kill Session.",
+                modal.other_panes_in_session
+            ),
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    lines.push(Line::from(""));
+
+    if modal.inspecting_worktree {
+        lines.push(Line::from(Span::styled(
+            " Inspecting git worktree status...",
+            Style::default().fg(theme.muted),
+        )));
+    } else if let Some(err) = modal.worktree_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!(" Worktree check unavailable: {err}"),
+            Style::default().fg(theme.muted),
+        )));
+    } else if let Some(wt) = modal.worktree_info.as_ref() {
+        if wt.is_linked_worktree {
+            let wt_path = wt.worktree_path.as_deref().unwrap_or("");
+            let branch = wt.branch.as_deref().unwrap_or("detached");
+            let can_toggle = modal.action.allows_worktree_cleanup();
+            let checkbox = if modal.remove_worktree { "[x]" } else { "[ ]" };
+            let wt_style = if can_toggle {
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {checkbox} "), wt_style),
+                Span::styled(
+                    format!(
+                        "Remove linked git worktree ({branch}): {}",
+                        compact_path(wt_path)
+                    ),
+                    wt_style,
+                ),
+            ]));
+            if !can_toggle {
+                lines.push(Line::from(Span::styled(
+                    "     (Select Kill Pane or Kill Session to enable worktree removal)",
+                    Style::default().fg(theme.muted),
+                )));
+            } else if wt.is_dirty {
+                let force_box = if modal.force_dirty_worktree {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " ! Worktree has {} uncommitted change(s). {force_box} Press [f] to force-remove dirty worktree.",
+                        wt.dirty_count
+                    ),
+                    Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+                )));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                " Worktree cleanup: not a linked worktree (main checkout is never removed).",
+                Style::default().fg(theme.muted),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        key_span(" [j/k / 1-3]", theme),
+        Span::styled(" Select   ", Style::default().fg(theme.text)),
+        key_span("[Space/w]", theme),
+        Span::styled(" Worktree   ", Style::default().fg(theme.text)),
+        key_span("[Enter]", theme),
+        Span::styled(
+            " Confirm   ",
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        ),
+        key_span("[Esc/q]", theme),
+        Span::styled(" Cancel", Style::default().fg(theme.muted)),
+    ]));
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, inner);
 }
 
 fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {

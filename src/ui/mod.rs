@@ -29,10 +29,11 @@ use tracing::{debug, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    copy_to_clipboard, format_pane_locator, jump_to_local_pane, osc52_clipboard_sequence,
-    read_clipboard_content, rename_agent_pane, sanitize_agent_name, send_prompt_with_attachments,
-    send_quick_key, try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
-    MAX_COMPOSER_ATTACHMENTS,
+    copy_to_clipboard, execute_session_lifecycle, format_pane_locator, inspect_pane_worktree,
+    jump_to_local_pane, osc52_clipboard_sequence, read_clipboard_content, rename_agent_pane,
+    sanitize_agent_name, send_prompt_with_attachments, send_quick_key,
+    try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
+    SessionLifecycleAction, WorktreeInspection, WorktreeRemovalRequest, MAX_COMPOSER_ATTACHMENTS,
 };
 use crate::config::{log_path, Config, CustomAgentConfig};
 use crate::git_diff::{fetch_git_diff, DiffLayout, GitDiffReport};
@@ -44,7 +45,7 @@ use crate::launch::{
 use crate::model::{PaneKey, TrackedPane};
 use crate::state::{Notifier, TerminalAlert};
 use crate::supervisor::{Supervisor, SupervisorHandle};
-use crate::ui::app::{AppState, DragState, InputMode};
+use crate::ui::app::{AppState, DragState, InputMode, LifecycleConfirmGuard};
 use crate::ui::keymap::{map_key_event_for_context, UiCommand};
 use crate::ui::launch_modal::LaunchTransition;
 use crate::ui::mouse::{map_mouse_event, MouseAction};
@@ -69,6 +70,11 @@ struct DiffAsyncOutcome {
     generation: u64,
     pane_key: PaneKey,
     result: Result<GitDiffReport, String>,
+}
+
+struct LifecycleWorktreeOutcome {
+    generation: u64,
+    result: Result<WorktreeInspection, String>,
 }
 
 enum LaunchAsyncOutcome {
@@ -231,6 +237,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<ClipboardReadOutcome>();
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<LaunchAsyncOutcome>();
     let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<DiffAsyncOutcome>();
+    let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded_channel::<LifecycleWorktreeOutcome>();
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
     if config.check_for_updates {
         let tx = update_tx.clone();
@@ -289,6 +296,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                             &paste_tx,
                             &launch_tx,
                             &diff_tx,
+                            &lifecycle_tx,
                         ) {
                             break;
                         }
@@ -359,7 +367,10 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 needs_redraw = true;
                             }
                         }
-                        InputMode::Visual | InputMode::QuickAction | InputMode::Help => {}
+                        InputMode::Visual
+                        | InputMode::QuickAction
+                        | InputMode::Lifecycle
+                        | InputMode::Help => {}
                     },
                     Event::Resize(_, _) => {
                         app.resize_sync_not_before =
@@ -512,6 +523,12 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                     }
                 }
             }
+            maybe_lifecycle = lifecycle_rx.recv() => {
+                if let Some(outcome) = maybe_lifecycle {
+                    app.apply_lifecycle_worktree_info(outcome.generation, outcome.result);
+                    needs_redraw = true;
+                }
+            }
             maybe_update = update_rx.recv() => {
                 if let Some(tag) = maybe_update {
                     app.available_update = Some(tag);
@@ -542,6 +559,7 @@ fn handle_command(
     paste_tx: &mpsc::UnboundedSender<ClipboardReadOutcome>,
     launch_tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
     diff_tx: &mpsc::UnboundedSender<DiffAsyncOutcome>,
+    lifecycle_tx: &mpsc::UnboundedSender<LifecycleWorktreeOutcome>,
 ) -> bool {
     if !matches!(cmd, UiCommand::PreviewChordG | UiCommand::VisualChordG) {
         app.pending_g_chord = false;
@@ -782,6 +800,77 @@ fn handle_command(
             app.apply_optimistic_rename(&pane.key, optimistic);
             app.cancel_modal();
             spawn_rename_agent(pane, sanitized, supervisor, action_tx.clone());
+            false
+        }
+        UiCommand::EnterLifecycle => {
+            if !app.enter_lifecycle() {
+                app.set_toast("No pane selected", true, Instant::now());
+                return false;
+            }
+            if let (Some(pane), Some(modal)) = (
+                app.modal_target_pane().cloned(),
+                app.lifecycle_modal.as_ref(),
+            ) {
+                spawn_inspect_worktree(pane, modal.generation, supervisor, lifecycle_tx.clone());
+            }
+            false
+        }
+        UiCommand::LifecycleNext => {
+            app.lifecycle_next_action();
+            false
+        }
+        UiCommand::LifecyclePrev => {
+            app.lifecycle_prev_action();
+            false
+        }
+        UiCommand::LifecycleSelect(action) => {
+            app.lifecycle_select_action(action);
+            false
+        }
+        UiCommand::LifecycleToggleWorktree => {
+            app.lifecycle_toggle_worktree();
+            false
+        }
+        UiCommand::LifecycleToggleForceDirty => {
+            app.lifecycle_toggle_force_dirty();
+            false
+        }
+        UiCommand::LifecycleConfirm => {
+            let Some(pane) = app.modal_target_pane().cloned() else {
+                app.cancel_modal();
+                app.set_toast("Target pane closed; action cancelled", true, Instant::now());
+                return false;
+            };
+            let Some(action) = app.lifecycle_modal.as_ref().map(|m| m.action) else {
+                app.cancel_modal();
+                return false;
+            };
+            match app.lifecycle_confirm_guard() {
+                LifecycleConfirmGuard::NoTarget => {
+                    app.cancel_modal();
+                    app.set_toast("Target pane closed; action cancelled", true, Instant::now());
+                }
+                LifecycleConfirmGuard::NeedsDirtyWorktreeForce(count) => {
+                    app.set_toast(
+                        format!(
+                            "Worktree has {count} uncommitted change(s); press [f] to force-remove or [Space] to uncheck"
+                        ),
+                        true,
+                        Instant::now(),
+                    );
+                }
+                LifecycleConfirmGuard::Ready(worktree_req) => {
+                    app.cancel_modal();
+                    spawn_session_lifecycle(
+                        pane,
+                        action,
+                        worktree_req,
+                        supervisor,
+                        Arc::clone(config),
+                        action_tx.clone(),
+                    );
+                }
+            }
             false
         }
         UiCommand::EnterSearch => {
@@ -1429,6 +1518,90 @@ fn spawn_execute_launch(
             .await
             .map_err(|err| err.to_string());
         let _ = tx.send(LaunchAsyncOutcome::Launched { generation, result });
+    });
+}
+
+fn spawn_inspect_worktree(
+    pane: TrackedPane,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LifecycleWorktreeOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = tx.send(LifecycleWorktreeOutcome {
+            generation,
+            result: Err(format!("Host '{}' is unavailable", pane.key.host)),
+        });
+        return;
+    };
+    let pane_path = pane.raw.pane_current_path.clone();
+    tokio::spawn(async move {
+        let result = inspect_pane_worktree(transport.as_ref(), &pane_path)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LifecycleWorktreeOutcome { generation, result });
+    });
+}
+
+fn spawn_session_lifecycle(
+    pane: TrackedPane,
+    action: SessionLifecycleAction,
+    remove_worktree: Option<WorktreeRemovalRequest>,
+    supervisor: &SupervisorHandle,
+    config: Arc<Config>,
+    action_tx: mpsc::UnboundedSender<ActionFeedback>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = action_tx.send(ActionFeedback {
+            message: format!("Host '{}' is unavailable", pane.key.host),
+            is_error: true,
+            trigger_refresh: false,
+            terminal_alert: None,
+        });
+        return;
+    };
+
+    tokio::spawn(async move {
+        let target = pane.key.to_string();
+        let session = pane.raw.session_name.clone();
+        match execute_session_lifecycle(
+            transport.as_ref(),
+            &pane.key.pane_id,
+            &session,
+            action,
+            remove_worktree,
+            &config,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                debug!(target = %target, action = ?outcome.action, "session lifecycle action completed");
+                let wt_note = match outcome.removed_worktree {
+                    Some(wt) => format!(" and removed worktree {wt}"),
+                    None => String::new(),
+                };
+                let verb = match outcome.action {
+                    SessionLifecycleAction::GracefulStop => "Stopped",
+                    SessionLifecycleAction::KillPane => "Killed pane",
+                    SessionLifecycleAction::KillSession => "Killed session",
+                };
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("{verb} {target} ({}){wt_note}", outcome.agent),
+                    is_error: false,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+            Err(err) => {
+                warn!(target = %target, action = ?action, error = %err, "session lifecycle action failed");
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Close failed ({target}): {err}"),
+                    is_error: true,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+        }
     });
 }
 
