@@ -23,6 +23,10 @@ enum BorderKind {
     Top,
     Mid,
     Bottom,
+    /// Borderless-sides horizontal separator with interior column junctions (`───┼───┼───`).
+    OpenMid,
+    /// Borderless-sides plain horizontal rule at the bottom of an open-grid table (`──────────`).
+    OpenRule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,17 +41,18 @@ impl BorderStyle {
     fn glyphs(self, kind: BorderKind) -> (char, char, char) {
         match (self, kind) {
             (Self::Light, BorderKind::Top) => ('┌', '┐', '┬'),
-            (Self::Light, BorderKind::Mid) => ('├', '┤', '┼'),
+            (Self::Light, BorderKind::Mid | BorderKind::OpenMid) => ('├', '┤', '┼'),
             (Self::Light, BorderKind::Bottom) => ('└', '┘', '┴'),
             (Self::Rounded, BorderKind::Top) => ('╭', '╮', '┬'),
-            (Self::Rounded, BorderKind::Mid) => ('├', '┤', '┼'),
+            (Self::Rounded, BorderKind::Mid | BorderKind::OpenMid) => ('├', '┤', '┼'),
             (Self::Rounded, BorderKind::Bottom) => ('╰', '╯', '┴'),
             (Self::Double, BorderKind::Top) => ('╔', '╗', '╦'),
-            (Self::Double, BorderKind::Mid) => ('╠', '╣', '╬'),
+            (Self::Double, BorderKind::Mid | BorderKind::OpenMid) => ('╠', '╣', '╬'),
             (Self::Double, BorderKind::Bottom) => ('╚', '╝', '╩'),
             (Self::DoubleMid, BorderKind::Top) => ('╔', '╗', '╦'),
-            (Self::DoubleMid, BorderKind::Mid) => ('╞', '╡', '╪'),
+            (Self::DoubleMid, BorderKind::Mid | BorderKind::OpenMid) => ('╞', '╡', '╪'),
             (Self::DoubleMid, BorderKind::Bottom) => ('╚', '╝', '╩'),
+            (_, BorderKind::OpenRule) => ('─', '─', '─'),
         }
     }
 }
@@ -93,10 +98,11 @@ impl TableRow {
     }
 }
 
-struct ParsedBoxedTable {
+struct ParsedTable {
     consumed: usize,
     leading_spaces: usize,
     col_count: usize,
+    has_outer_borders: bool,
     exceeds_max_width: bool,
     rows: Vec<TableRow>,
 }
@@ -104,17 +110,21 @@ struct ParsedBoxedTable {
 struct TableLayout {
     indent: usize,
     cell_pad: usize,
+    has_outer_borders: bool,
     col_widths: Vec<usize>,
 }
 
-/// Scans `lines` from index 0 for a contiguous Unicode boxed table and reformats it
-/// if any row exceeds `max_width`.
+/// Scans `lines` from index 0 for a contiguous Unicode boxed or open-grid table
+/// (such as Claude Code's `┌─┬─┐` tables or `agy`'s `col │ col` + `──┼──` tables)
+/// and reformats it if any row exceeds `max_width`.
 pub(crate) fn scan_boxed_table(lines: &[PreparedLine], max_width: usize) -> TableScan {
     if max_width == 0 {
         return TableScan::NotATable;
     }
 
-    let Some(parsed) = try_parse_boxed_table(lines, max_width) else {
+    let Some(parsed) =
+        try_parse_boxed_table(lines, max_width).or_else(|| try_parse_open_table(lines, max_width))
+    else {
         return TableScan::NotATable;
     };
 
@@ -129,6 +139,7 @@ pub(crate) fn scan_boxed_table(lines: &[PreparedLine], max_width: usize) -> Tabl
         &logical_rows,
         parsed.col_count,
         parsed.leading_spaces,
+        parsed.has_outer_borders,
         max_width,
     ) else {
         return TableScan::NotATable;
@@ -154,7 +165,7 @@ pub(crate) fn try_reformat_boxed_table(
     }
 }
 
-fn try_parse_boxed_table(lines: &[PreparedLine], max_width: usize) -> Option<ParsedBoxedTable> {
+fn try_parse_boxed_table(lines: &[PreparedLine], max_width: usize) -> Option<ParsedTable> {
     let first_line = lines.first()?;
     let first_row = classify_row(first_line)?;
 
@@ -215,12 +226,253 @@ fn try_parse_boxed_table(lines: &[PreparedLine], max_width: usize) -> Option<Par
         return None;
     }
 
-    Some(ParsedBoxedTable {
+    Some(ParsedTable {
         consumed: rows.len(),
         leading_spaces,
         col_count,
+        has_outer_borders: true,
         exceeds_max_width,
         rows,
+    })
+}
+
+/// Parses an open-grid (borderless-sides) Unicode table such as `agy`'s Markdown tables:
+/// optional top horizontal rule, header row(s) with interior `│` separators, a `───┼───`
+/// divider row, one or more body rows with matching interior `│` separators, and an
+/// optional trailing horizontal rule.
+fn try_parse_open_table(lines: &[PreparedLine], max_width: usize) -> Option<ParsedTable> {
+    if lines.len() < 3 {
+        return None;
+    }
+
+    let top_rule = classify_open_rule_row(&lines[0], 1);
+    let header_start = usize::from(top_rule.is_some());
+    let sep_min = header_start + 1;
+    let sep_max = (header_start + 2).min(lines.len().saturating_sub(1));
+    if sep_min > sep_max {
+        return None;
+    }
+
+    // Locate the header separator row after 1 or 2 header lines.
+    let (sep_idx, sep_border) = (sep_min..=sep_max)
+        .find_map(|idx| classify_open_border_row(&lines[idx]).map(|b| (idx, b)))?;
+
+    let col_count = sep_border.col_count;
+    if col_count < 2 {
+        return None;
+    }
+    let table_indent = lines[sep_idx].leading_spaces;
+    let rule_char = sep_border.rule_char;
+    let border_char = match rule_char {
+        '═' => '║',
+        '━' => '┃',
+        _ => '│',
+    };
+
+    let mut rows = Vec::new();
+    let mut exceeds_max_width = false;
+
+    if let Some(mut top) = top_rule {
+        if lines[0].leading_spaces != table_indent || top.rule_char != rule_char {
+            return None;
+        }
+        top.col_count = col_count;
+        if lines[0].visual_width > max_width {
+            exceeds_max_width = true;
+        }
+        rows.push(TableRow::Border(top));
+    }
+
+    // Validate header rows preceding the separator.
+    for line in &lines[header_start..sep_idx] {
+        if line.is_blank || line.leading_spaces < table_indent {
+            return None;
+        }
+        let data = classify_open_data_row(line, table_indent, col_count, border_char)?;
+        if line.visual_width > max_width {
+            exceeds_max_width = true;
+        }
+        rows.push(TableRow::Data(data));
+    }
+
+    if lines[sep_idx].visual_width > max_width {
+        exceeds_max_width = true;
+    }
+    rows.push(TableRow::Border(sep_border));
+
+    // Collect body rows, optional interior separators, and an optional trailing pure rule.
+    let mut body_data_count = 0usize;
+    for line in &lines[sep_idx + 1..] {
+        if line.is_blank {
+            break;
+        }
+        if let Some(mid) = classify_open_border_row(line) {
+            if mid.col_count != col_count || line.leading_spaces != table_indent {
+                break;
+            }
+            if line.visual_width > max_width {
+                exceeds_max_width = true;
+            }
+            rows.push(TableRow::Border(mid));
+            continue;
+        }
+        if line.leading_spaces >= table_indent {
+            if let Some(data) = classify_open_data_row(line, table_indent, col_count, border_char) {
+                if line.visual_width > max_width {
+                    exceeds_max_width = true;
+                }
+                body_data_count += 1;
+                rows.push(TableRow::Data(data));
+                continue;
+            }
+        }
+        // Optional trailing horizontal rule directly under the final row.
+        if body_data_count > 0 && line.leading_spaces == table_indent {
+            if let Some(rule) = classify_open_rule_row(line, col_count) {
+                if rule.rule_char == rule_char {
+                    if line.visual_width > max_width {
+                        exceeds_max_width = true;
+                    }
+                    rows.push(TableRow::Border(rule));
+                }
+            }
+        }
+        break;
+    }
+
+    if body_data_count == 0 {
+        return None;
+    }
+
+    Some(ParsedTable {
+        consumed: rows.len(),
+        leading_spaces: table_indent,
+        col_count,
+        has_outer_borders: false,
+        exceeds_max_width,
+        rows,
+    })
+}
+
+fn classify_open_border_row(line: &PreparedLine) -> Option<TableBorderRow> {
+    if line.is_blank {
+        return None;
+    }
+    let trimmed = line.cells.get(line.leading_spaces..)?;
+    if trimmed.len() < 3 {
+        return None;
+    }
+    let first = trimmed.first()?.0;
+    let last = trimmed.last()?.0;
+    if !matches!(first, '─' | '━' | '═') || first != last {
+        return None;
+    }
+
+    let (style, expected_junction) = match first {
+        '═' => (BorderStyle::Double, '╬'),
+        _ => (BorderStyle::Light, '┼'),
+    };
+
+    let mut junction_count = 0usize;
+    let mut segment_rules = 0usize;
+    for &(ch, _, _) in trimmed {
+        if ch == first {
+            segment_rules += 1;
+        } else if ch == expected_junction || (first == '═' && ch == '╪') {
+            if segment_rules == 0 {
+                return None;
+            }
+            junction_count += 1;
+            segment_rules = 0;
+        } else {
+            return None;
+        }
+    }
+
+    if junction_count == 0 || segment_rules == 0 {
+        return None;
+    }
+
+    Some(TableBorderRow {
+        style,
+        kind: BorderKind::OpenMid,
+        col_count: junction_count + 1,
+        rule_char: first,
+        border_style: trimmed[0].1,
+    })
+}
+
+fn classify_open_rule_row(line: &PreparedLine, col_count: usize) -> Option<TableBorderRow> {
+    if line.is_blank {
+        return None;
+    }
+    let trimmed = line.cells.get(line.leading_spaces..)?;
+    if trimmed.len() < 4 {
+        return None;
+    }
+    let first = trimmed.first()?.0;
+    if !matches!(first, '─' | '━' | '═') {
+        return None;
+    }
+    if !trimmed.iter().all(|&(ch, _, _)| ch == first) {
+        return None;
+    }
+    Some(TableBorderRow {
+        style: if first == '═' {
+            BorderStyle::Double
+        } else {
+            BorderStyle::Light
+        },
+        kind: BorderKind::OpenRule,
+        col_count,
+        rule_char: first,
+        border_style: trimmed[0].1,
+    })
+}
+
+fn classify_open_data_row(
+    line: &PreparedLine,
+    table_indent: usize,
+    expected_cols: usize,
+    border_char: char,
+) -> Option<TableDataRow> {
+    if line.is_blank {
+        return None;
+    }
+    let trimmed = line.cells.get(line.leading_spaces..)?;
+    // Reject boxed-table rows that start and end with outer vertical borders at
+    // `table_indent`. Continuation rows whose first and last columns are both
+    // empty also begin and end with `border_char` after trailing-space trimming,
+    // but they are indented past `table_indent`.
+    if line.leading_spaces == table_indent
+        && matches!(trimmed.first().map(|c| c.0), Some('│' | '┃' | '║'))
+        && matches!(trimmed.last().map(|c| c.0), Some('│' | '┃' | '║'))
+    {
+        return None;
+    }
+
+    let mut cells_per_col = Vec::with_capacity(expected_cols);
+    let mut border_style = None;
+    let mut seg_start = 0usize;
+    for (idx, cell) in line.cells.iter().enumerate() {
+        if cell.0 == border_char {
+            if border_style.is_none() {
+                border_style = Some(cell.1);
+            }
+            cells_per_col.push(trim_cell_spaces(&line.cells[seg_start..idx]));
+            seg_start = idx + 1;
+        }
+    }
+    cells_per_col.push(trim_cell_spaces(&line.cells[seg_start..]));
+
+    if cells_per_col.len() != expected_cols {
+        return None;
+    }
+
+    Some(TableDataRow {
+        cells_per_col,
+        border_char,
+        border_style: border_style?,
     })
 }
 
@@ -335,7 +587,7 @@ fn merge_continuation_rows(rows: Vec<TableRow>, col_count: usize) -> Vec<TableRo
             matches!(
                 row,
                 TableRow::Border(TableBorderRow {
-                    kind: BorderKind::Mid,
+                    kind: BorderKind::Mid | BorderKind::OpenMid,
                     ..
                 })
             )
@@ -396,11 +648,16 @@ fn allocate_column_widths(
     rows: &[TableRow],
     col_count: usize,
     leading_spaces: usize,
+    has_outer_borders: bool,
     max_width: usize,
 ) -> Option<TableLayout> {
     let indent = leading_spaces.min(max_width / 4);
     let table_budget = max_width.saturating_sub(indent);
-    let border_overhead = col_count + 1;
+    let border_overhead = if has_outer_borders {
+        col_count + 1
+    } else {
+        col_count.saturating_sub(1)
+    };
 
     if table_budget < border_overhead + col_count {
         return None;
@@ -463,6 +720,7 @@ fn allocate_column_widths(
     Some(TableLayout {
         indent,
         cell_pad,
+        has_outer_borders,
         col_widths,
     })
 }
@@ -489,16 +747,25 @@ fn render_border_row(border: &TableBorderRow, layout: &TableLayout) -> (Line<'st
     for _ in 0..layout.indent {
         cells.push((' ', pad_style, 1));
     }
-    cells.push((left, border.border_style, 1));
+    if layout.has_outer_borders {
+        cells.push((left, border.border_style, 1));
+    }
+    let sep_char = if border.kind == BorderKind::OpenRule {
+        border.rule_char
+    } else {
+        junction
+    };
     for (k, &col_w) in layout.col_widths.iter().enumerate() {
         if k > 0 {
-            cells.push((junction, border.border_style, 1));
+            cells.push((sep_char, border.border_style, 1));
         }
         for _ in 0..(col_w + 2 * layout.cell_pad) {
             cells.push((border.rule_char, border.border_style, 1));
         }
     }
-    cells.push((right, border.border_style, 1));
+    if layout.has_outer_borders {
+        cells.push((right, border.border_style, 1));
+    }
 
     build_styled_line(&cells)
 }
@@ -527,7 +794,9 @@ fn render_data_row(
         for _ in 0..layout.indent {
             cells.push((' ', pad_style, 1));
         }
-        cells.push((data.border_char, data.border_style, 1));
+        if layout.has_outer_borders {
+            cells.push((data.border_char, data.border_style, 1));
+        }
 
         for (k, &col_w) in layout.col_widths.iter().enumerate() {
             if k > 0 {
@@ -550,7 +819,9 @@ fn render_data_row(
             }
         }
 
-        cells.push((data.border_char, data.border_style, 1));
+        if layout.has_outer_borders {
+            cells.push((data.border_char, data.border_style, 1));
+        }
         out.push(build_styled_line(&cells));
     }
 }
