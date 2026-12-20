@@ -113,10 +113,35 @@ fn render_top_bar(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(host_spans)).style(bg_style),
-        rows[0],
-    );
+    if let Some(tag) = state.available_update.as_deref() {
+        let badge_text = format!(" update {tag} (atm update) ");
+        let badge_w = (badge_text.width() as u16).min(rows[0].width / 2);
+        let line1_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(10), Constraint::Length(badge_w)])
+            .split(rows[0]);
+        frame.render_widget(
+            Paragraph::new(Line::from(host_spans)).style(bg_style),
+            line1_chunks[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                badge_text,
+                Style::default()
+                    .fg(theme.done)
+                    .bg(theme.header_bg)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .alignment(Alignment::Right)
+            .style(bg_style),
+            line1_chunks[1],
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(host_spans)).style(bg_style),
+            rows[0],
+        );
+    }
 
     // Line 2: Attention counts + theme/filter/sort indicator.
     let counts = state.state_counts();

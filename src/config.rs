@@ -83,6 +83,8 @@ pub struct Config {
     pub ssh_ignore_hosts: Vec<String>,
     #[serde(default = "default_true")]
     pub warn_unmanaged_agents: bool,
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
     pub notifications: NotificationConfig,
     pub hosts: Vec<HostConfig>,
     pub custom_agents: Vec<CustomAgentConfig>,
@@ -101,6 +103,7 @@ impl Default for Config {
             auto_detect_ssh: true,
             ssh_ignore_hosts: vec!["github.com".to_string(), "gitlab.com".to_string()],
             warn_unmanaged_agents: true,
+            check_for_updates: true,
             notifications: NotificationConfig::default(),
             hosts: Vec::new(),
             custom_agents: Vec::new(),
@@ -202,6 +205,9 @@ ssh_ignore_hosts = ["github.com", "gitlab.com"]
 
 # Show a footer notice when interactive coding agents are detected outside tmux.
 warn_unmanaged_agents = true
+
+# Periodically check GitHub Releases for newer versions (cached for 24h; set ATM_NO_UPDATE_CHECK=1 to disable).
+check_for_updates = true
 
 [notifications]
 enabled = true
