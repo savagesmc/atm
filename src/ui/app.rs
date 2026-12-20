@@ -9,6 +9,11 @@ use crate::actions::{
     MAX_COMPOSER_ATTACHMENTS,
 };
 use crate::git_diff::{DiffLayout, DiffScope};
+use crate::handoff::{
+    build_handoff_launch_request, build_handoff_prompt, extract_recent_pane_context,
+    select_handoff_candidates, HandoffContext, HandoffInspection, HandoffPlacement,
+};
+use crate::launch::{InstalledAgent, LaunchRequest};
 use crate::model::{HostHealth, PaneKey, TrackedPane};
 use crate::state::{SessionMeta, SessionMetaStore};
 use crate::supervisor::DashboardSnapshot;
@@ -32,6 +37,7 @@ pub enum InputMode {
     Compose,
     Rename,
     Lifecycle,
+    Handoff,
     SessionMeta,
     Search,
     Launch,
@@ -59,6 +65,45 @@ pub enum LifecycleConfirmGuard {
     NoTarget,
     NeedsDirtyWorktreeForce(usize),
     Ready(Option<WorktreeRemovalRequest>),
+}
+
+#[derive(Debug, Clone)]
+pub struct HandoffModalState {
+    pub generation: u64,
+    pub inspecting: bool,
+    pub launching: bool,
+    pub error: Option<String>,
+    pub candidates: Vec<InstalledAgent>,
+    pub selected_idx: usize,
+    pub existing_sessions: Vec<String>,
+    pub git_branch: Option<String>,
+    pub dirty_files: Vec<String>,
+    pub recent_context: Vec<String>,
+    pub include_prompt: bool,
+    pub placement: HandoffPlacement,
+}
+
+impl HandoffModalState {
+    fn new(generation: u64, recent_context: Vec<String>) -> Self {
+        Self {
+            generation,
+            inspecting: true,
+            launching: false,
+            error: None,
+            candidates: Vec::new(),
+            selected_idx: 0,
+            existing_sessions: Vec::new(),
+            git_branch: None,
+            dirty_files: Vec::new(),
+            recent_context,
+            include_prompt: true,
+            placement: HandoffPlacement::NewWindowInSession,
+        }
+    }
+
+    pub fn selected_candidate(&self) -> Option<&InstalledAgent> {
+        self.candidates.get(self.selected_idx)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +296,8 @@ pub struct AppState {
     pub launch_modal: Option<LaunchModalState>,
     pub lifecycle_modal: Option<LifecycleModalState>,
     lifecycle_generation: u64,
+    pub handoff_modal: Option<HandoffModalState>,
+    handoff_generation: u64,
     pub session_meta: SessionMetaStore,
     pub session_meta_modal: Option<SessionMetaModalState>,
     pub diff_view: DiffViewState,
@@ -310,6 +357,8 @@ impl AppState {
             launch_modal: None,
             lifecycle_modal: None,
             lifecycle_generation: 0,
+            handoff_modal: None,
+            handoff_generation: 0,
             session_meta: SessionMetaStore::default(),
             session_meta_modal: None,
             diff_view: DiffViewState::new(),
@@ -356,8 +405,10 @@ impl AppState {
 
     pub fn update_snapshot(&mut self, snapshot: DashboardSnapshot) {
         self.snapshot = snapshot;
-        self.composer_drafts
-            .retain(|key, _| self.snapshot.panes.iter().any(|p| &p.key == key));
+        let pending = self.pending_select_key.as_ref();
+        self.composer_drafts.retain(|key, _| {
+            pending == Some(key) || self.snapshot.panes.iter().any(|p| &p.key == key)
+        });
         self.reconcile_selection();
         self.reconcile_modal_target();
     }
@@ -793,6 +844,32 @@ impl AppState {
         self.selected_key
             .as_ref()
             .is_some_and(|k| self.composer_drafts.contains_key(k))
+    }
+
+    pub fn has_draft_for(&self, key: &PaneKey) -> bool {
+        self.composer_drafts.contains_key(key)
+    }
+
+    pub fn stage_composer_draft(&mut self, key: PaneKey, text: &str) {
+        let mut lines: Vec<String> = text.lines().map(ToString::to_string).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let row = lines.len() - 1;
+        let col = lines[row].chars().count();
+        if lines.iter().all(|l| l.trim().is_empty()) {
+            lines.clear();
+            return;
+        }
+        self.composer_drafts.insert(
+            key,
+            ComposerDraft {
+                lines,
+                row,
+                col,
+                attachments: Vec::new(),
+            },
+        );
     }
 
     pub fn enter_visual(&mut self, mode: SelectionMode) -> bool {
@@ -1268,6 +1345,121 @@ impl AppState {
         self.modal_target = Some(pane.key);
         self.mode = InputMode::Rename;
         true
+    }
+
+    pub fn enter_handoff(&mut self) -> Option<u64> {
+        let pane = self.selected_pane().cloned()?;
+        self.pending_g_chord = false;
+        self.handoff_generation = self.handoff_generation.wrapping_add(1);
+        let gen = self.handoff_generation;
+        let recent_context = extract_recent_pane_context(&pane, 10);
+        self.handoff_modal = Some(HandoffModalState::new(gen, recent_context));
+        self.modal_target = Some(pane.key);
+        self.mode = InputMode::Handoff;
+        Some(gen)
+    }
+
+    pub fn apply_handoff_inspection(
+        &mut self,
+        generation: u64,
+        result: Result<HandoffInspection, String>,
+    ) {
+        let source_agent = self.modal_target_pane().map(|p| p.agent.clone());
+        let Some(modal) = self.handoff_modal.as_mut() else {
+            return;
+        };
+        if modal.generation != generation {
+            return;
+        }
+        modal.inspecting = false;
+        match result {
+            Ok(info) => {
+                let candidates = match source_agent {
+                    Some(src) => select_handoff_candidates(&info.installed_agents, &src),
+                    None => info.installed_agents,
+                };
+                modal.candidates = candidates;
+                modal.selected_idx = 0;
+                modal.existing_sessions = info.existing_sessions;
+                modal.git_branch = info.git_branch;
+                modal.dirty_files = info.dirty_files;
+                modal.error = if modal.candidates.is_empty() {
+                    Some("No installed coding agents detected on this host".to_string())
+                } else {
+                    None
+                };
+            }
+            Err(err) => {
+                modal.error = Some(err);
+            }
+        }
+    }
+
+    pub fn handoff_next(&mut self) {
+        if let Some(modal) = self.handoff_modal.as_mut() {
+            if !modal.candidates.is_empty() && !modal.launching {
+                modal.selected_idx = (modal.selected_idx + 1) % modal.candidates.len();
+                modal.error = None;
+            }
+        }
+    }
+
+    pub fn handoff_prev(&mut self) {
+        if let Some(modal) = self.handoff_modal.as_mut() {
+            if !modal.candidates.is_empty() && !modal.launching {
+                modal.selected_idx = if modal.selected_idx == 0 {
+                    modal.candidates.len() - 1
+                } else {
+                    modal.selected_idx - 1
+                };
+                modal.error = None;
+            }
+        }
+    }
+
+    pub fn handoff_toggle_prompt(&mut self) {
+        if let Some(modal) = self.handoff_modal.as_mut() {
+            if !modal.launching {
+                modal.include_prompt = !modal.include_prompt;
+            }
+        }
+    }
+
+    pub fn handoff_toggle_placement(&mut self) {
+        if let Some(modal) = self.handoff_modal.as_mut() {
+            if !modal.launching {
+                modal.placement = modal.placement.toggle();
+            }
+        }
+    }
+
+    pub fn build_handoff_submission(&self) -> Option<(LaunchRequest, Option<String>)> {
+        let pane = self.modal_target_pane()?;
+        let modal = self.handoff_modal.as_ref()?;
+        if modal.inspecting || modal.launching {
+            return None;
+        }
+        let target = modal.selected_candidate()?;
+        let req = build_handoff_launch_request(
+            &pane.key.host,
+            target,
+            &pane.raw.pane_current_path,
+            &pane.raw.session_name,
+            &modal.existing_sessions,
+            modal.placement,
+        );
+        let prompt = modal.include_prompt.then(|| {
+            build_handoff_prompt(&HandoffContext {
+                source_agent: pane.agent.clone(),
+                host: pane.key.host.clone(),
+                working_dir: pane.raw.pane_current_path.clone(),
+                session_name: pane.raw.session_name.clone(),
+                git_branch: modal.git_branch.clone(),
+                dirty_files: modal.dirty_files.clone(),
+                recent_context: modal.recent_context.clone(),
+            })
+        });
+        Some((req, prompt))
     }
 
     pub fn enter_lifecycle(&mut self) -> bool {
@@ -2081,6 +2273,7 @@ impl AppState {
         self.pending_g_chord = false;
         self.launch_modal = None;
         self.lifecycle_modal = None;
+        self.handoff_modal = None;
         self.session_meta_modal = None;
         self.modal_target = None;
         self.mode = InputMode::Browse;
@@ -2354,6 +2547,7 @@ impl AppState {
                 | InputMode::QuickAction
                 | InputMode::Rename
                 | InputMode::Lifecycle
+                | InputMode::Handoff
                 | InputMode::SessionMeta
         ) {
             return;

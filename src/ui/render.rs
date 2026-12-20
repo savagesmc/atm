@@ -82,6 +82,8 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         render_rename_modal(frame, state, area, &theme);
     } else if state.mode == InputMode::Lifecycle {
         render_lifecycle_modal(frame, state, area, &theme);
+    } else if state.mode == InputMode::Handoff {
+        render_handoff_modal(frame, state, area, &theme);
     } else if state.mode == InputMode::SessionMeta {
         render_session_meta_modal(frame, state, area, &theme);
     }
@@ -1434,6 +1436,11 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             theme.err,
             " j/k/1-3 choose action  Space/w toggle worktree  f force dirty  Enter confirm  Esc cancel",
         ),
+        InputMode::Handoff => (
+            " HANDOFF ",
+            theme.accent,
+            " j/k choose agent  p/Space toggle prompt  w/Tab placement  Enter launch  Esc cancel",
+        ),
         InputMode::SessionMeta => (
             " META ",
             theme.accent,
@@ -1890,6 +1897,11 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             theme,
         ),
         help_row(
+            "H",
+            "Hand off task to another installed agent in the same workspace",
+            theme,
+        ),
+        help_row(
             "g / c",
             "Jump to local tmux pane / copy pane locator",
             theme,
@@ -2034,6 +2046,152 @@ fn render_rename_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
     if cursor_y < inner.bottom() {
         frame.set_cursor_position((cursor_x, cursor_y));
     }
+}
+
+fn render_handoff_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let Some(pane) = state.modal_target_pane() else {
+        return;
+    };
+    let Some(modal) = state.handoff_modal.as_ref() else {
+        return;
+    };
+
+    let popup = centered_rect(82, 22, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(
+            format!(
+                " Cross-Agent Handoff ({} on {}) ",
+                pane.agent, pane.key.host
+            ),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(
+            Line::from(Span::styled(
+                " j/k select agent  p/Space prompt  w/Tab placement  Enter hand off  Esc cancel ",
+                Style::default().fg(theme.muted),
+            ))
+            .alignment(Alignment::Center),
+        )
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 10 || inner.height < 6 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" Workspace: ", Style::default().fg(theme.muted)),
+        Span::styled(
+            truncate_to_width(
+                &compact_path(&pane.raw.pane_current_path),
+                inner.width.saturating_sub(14) as usize,
+            ),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    if modal.inspecting {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " Inspecting installed agents and git status on {}...",
+                pane.key.host
+            ),
+            Style::default().fg(theme.muted),
+        )));
+    } else if modal.launching {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Launching replacement agent in workspace...",
+            Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        let branch_label = modal.git_branch.as_deref().unwrap_or("not a git checkout");
+        let dirty_label = if modal.dirty_files.is_empty() {
+            "clean".to_string()
+        } else {
+            format!("{} modified file(s)", modal.dirty_files.len())
+        };
+        lines.push(Line::from(vec![
+            Span::styled(" Git state: ", Style::default().fg(theme.muted)),
+            Span::styled(
+                format!("{branch_label} ({dirty_label})"),
+                Style::default().fg(theme.done),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Choose replacement agent:",
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )));
+
+        if modal.candidates.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "   (No installed agents detected on this host)",
+                Style::default().fg(theme.err),
+            )));
+        } else {
+            for (idx, agent) in modal.candidates.iter().take(7).enumerate() {
+                let selected = idx == modal.selected_idx;
+                let marker = if selected { " ▸ " } else { "   " };
+                let style = if selected {
+                    Style::default()
+                        .bg(theme.selected_bg)
+                        .fg(theme.text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{marker}{}  ({})", agent.display_name, agent.launch_command),
+                    style,
+                )));
+            }
+        }
+
+        lines.push(Line::from(""));
+        let prompt_box = if modal.include_prompt { "[x]" } else { "[ ]" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {prompt_box} "),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "Stage handoff summary prompt in composer ({} recent lines)",
+                    modal.recent_context.len()
+                ),
+                Style::default().fg(theme.text),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(" Placement [w]: ", Style::default().fg(theme.muted)),
+            Span::styled(
+                modal.placement.label(),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    if let Some(err) = modal.error.as_deref() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" Error: {err}"),
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn render_lifecycle_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {

@@ -5,6 +5,7 @@ pub mod config;
 pub mod detector;
 pub mod git_diff;
 pub mod github;
+pub mod handoff;
 pub mod hooks;
 pub mod launch;
 pub mod model;

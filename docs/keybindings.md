@@ -30,6 +30,7 @@ Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from
 | `i` | Enter Insert mode and open the yellow Prompt Composer at the bottom of the Working pane (`Esc` returns to Navigate mode while keeping the draft; `Ctrl+c` discards it). |
 | `,` / `R` | Rename the selected agent (sets `@atm_name` on the pane and runs `tmux rename-window`; submit empty to reset). |
 | `x` / `X` | Open the Session Lifecycle confirmation modal to stop or kill an agent pane or session, with optional linked git worktree cleanup. |
+| `H` | Open the Cross-Agent Handoff modal to launch another installed agent in the same workspace and optionally stage a handoff summary prompt. |
 | `*` | Pin or unpin the selected session as a favorite (`*`) near the top of the Agents list. |
 | `M` | Open the Session Group & Note modal (persisted locally under `~/.local/state/atm/session_meta.json`). |
 | `z` / `Z` | Collapse the selected session's group (`z`) or expand all collapsed groups (`Z`). |
