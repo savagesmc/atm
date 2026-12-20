@@ -81,8 +81,9 @@ Press `N` or `+` in Browse mode to start a new interactive agent in `tmux` on an
 1. **Host**: Choose `local` or any configured/auto-detected SSH host.
 2. **Agent**: Choose from coding agents installed on that host (built-in agents plus `[[custom_agents]]` with `launch_command`).
 3. **Directory**: Narrow suggested directories live as you type, or type a path ending in `/` (`/` or `~/`) to list local or remote subfolders dynamically.
-4. **Git Options** (for git repos): Create a sibling git worktree (`../<repo>-<branch-slug>`) on a new branch, create a new branch in place, or use the current checkout as-is. `atm` warns when the repository is on a protected branch (`main`, `master`, `develop`, `dev`, `staging`, `trunk`).
-5. **Tmux Placement**: Create a new detached `tmux` session (editable session name) or add a new window to an existing session.
+4. **Session** (when recent conversations exist for the agent and directory): Start a new blank conversation or resume a recent session. Press `f` or `Tab` to toggle **Fork** mode where supported (`Claude`, `Codex`, `Antigravity`).
+5. **Git Options** (for git repos): Create a sibling git worktree (`../<repo>-<branch-slug>`) on a new branch, create a new branch in place, or use the current checkout as-is. `atm` warns when the repository is on a protected branch (`main`, `master`, `develop`, `dev`, `staging`, `trunk`).
+6. **Tmux Placement**: Create a new detached `tmux` session (editable session name) or add a new window to an existing session.
 
 Newly created detached sessions receive `@atm_launched=1`, match `atm`'s preview dimensions while detached, and clear the manual size override automatically when a `tmux` client attaches.
 

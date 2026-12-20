@@ -9,6 +9,94 @@ use crate::transport::probe_script::{generate_sentinel, shell_quote};
 use crate::transport::HostTransport;
 
 const PROTECTED_BRANCHES: &[&str] = &["main", "master", "develop", "dev", "staging", "trunk"];
+const RECENT_SESSIONS_PROBE_PY: &str = include_str!("agents/probes/recent_sessions.py");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumableSession {
+    pub session_id: String,
+    pub title: String,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SessionStartMode {
+    #[default]
+    New,
+    Resume {
+        session_id: String,
+    },
+    Fork {
+        session_id: String,
+    },
+}
+
+pub fn agent_supports_resume(agent: &AgentKind) -> bool {
+    matches!(
+        agent,
+        AgentKind::Claude
+            | AgentKind::Codex
+            | AgentKind::OpenCode
+            | AgentKind::Pi
+            | AgentKind::Hermes
+            | AgentKind::Agy
+    )
+}
+
+pub fn agent_supports_fork(agent: &AgentKind) -> bool {
+    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Agy)
+}
+
+/// Builds the full shell launch command for `agent` combining `base_cmd` with
+/// any requested session resume or fork flags.
+pub fn build_agent_launch_command(
+    agent: &AgentKind,
+    base_cmd: &str,
+    mode: &SessionStartMode,
+) -> Result<String> {
+    let cmd = base_cmd.trim();
+    if cmd.is_empty() || cmd.chars().any(char::is_control) {
+        bail!("launch command is invalid");
+    }
+    match mode {
+        SessionStartMode::New => Ok(cmd.to_string()),
+        SessionStartMode::Resume { session_id } => {
+            let sid = validate_session_id(session_id)?;
+            let q = shell_quote(sid);
+            match agent {
+                AgentKind::Claude => Ok(format!("{cmd} --resume {q}")),
+                AgentKind::Codex => Ok(format!("{cmd} resume {q}")),
+                AgentKind::OpenCode => Ok(format!("{cmd} -s {q}")),
+                AgentKind::Pi => Ok(format!("{cmd} --session {q}")),
+                AgentKind::Hermes => Ok(format!("{cmd} --resume {q}")),
+                AgentKind::Agy => Ok(format!("{cmd} --resume {q}")),
+                AgentKind::Custom(name) => {
+                    bail!("agent '{name}' does not support session resume")
+                }
+            }
+        }
+        SessionStartMode::Fork { session_id } => {
+            let sid = validate_session_id(session_id)?;
+            let q = shell_quote(sid);
+            match agent {
+                AgentKind::Claude => Ok(format!("{cmd} --resume {q} --fork-session")),
+                AgentKind::Codex => Ok(format!("{cmd} fork {q}")),
+                AgentKind::Agy => Ok(format!("{cmd} --fork {q}")),
+                other => bail!("agent '{other}' does not support session forking"),
+            }
+        }
+    }
+}
+
+fn validate_session_id(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("session ID must not be empty");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("session ID contains invalid control characters");
+    }
+    Ok(trimmed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledAgent {
@@ -46,6 +134,7 @@ pub struct DirGitInfo {
     pub is_protected_branch: bool,
     pub is_dirty: bool,
     pub existing_sessions: Vec<String>,
+    pub recent_sessions: Vec<ResumableSession>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +164,7 @@ pub struct LaunchRequest {
     pub repo_root: Option<String>,
     pub git_action: GitLaunchAction,
     pub tmux_placement: TmuxPlacement,
+    pub session_mode: SessionStartMode,
     /// Optional initial `(cols, rows)` for newly created detached tmux sessions so TUI
     /// agents render cleanly for `atm`'s preview pane width instead of inheriting a
     /// wider attached client or falling back to 80x24.
@@ -561,10 +651,34 @@ pub fn build_dir_inspect_script(
     tmux_bin: Option<&str>,
     tmux_socket: Option<&str>,
 ) -> String {
+    build_dir_inspect_script_for_agent(sentinel, raw_dir, None, tmux_bin, tmux_socket)
+}
+
+pub fn build_dir_inspect_script_for_agent(
+    sentinel: &str,
+    raw_dir: &str,
+    agent: Option<&AgentKind>,
+    tmux_bin: Option<&str>,
+    tmux_socket: Option<&str>,
+) -> String {
     let quoted_sentinel = shell_quote(sentinel);
     let quoted_raw = shell_quote(raw_dir.trim());
     let tmux_fn = tmux_helper_fn(tmux_bin, tmux_socket);
     let preamble = login_path_preamble();
+
+    let recent_sessions_block = match agent.filter(|a| agent_supports_resume(a)) {
+        Some(kind) => {
+            let q_agent = shell_quote(kind.as_str());
+            format!(
+                "if command -v python3 >/dev/null 2>&1; then\n\
+  python3 - {q_agent} \"$ABS_DIR\" <<'__ATM_RECENT_PY__' 2>/dev/null || true\n\
+{RECENT_SESSIONS_PROBE_PY}\n\
+__ATM_RECENT_PY__\n\
+fi\n"
+            )
+        }
+        None => String::new(),
+    };
 
     format!(
         r#"S={quoted_sentinel}
@@ -611,7 +725,7 @@ fi
 run_tmux list-sessions -F '#{{session_name}}' 2>/dev/null | while IFS= read -r _s; do
   [ -n "$_s" ] && printf 'SESSION\t%s\n' "$_s"
 done
-printf '%s END\n' "$S"
+{recent_sessions_block}printf '%s END\n' "$S"
 "#
     )
 }
@@ -630,6 +744,7 @@ pub fn parse_dir_inspect_output(sentinel: &str, stdout: &str) -> Result<DirGitIn
     let mut current_branch = None;
     let mut is_dirty = false;
     let mut existing_sessions = Vec::new();
+    let mut recent_sessions = Vec::new();
 
     for line in stdout.lines() {
         if line == begin {
@@ -661,6 +776,31 @@ pub fn parse_dir_inspect_output(sentinel: &str, stdout: &str) -> Result<DirGitIn
             "SESSION" if !val.is_empty() && !existing_sessions.iter().any(|s| s == val) => {
                 existing_sessions.push(val.to_string());
             }
+            "RECENT_SESSION" => {
+                let mut parts = val.splitn(3, '\t');
+                if let Some(sid) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+                    let updated_at = parts
+                        .next()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .filter(|&ts| ts > 0);
+                    let title = parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(sid)
+                        .to_string();
+                    if !recent_sessions
+                        .iter()
+                        .any(|r: &ResumableSession| r.session_id == sid)
+                    {
+                        recent_sessions.push(ResumableSession {
+                            session_id: sid.to_string(),
+                            title,
+                            updated_at,
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -685,6 +825,7 @@ pub fn parse_dir_inspect_output(sentinel: &str, stdout: &str) -> Result<DirGitIn
         is_protected_branch: protected,
         is_dirty,
         existing_sessions,
+        recent_sessions,
     })
 }
 
@@ -745,10 +886,9 @@ pub fn build_launch_script(
 
     // Launch the agent inside a login shell so user PATH/env loads properly, and drop into an
     // interactive shell when the agent exits so startup errors or final output remain visible.
-    let inner_cmd = format!(
-        "{}; exec \"${{SHELL:-/bin/sh}}\" -i",
-        req.launch_command.trim()
-    );
+    let effective_cmd =
+        build_agent_launch_command(&req.agent, &req.launch_command, &req.session_mode)?;
+    let inner_cmd = format!("{effective_cmd}; exec \"${{SHELL:-/bin/sh}}\" -i");
     let q_inner_cmd = shell_quote(&inner_cmd);
 
     let (init_cols, init_rows) = req
@@ -1013,10 +1153,19 @@ pub async fn inspect_dir_for_launch(
     transport: &dyn HostTransport,
     raw_dir: &str,
 ) -> Result<DirGitInfo> {
+    inspect_dir_for_launch_for_agent(transport, raw_dir, None).await
+}
+
+pub async fn inspect_dir_for_launch_for_agent(
+    transport: &dyn HostTransport,
+    raw_dir: &str,
+    agent: Option<&AgentKind>,
+) -> Result<DirGitInfo> {
     let sentinel = generate_sentinel();
-    let script = build_dir_inspect_script(
+    let script = build_dir_inspect_script_for_agent(
         &sentinel,
         raw_dir,
+        agent,
         transport.tmux_bin(),
         transport.tmux_socket(),
     );

@@ -38,9 +38,9 @@ use crate::actions::{
 use crate::config::{log_path, session_meta_path, Config, CustomAgentConfig};
 use crate::git_diff::{fetch_git_diff, DiffLayout, GitDiffReport};
 use crate::launch::{
-    execute_launch, inspect_dir_for_launch, inspect_host_for_launch, list_subdirs_for_launch,
-    resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo, DirListing, HostLaunchInfo,
-    LaunchRequest, LaunchResult,
+    execute_launch, inspect_dir_for_launch_for_agent, inspect_host_for_launch,
+    list_subdirs_for_launch, resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo,
+    DirListing, HostLaunchInfo, LaunchRequest, LaunchResult,
 };
 use crate::model::{PaneKey, TrackedPane};
 use crate::state::{Notifier, SessionMetaStore, TerminalAlert};
@@ -1458,7 +1458,19 @@ fn handle_command(
                     raw_dir,
                     generation,
                 } => {
-                    spawn_inspect_dir(host, raw_dir, generation, supervisor, launch_tx.clone());
+                    let selected_agent = app
+                        .launch_modal
+                        .as_ref()
+                        .and_then(|m| m.selected_agent())
+                        .map(|a| a.kind.clone());
+                    spawn_inspect_dir(
+                        host,
+                        raw_dir,
+                        selected_agent,
+                        generation,
+                        supervisor,
+                        launch_tx.clone(),
+                    );
                 }
                 LaunchTransition::Execute {
                     mut req,
@@ -1579,6 +1591,7 @@ fn maybe_sync_detached_launched_pane(
 fn spawn_inspect_dir(
     host: String,
     raw_dir: String,
+    agent: Option<crate::model::AgentKind>,
     generation: u64,
     supervisor: &SupervisorHandle,
     tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
@@ -1591,7 +1604,7 @@ fn spawn_inspect_dir(
         return;
     };
     tokio::spawn(async move {
-        let result = inspect_dir_for_launch(transport.as_ref(), &raw_dir)
+        let result = inspect_dir_for_launch_for_agent(transport.as_ref(), &raw_dir, agent.as_ref())
             .await
             .map_err(|err| err.to_string());
         let _ = tx.send(LaunchAsyncOutcome::DirInspected { generation, result });

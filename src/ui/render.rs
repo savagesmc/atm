@@ -2338,7 +2338,7 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
     let step_idx = match modal.step {
         LaunchStep::Host | LaunchStep::InspectingHost => 1,
         LaunchStep::Agent => 2,
-        LaunchStep::Directory | LaunchStep::InspectingDir => 3,
+        LaunchStep::Directory | LaunchStep::InspectingDir | LaunchStep::SessionMode => 3,
         LaunchStep::GitOptions | LaunchStep::BranchName => 4,
         LaunchStep::TmuxTarget | LaunchStep::Launching => 5,
     };
@@ -2550,6 +2550,77 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                 format!("Checking directory and git state: {}...", modal.dir_input),
                 Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
             )));
+        }
+        LaunchStep::SessionMode => {
+            let can_fork = modal.selected_agent_supports_fork();
+            let mode_badge = if modal.session_idx == 0 {
+                "NEW"
+            } else if modal.fork_selected_session && can_fork {
+                "FORK"
+            } else {
+                "RESUME"
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "Start new conversation or resume a recent session ",
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{mode_badge}]"),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            if can_fork {
+                lines.push(Line::from(Span::styled(
+                    "Press [f] or [Tab] on a recent session to toggle Resume vs Fork.",
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            lines.push(Line::from(""));
+
+            let new_sel = modal.session_idx == 0;
+            let new_marker = if new_sel { "▸ " } else { "  " };
+            let new_style = if new_sel {
+                Style::default()
+                    .bg(theme.selected_bg)
+                    .fg(theme.done)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{new_marker}Start new blank conversation"),
+                new_style,
+            )));
+
+            if let Some(info) = &modal.dir_info {
+                let max_show = inner.height.saturating_sub(lines.len() as u16 + 3) as usize;
+                let max_show = max_show.max(1);
+                let action_word = if modal.fork_selected_session && can_fork {
+                    "Fork"
+                } else {
+                    "Resume"
+                };
+                for (i, ses) in info.recent_sessions.iter().take(max_show).enumerate() {
+                    let row_idx = i + 1;
+                    let selected = modal.session_idx == row_idx;
+                    let marker = if selected { "▸ " } else { "  " };
+                    let short_id: String = ses.session_id.chars().take(12).collect();
+                    let label = format!("{marker}{action_word}: {} ({short_id})", ses.title);
+                    let fitted = truncate_to_width(&label, inner.width as usize);
+                    let style = if selected {
+                        Style::default()
+                            .bg(theme.selected_bg)
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    lines.push(Line::from(Span::styled(fitted, style)));
+                }
+            }
         }
         LaunchStep::GitOptions => {
             if let Some(info) = &modal.dir_info {
