@@ -37,6 +37,7 @@ use crate::actions::{
 };
 use crate::config::{log_path, session_meta_path, Config, CustomAgentConfig};
 use crate::git_diff::{fetch_git_diff, DiffLayout, GitDiffReport};
+use crate::github::{fetch_github_issues, GithubIssue};
 use crate::launch::{
     execute_launch, inspect_dir_for_launch_for_agent, inspect_host_for_launch,
     list_subdirs_for_launch, resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo,
@@ -89,6 +90,10 @@ enum LaunchAsyncOutcome {
     DirInspected {
         generation: u64,
         result: Result<DirGitInfo, String>,
+    },
+    GithubIssuesLoaded {
+        generation: u64,
+        issues: Vec<GithubIssue>,
     },
     Launched {
         generation: u64,
@@ -471,6 +476,13 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         LaunchAsyncOutcome::DirInspected { generation, result } => {
                             if let Some(modal) = app.launch_modal.as_mut() {
                                 modal.apply_dir_info(generation, result);
+                                maybe_spawn_github_issues(modal, &supervisor, &launch_tx);
+                                needs_redraw = true;
+                            }
+                        }
+                        LaunchAsyncOutcome::GithubIssuesLoaded { generation, issues } => {
+                            if let Some(modal) = app.launch_modal.as_mut() {
+                                modal.apply_github_issues(generation, issues);
                                 needs_redraw = true;
                             }
                         }
@@ -1503,6 +1515,30 @@ fn maybe_spawn_dir_listing(
             .await
             .map_err(|err| err.to_string());
         let _ = tx.send(LaunchAsyncOutcome::DirListed { generation, result });
+    });
+}
+
+fn maybe_spawn_github_issues(
+    modal: &mut crate::ui::launch_modal::LaunchModalState,
+    supervisor: &SupervisorHandle,
+    tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some((host, repo_dir, generation)) = modal.take_needed_github_issues() else {
+        return;
+    };
+    let Some(transport) = supervisor.transport_for(&host) else {
+        modal.github_issues_loading = false;
+        return;
+    };
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let issues = tokio::time::timeout(
+            Duration::from_secs(8),
+            fetch_github_issues(transport.as_ref(), &repo_dir, 20),
+        )
+        .await
+        .unwrap_or_default();
+        let _ = tx.send(LaunchAsyncOutcome::GithubIssuesLoaded { generation, issues });
     });
 }
 

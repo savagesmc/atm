@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::github::{issue_to_branch_name, GithubIssue};
 use crate::launch::{
     agent_supports_fork, agent_supports_resume, branch_to_slug, compute_sibling_worktree_path,
     sanitize_tmux_session_name, unique_session_name, validate_branch_name, DirGitInfo, DirListing,
@@ -135,6 +136,11 @@ pub struct LaunchModalState {
     pub git_idx: usize,
     pub branch_input: String,
     pub branch_prefix_idx: usize,
+    pub github_issues: Vec<GithubIssue>,
+    pub github_issues_loading: bool,
+    pub github_issues_fetched_for: Option<String>,
+    pub github_issues_generation: u64,
+    pub selected_issue_idx: Option<usize>,
     pub tmux_options: Vec<TmuxChoice>,
     pub tmux_idx: usize,
     pub error: Option<String>,
@@ -163,6 +169,11 @@ impl LaunchModalState {
             git_idx: 0,
             branch_input: "feat/".to_string(),
             branch_prefix_idx: 0,
+            github_issues: Vec::new(),
+            github_issues_loading: false,
+            github_issues_fetched_for: None,
+            github_issues_generation: 0,
+            selected_issue_idx: None,
             tmux_options: Vec::new(),
             tmux_idx: 0,
             error: None,
@@ -406,6 +417,42 @@ impl LaunchModalState {
         self.dir_listing_inflight.as_deref() == Some(parent_key.as_str())
     }
 
+    /// Returns `(host, repo_dir, generation)` if open GitHub issues should be fetched
+    /// asynchronously for the inspected git repository.
+    pub fn take_needed_github_issues(&mut self) -> Option<(String, String, u64)> {
+        let info = self.dir_info.as_ref()?;
+        if !info.is_git_repo || self.github_issues_loading {
+            return None;
+        }
+        let repo_dir = info
+            .repo_root
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&info.abs_path);
+        if self.github_issues_fetched_for.as_deref() == Some(repo_dir) {
+            return None;
+        }
+        let host = self.selected_host()?.to_string();
+        self.github_issues_loading = true;
+        self.github_issues_fetched_for = Some(repo_dir.to_string());
+        self.github_issues_generation = self.github_issues_generation.wrapping_add(1);
+        Some((host, repo_dir.to_string(), self.github_issues_generation))
+    }
+
+    pub fn apply_github_issues(&mut self, generation: u64, issues: Vec<GithubIssue>) {
+        if generation != self.github_issues_generation {
+            return;
+        }
+        self.github_issues_loading = false;
+        self.github_issues = issues;
+        self.selected_issue_idx = None;
+    }
+
+    pub fn selected_github_issue(&self) -> Option<&GithubIssue> {
+        self.selected_issue_idx
+            .and_then(|idx| self.github_issues.get(idx))
+    }
+
     pub fn preview_worktree_path(&self) -> Option<String> {
         if self.selected_git_choice() != Some(GitChoice::CreateWorktree) {
             return None;
@@ -474,6 +521,14 @@ impl LaunchModalState {
                     self.git_idx - 1
                 };
             }
+            LaunchStep::BranchName if !self.github_issues.is_empty() => {
+                let len = self.github_issues.len();
+                let next = match self.selected_issue_idx {
+                    None | Some(0) => len - 1,
+                    Some(i) => i.min(len - 1).saturating_sub(1),
+                };
+                self.select_github_issue(next);
+            }
             LaunchStep::TmuxTarget if !self.tmux_options.is_empty() => {
                 self.tmux_idx = if self.tmux_idx == 0 {
                     self.tmux_options.len() - 1
@@ -521,6 +576,14 @@ impl LaunchModalState {
             LaunchStep::GitOptions if !self.git_options.is_empty() => {
                 self.git_idx = (self.git_idx + 1) % self.git_options.len();
             }
+            LaunchStep::BranchName if !self.github_issues.is_empty() => {
+                let len = self.github_issues.len();
+                let next = match self.selected_issue_idx {
+                    None => 0,
+                    Some(i) => (i + 1) % len,
+                };
+                self.select_github_issue(next);
+            }
             LaunchStep::TmuxTarget if !self.tmux_options.is_empty() => {
                 self.tmux_idx = (self.tmux_idx + 1) % self.tmux_options.len();
             }
@@ -541,6 +604,7 @@ impl LaunchModalState {
             LaunchStep::BranchName => {
                 if !ch.is_whitespace() {
                     self.branch_input.push(ch);
+                    self.selected_issue_idx = None;
                 }
             }
             LaunchStep::Host | LaunchStep::Agent | LaunchStep::GitOptions => match ch {
@@ -602,6 +666,7 @@ impl LaunchModalState {
                         self.branch_input.push(ch);
                     }
                 }
+                self.selected_issue_idx = None;
             }
             LaunchStep::TmuxTarget => {
                 if let Some(TmuxChoice::NewSession { session_name }) =
@@ -670,6 +735,7 @@ impl LaunchModalState {
             }
             LaunchStep::BranchName => {
                 self.branch_input.pop();
+                self.selected_issue_idx = None;
             }
             LaunchStep::TmuxTarget => {
                 if let Some(TmuxChoice::NewSession { session_name }) =
@@ -695,6 +761,7 @@ impl LaunchModalState {
             }
             LaunchStep::BranchName => {
                 self.branch_input.clear();
+                self.selected_issue_idx = None;
             }
             LaunchStep::TmuxTarget => {
                 if let Some(TmuxChoice::NewSession { session_name }) =
@@ -716,6 +783,7 @@ impl LaunchModalState {
             }
             LaunchStep::BranchName => {
                 delete_last_identifier_segment(&mut self.branch_input);
+                self.selected_issue_idx = None;
             }
             LaunchStep::TmuxTarget => {
                 if let Some(TmuxChoice::NewSession { session_name }) =
@@ -927,6 +995,10 @@ impl LaunchModalState {
                 self.dir_info = Some(info);
                 self.session_idx = 0;
                 self.fork_selected_session = false;
+                self.github_issues.clear();
+                self.github_issues_loading = false;
+                self.github_issues_fetched_for = None;
+                self.selected_issue_idx = None;
                 self.error = None;
 
                 if is_git {
@@ -972,6 +1044,19 @@ impl LaunchModalState {
         }
         self.error = Some(err);
         self.step = LaunchStep::TmuxTarget;
+    }
+
+    fn select_github_issue(&mut self, idx: usize) {
+        if let Some(issue) = self.github_issues.get(idx) {
+            self.selected_issue_idx = Some(idx);
+            self.branch_input = issue_to_branch_name(issue);
+            if let Some(pos) = BRANCH_PREFIXES
+                .iter()
+                .position(|p| !p.is_empty() && self.branch_input.starts_with(p))
+            {
+                self.branch_prefix_idx = pos;
+            }
+        }
     }
 
     fn sync_dir_selection_after_edit(&mut self) {
