@@ -274,11 +274,7 @@ fn is_chrome_or_prompt_line(line: &str) -> bool {
         }
     }
 
-    if (lower.contains("ctx ") || lower.contains("tokens")) && lower.contains('%') {
-        return true;
-    }
-
-    false
+    (lower.contains("ctx ") || lower.contains("tokens")) && lower.contains('%')
 }
 
 fn cap_summary(s: &str) -> String {
