@@ -16,7 +16,10 @@ use crate::model::{
     WaitKind,
 };
 use crate::supervisor::HostInfo;
-use crate::ui::app::{AppState, DragState, FilterMode, InputMode, SoftWrapKind, TextPos};
+use crate::ui::app::{
+    AppState, DragState, FilterMode, FocusedPane, InputMode, PreviewSelection, SelectionMode,
+    SoftWrapKind,
+};
 use crate::ui::launch_modal::{GitChoice, LaunchStep};
 use crate::ui::table;
 use crate::ui::theme::{adapt_preview_colors, Theme};
@@ -54,44 +57,18 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         );
     }
 
-    let bottom_height = if state.mode == InputMode::Compose {
-        let inner_width = area.width.saturating_sub(2) as usize;
-        let wrapped = wrap_composer_lines(
-            &state.composer_lines,
-            inner_width,
-            state.composer_row,
-            state.composer_col,
-        );
-        let text_rows = wrapped.visual_lines.len().clamp(3, 7) as u16;
-        let attachment_rows = u16::from(!state.composer_attachments.is_empty());
-        let desired_outer = text_rows + attachment_rows + 2;
-        let max_composer_outer = area.height.saturating_sub(2 + 5).max(3);
-        desired_outer.min(max_composer_outer)
-    } else if state.mode == InputMode::QuickAction {
-        4.min(area.height.saturating_sub(5).max(3))
-    } else {
-        1
-    };
-
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
             Constraint::Min(3),
-            Constraint::Length(bottom_height),
+            Constraint::Length(1),
         ])
         .split(area);
 
     render_top_bar(frame, state, chunks[0], &theme);
-    render_main_split(frame, state, chunks[1], &theme);
-
-    match state.mode {
-        InputMode::Compose => render_composer(frame, state, chunks[2], &theme),
-        InputMode::QuickAction => render_quick_action_bar(frame, state, chunks[2], now, &theme),
-        InputMode::Browse | InputMode::Help | InputMode::Launch => {
-            render_bottom_bar(frame, state, chunks[2], now, &theme)
-        }
-    }
+    render_main_split(frame, state, chunks[1], now, &theme);
+    render_bottom_bar(frame, state, chunks[2], now, &theme);
 
     if state.mode == InputMode::Help {
         render_help_modal(frame, area, &theme);
@@ -298,7 +275,13 @@ fn host_pill_spans(host: &HostInfo, theme: &Theme) -> Vec<Span<'static>> {
     }
 }
 
-fn render_main_split(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
+fn render_main_split(
+    frame: &mut Frame,
+    state: &mut AppState,
+    area: Rect,
+    now: Instant,
+    theme: &Theme,
+) {
     let min_left = 18.min(area.width / 2);
     let max_left = area.width.saturating_sub(20).max(min_left);
     let target = ((area.width as u32) * (state.split_percent as u32) / 100) as u16;
@@ -311,11 +294,58 @@ fn render_main_split(frame: &mut Frame, state: &mut AppState, area: Rect, theme:
 
     state.layout.main_area = area;
     state.layout.roster_area = split[0];
-    state.layout.preview_area = split[1];
     state.layout.split_divider_x = split[1].x;
 
     render_roster(frame, state, split[0], theme);
-    render_preview(frame, state, split[1], theme);
+
+    let work_area = split[1];
+    match state.mode {
+        InputMode::Compose => {
+            let inner_width = work_area.width.saturating_sub(2) as usize;
+            let wrapped = wrap_composer_lines(
+                &state.composer_lines,
+                inner_width,
+                state.composer_row,
+                state.composer_col,
+            );
+            let text_rows = wrapped.visual_lines.len().clamp(3, 7) as u16;
+            let attachment_rows = u16::from(!state.composer_attachments.is_empty());
+            let desired_outer = text_rows + attachment_rows + 2;
+            let max_composer_outer = work_area.height.saturating_sub(4).max(3);
+            let composer_h = desired_outer.min(max_composer_outer);
+
+            let right_split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(composer_h)])
+                .split(work_area);
+
+            state.layout.preview_area = right_split[0];
+            state.layout.composer_area = Some(right_split[1]);
+
+            render_preview(frame, state, right_split[0], theme);
+            render_composer(frame, state, right_split[1], theme);
+        }
+        InputMode::QuickAction => {
+            let desired_h = if work_area.width >= 96 { 4 } else { 5 };
+            let qa_h = desired_h.min(work_area.height.saturating_sub(4).max(3));
+
+            let right_split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(qa_h)])
+                .split(work_area);
+
+            state.layout.preview_area = right_split[0];
+            state.layout.composer_area = Some(right_split[1]);
+
+            render_preview(frame, state, right_split[0], theme);
+            render_quick_action_bar(frame, state, right_split[1], now, theme);
+        }
+        _ => {
+            state.layout.preview_area = work_area;
+            state.layout.composer_area = None;
+            render_preview(frame, state, work_area, theme);
+        }
+    }
 }
 
 fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
@@ -329,7 +359,7 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
 
     let border_color = if state.drag_state == DragState::ResizingSplit {
         theme.accent
-    } else if state.mode == InputMode::Browse {
+    } else if state.mode == InputMode::Browse && state.focus == FocusedPane::Roster {
         theme.border_focus
     } else {
         theme.border
@@ -750,11 +780,19 @@ fn clean_pane_title(raw: &str, host: &str, agent: &AgentKind) -> Option<String> 
 
 fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
     let selected = state.selected_pane().cloned();
-    let border_color = if state.drag_state == DragState::ResizingSplit {
-        theme.accent
-    } else {
-        theme.border
-    };
+    let border_color =
+        if state.drag_state == DragState::ResizingSplit || state.mode == InputMode::Visual {
+            theme.accent
+        } else if state.focus == FocusedPane::Preview
+            && matches!(
+                state.mode,
+                InputMode::Browse | InputMode::Compose | InputMode::QuickAction
+            )
+        {
+            theme.border_focus
+        } else {
+            theme.border
+        };
 
     let Some(pane) = selected else {
         let mut block = Block::default()
@@ -840,19 +878,35 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         block = block.style(Style::default().bg(theme.preview_bg));
     }
 
+    let visual_mode = state.visual_mode();
     let has_selection = state.preview_selection.is_some_and(|s| s.is_non_empty());
+    let has_draft = state.mode != InputMode::Compose && state.has_draft_for_selected();
     let is_scrolled = state.preview_scroll.is_some();
-    let sel_badge = " [SELECTED - y to copy / Esc clear] ";
-    let scroll_badge = " [SCROLLED - press G / scroll down] ";
+    let sel_badge = match visual_mode {
+        Some(mode) => format!(
+            " [{} - arrows/hjkl move, y yank, Esc cancel] ",
+            mode.badge()
+        ),
+        None => " [SELECTED - y to copy / Esc clear] ".to_string(),
+    };
+    let scroll_badge = if has_draft {
+        " [DRAFT: i | SCROLLED: G] "
+    } else {
+        " [SCROLLED - press G / scroll down] "
+    };
 
     if has_selection
         && is_scrolled
         && (area.width.saturating_sub(2) as usize) < sel_badge.len() + scroll_badge.len()
     {
+        let short_sel = match visual_mode {
+            Some(mode) => format!(" [{}: y/Esc ", mode.badge()),
+            None => " [SELECTED: y/Esc ".to_string(),
+        };
         block = block.title_bottom(
             Line::from(vec![
                 Span::styled(
-                    " [SELECTED: y/Esc ",
+                    short_sel,
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -876,7 +930,14 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
                 .alignment(Alignment::Left),
             );
         } else if let Some(tokens) = pane.tokens.as_ref() {
-            let right_reserved = if is_scrolled { scroll_badge.len() } else { 0 };
+            let draft_badge = " [DRAFT - i resume] ";
+            let right_reserved = if is_scrolled {
+                scroll_badge.len()
+            } else if has_draft {
+                draft_badge.len()
+            } else {
+                0
+            };
             let avail_bottom =
                 (area.width.saturating_sub(2) as usize).saturating_sub(right_reserved);
             if let Some(token_line) = build_preview_token_footer(tokens, avail_bottom, theme) {
@@ -889,6 +950,16 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
                 Line::from(Span::styled(
                     scroll_badge,
                     Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Right),
+            );
+        } else if has_draft {
+            block = block.title_bottom(
+                Line::from(Span::styled(
+                    " [DRAFT - i resume] ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .alignment(Alignment::Right),
             );
@@ -945,11 +1016,14 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
 
     if let Some(sel) = state.preview_selection {
         if sel.is_non_empty() {
-            let (start, end) = sel.normalized_range();
             let sel_style = Style::default()
                 .bg(theme.preview_sel_bg)
                 .fg(theme.preview_sel_fg);
-            apply_selection_highlight(&mut preview_text, start, end, sel_style);
+            let cursor_style = Style::default()
+                .bg(theme.accent)
+                .fg(theme.badge_fg)
+                .add_modifier(Modifier::BOLD);
+            apply_selection_highlight(&mut preview_text, sel, sel_style, cursor_style);
         }
     }
 
@@ -964,7 +1038,52 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
 
 fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant, theme: &Theme) {
     let bg = Style::default().bg(theme.header_bg).fg(theme.muted);
-    let hints = " j/k nav  Tab next  N/+ new  a act  i prompt  [/] split  w wrap  m mouse  c copy  f filter  s sort  t theme  ? help  q quit";
+    let (badge_label, badge_bg, hints) = match state.mode {
+        InputMode::Compose => (
+            " INSERT ",
+            theme.accent,
+            " Enter send  Alt+Enter newline  Ctrl+V paste/img  Esc navigate (keeps draft)  Ctrl+C discard",
+        ),
+        InputMode::QuickAction => (
+            " ACTION ",
+            theme.accent,
+            " Arrows/Tab/Space navigate  y/n/1-9/Enter confirm  e Esc  c Ctrl+C  Esc close",
+        ),
+        InputMode::Visual => {
+            let mode = state.visual_mode().unwrap_or(SelectionMode::Char);
+            let label = match mode {
+                SelectionMode::Char => " VISUAL ",
+                SelectionMode::Line => " V-LINE ",
+                SelectionMode::Block => " V-BLOCK ",
+            };
+            (
+                label,
+                theme.accent,
+                " hjkl/Arrows select  w/b word  0/$ line  Ctrl+u/d/b/f page  v/V/Ctrl+V mode  y yank  Esc cancel",
+            )
+        }
+        InputMode::Browse if state.focus == FocusedPane::Preview => (
+            " NORMAL ",
+            theme.border_focus,
+            " h agents  j/k scroll  Ctrl+b/f page  Ctrl+u/d half  gg/G top/bot  i insert  v/V/Ctrl+V select  a act  ? help  q quit",
+        ),
+        _ => (
+            " AGENTS ",
+            theme.muted,
+            " h/l pane  j/k nav  Tab next  N new  a act  i insert  [/] split  w wrap  f filter  s sort  t theme  ? help  q quit",
+        ),
+    };
+
+    let left_line = Line::from(vec![
+        Span::styled(
+            badge_label,
+            Style::default()
+                .bg(badge_bg)
+                .fg(theme.badge_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(hints, bg),
+    ]);
 
     if let Some((toast_msg, is_error)) = state.active_toast(now) {
         let toast_display = format!(" {toast_msg} ");
@@ -974,7 +1093,7 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             .constraints([Constraint::Min(0), Constraint::Length(toast_width)])
             .split(area);
 
-        frame.render_widget(Paragraph::new(hints).style(bg), chunks[0]);
+        frame.render_widget(Paragraph::new(left_line).style(bg), chunks[0]);
         let toast_style = if is_error {
             Style::default()
                 .bg(theme.err)
@@ -993,7 +1112,7 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             chunks[1],
         );
     } else {
-        frame.render_widget(Paragraph::new(hints).style(bg), area);
+        frame.render_widget(Paragraph::new(left_line).style(bg), area);
     }
 }
 
@@ -1003,13 +1122,30 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect, theme: &Them
         .map(|p| format!("{}:{} ({})", p.key.host, p.key.pane_id, p.agent))
         .unwrap_or_else(|| "none".to_string());
 
-    let title = if state.composer_attachments.is_empty() {
-        format!(" Send prompt to {target_label} - Enter send, Alt+Enter nl, Ctrl+V paste/img, Esc ")
+    let full_title = if state.composer_attachments.is_empty() {
+        format!(
+            " Send prompt to {target_label} - Enter send, Alt+Enter nl, Ctrl+V paste/img, Esc nav "
+        )
     } else {
-        format!(" Send prompt to {target_label} - Enter send, Ctrl+V img, Ctrl+X drop img, Esc ")
+        format!(
+            " Send prompt to {target_label} - Enter send, Ctrl+V img, Ctrl+X drop img, Esc nav "
+        )
+    };
+    let max_title_width = area.width.saturating_sub(2) as usize;
+    let title = if full_title.width() <= max_title_width {
+        full_title
+    } else {
+        let compact = format!(" Send prompt to {target_label} - Enter/Esc ");
+        if compact.width() <= max_title_width {
+            compact
+        } else if max_title_width > 1 {
+            format!("{} ", truncate_to_width(&compact, max_title_width - 1))
+        } else {
+            compact
+        }
     };
 
-    let block = Block::default()
+    let mut block = Block::default()
         .title(Span::styled(
             title,
             Style::default()
@@ -1018,6 +1154,18 @@ fn render_composer(frame: &mut Frame, state: &AppState, area: Rect, theme: &Them
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.accent));
+
+    if !state.composer_attachments.is_empty() {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                " Ctrl+X drop img ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1148,36 +1296,69 @@ fn render_quick_action_bar(
         );
     }
 
-    let lines = vec![
-        Line::from(vec![
-            key_span(" [Arrows / Tab / Shift+Tab / Space / Backspace]", theme),
-            Span::styled(
-                " Navigate & toggle (stays open)   ",
-                Style::default().fg(theme.text),
-            ),
-            key_span("[Enter]", theme),
-            Span::styled(
-                " Confirm",
-                Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            key_span(" [y]", theme),
-            Span::styled(" Yes   ", Style::default().fg(theme.text)),
-            key_span("[n]", theme),
-            Span::styled(" No   ", Style::default().fg(theme.text)),
-            key_span("[1-9]", theme),
-            Span::styled(" Choice   ", Style::default().fg(theme.text)),
-            key_span("[e]", theme),
-            Span::styled(" Send Esc   ", Style::default().fg(theme.text)),
-            key_span("[c]", theme),
-            Span::styled(" Ctrl+C   ", Style::default().fg(theme.err)),
-            key_span("[Esc / q]", theme),
-            Span::styled(" Close", Style::default().fg(theme.muted)),
-        ]),
-    ];
+    let lines = if area.width >= 96 {
+        vec![
+            Line::from(vec![
+                key_span(" [Arrows / Tab / Shift+Tab / Space / Backspace]", theme),
+                Span::styled(
+                    " Navigate & toggle (stays open)   ",
+                    Style::default().fg(theme.text),
+                ),
+                key_span("[Enter]", theme),
+                Span::styled(
+                    " Confirm",
+                    Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                key_span(" [y]", theme),
+                Span::styled(" Yes   ", Style::default().fg(theme.text)),
+                key_span("[n]", theme),
+                Span::styled(" No   ", Style::default().fg(theme.text)),
+                key_span("[1-9]", theme),
+                Span::styled(" Choice   ", Style::default().fg(theme.text)),
+                key_span("[e]", theme),
+                Span::styled(" Send Esc   ", Style::default().fg(theme.text)),
+                key_span("[c]", theme),
+                Span::styled(" Ctrl+C   ", Style::default().fg(theme.err)),
+                key_span("[Esc / q]", theme),
+                Span::styled(" Close", Style::default().fg(theme.muted)),
+            ]),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                key_span(" [Arrows/Tab/Space/BS]", theme),
+                Span::styled(
+                    " Navigate & toggle (stays open)",
+                    Style::default().fg(theme.text),
+                ),
+            ]),
+            Line::from(vec![
+                key_span(" [Enter]", theme),
+                Span::styled(
+                    " Confirm  ",
+                    Style::default().fg(theme.done).add_modifier(Modifier::BOLD),
+                ),
+                key_span("[y]", theme),
+                Span::styled(" Yes ", Style::default().fg(theme.text)),
+                key_span("[n]", theme),
+                Span::styled(" No ", Style::default().fg(theme.text)),
+                key_span("[1-9]", theme),
+                Span::styled(" Pick ", Style::default().fg(theme.text)),
+                key_span("[e]", theme),
+                Span::styled(" Esc ", Style::default().fg(theme.text)),
+                key_span("[c]", theme),
+                Span::styled(" ^C ", Style::default().fg(theme.err)),
+                key_span("[Esc/q]", theme),
+                Span::styled(" Close", Style::default().fg(theme.muted)),
+            ]),
+        ]
+    };
 
-    let paragraph = Paragraph::new(lines).block(block);
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
     frame.render_widget(paragraph, area);
 }
 
@@ -1202,17 +1383,21 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
         )),
         help_row(
+            "h / l / Enter",
+            "Switch focus between Agents pane and Working pane",
+            theme,
+        ),
+        help_row(
             "j / k / Up / Down",
-            "Move selection (acknowledges DONE pane)",
+            "Select agent (Agents) or scroll history (Working pane)",
             theme,
         ),
         help_row("Tab / n", "Jump to next pane needing attention", theme),
         help_row(
-            "J / K / PgDn / PgUp",
-            "Scroll live preview down / up",
+            "PgDn/Up Ctrl+f/b/d/u",
+            "Page / half-page scroll (gg / G top / bottom)",
             theme,
         ),
-        help_row("G", "Snap live preview back to bottom", theme),
         help_row(
             "f / s / t / w / r",
             "Filter / sort / theme / toggle wrap / refresh",
@@ -1220,34 +1405,24 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         ),
         Line::from(""),
         Line::from(Span::styled(
-            "Mouse & Selection",
+            "Mouse & Visual Selection",
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )),
         help_row(
-            "Click / Wheel",
-            "Select roster pane / scroll preview or roster",
+            "v / V / Ctrl+V + y",
+            "Visual char / line / block select in Working pane & yank",
             theme,
         ),
         help_row(
-            "Drag split / [ ]",
-            "Resize roster and preview split width",
+            "Click / Wheel / Drag",
+            "Focus pane / scroll / drag-copy text / resize split ([ ])",
             theme,
         ),
         help_row(
-            "Drag preview",
-            "Select & auto-copy text (y re-copy, Esc clear)",
-            theme,
-        ),
-        help_row(
-            "m",
-            "Toggle mouse capture on/off (native terminal select)",
-            theme,
-        ),
-        help_row(
-            "Ctrl+V / Cmd+V",
-            "Paste text or attach clipboard/file image (Ctrl+X drop)",
+            "m / Ctrl+V / Cmd+V",
+            "Toggle mouse capture / paste text or image (Ctrl+X drop)",
             theme,
         ),
         Line::from(""),
@@ -3025,31 +3200,80 @@ fn parse_ansi_preview(raw_ansi: &str) -> Text<'static> {
 
 fn apply_selection_highlight(
     text: &mut Text<'static>,
-    start: TextPos,
-    end: TextPos,
+    sel: PreviewSelection,
     sel_style: Style,
+    cursor_style: Style,
 ) {
-    if text.lines.is_empty() || start.line >= text.lines.len() {
+    if text.lines.is_empty() {
         return;
     }
-    let last_line = end.line.min(text.lines.len() - 1);
-    for (line_idx, line) in text
-        .lines
-        .iter_mut()
-        .enumerate()
-        .take(last_line + 1)
-        .skip(start.line)
-    {
-        let (col_start, col_end_inclusive) = if start.line == end.line {
-            (start.col, Some(end.col))
-        } else if line_idx == start.line {
-            (start.col, None)
-        } else if line_idx == end.line {
-            (0, Some(end.col))
-        } else {
-            (0, None)
-        };
-        highlight_line_columns(line, col_start, col_end_inclusive, sel_style);
+
+    match sel.mode {
+        SelectionMode::Char => {
+            let (start, end) = sel.normalized_range();
+            if start.line >= text.lines.len() {
+                return;
+            }
+            let last_line = end.line.min(text.lines.len() - 1);
+            for (line_idx, line) in text
+                .lines
+                .iter_mut()
+                .enumerate()
+                .take(last_line + 1)
+                .skip(start.line)
+            {
+                let (col_start, col_end_inclusive) = if start.line == end.line {
+                    (start.col, Some(end.col))
+                } else if line_idx == start.line {
+                    (start.col, None)
+                } else if line_idx == end.line {
+                    (0, Some(end.col))
+                } else {
+                    (0, None)
+                };
+                highlight_line_columns(line, col_start, col_end_inclusive, sel_style, false);
+            }
+        }
+        SelectionMode::Line => {
+            let start_line = sel.anchor.line.min(sel.cursor.line);
+            if start_line >= text.lines.len() {
+                return;
+            }
+            let last_line = sel
+                .anchor
+                .line
+                .max(sel.cursor.line)
+                .min(text.lines.len() - 1);
+            for line in text.lines.iter_mut().take(last_line + 1).skip(start_line) {
+                highlight_line_columns(line, 0, None, sel_style, true);
+            }
+        }
+        SelectionMode::Block => {
+            let start_line = sel.anchor.line.min(sel.cursor.line);
+            if start_line >= text.lines.len() {
+                return;
+            }
+            let last_line = sel
+                .anchor
+                .line
+                .max(sel.cursor.line)
+                .min(text.lines.len() - 1);
+            let col_start = sel.anchor.col.min(sel.cursor.col);
+            let col_end = sel.anchor.col.max(sel.cursor.col);
+            for line in text.lines.iter_mut().take(last_line + 1).skip(start_line) {
+                highlight_line_columns(line, col_start, Some(col_end), sel_style, true);
+            }
+        }
+    }
+
+    if sel.keyboard && sel.active && sel.cursor.line < text.lines.len() {
+        highlight_line_columns(
+            &mut text.lines[sel.cursor.line],
+            sel.cursor.col,
+            Some(sel.cursor.col),
+            cursor_style,
+            true,
+        );
     }
 }
 
@@ -3058,9 +3282,10 @@ fn highlight_line_columns(
     col_start: usize,
     col_end_inclusive: Option<usize>,
     sel_style: Style,
+    pad_to_end: bool,
 ) {
     let old_spans = std::mem::take(&mut line.spans);
-    let mut new_spans: Vec<Span<'static>> = Vec::with_capacity(old_spans.len() + 2);
+    let mut new_spans: Vec<Span<'static>> = Vec::with_capacity(old_spans.len() + 3);
     let mut cur_col = 0usize;
     let mut last_selected = false;
 
@@ -3100,6 +3325,22 @@ fn highlight_line_columns(
                 orig_style
             };
             new_spans.push(Span::styled(buf, style));
+        }
+    }
+
+    if pad_to_end {
+        let target_end = match col_end_inclusive {
+            Some(end_col) => end_col + 1,
+            None => cur_col.max(col_start + 1),
+        };
+        if cur_col < target_end {
+            if col_start > cur_col {
+                new_spans.push(Span::raw(" ".repeat(col_start - cur_col)));
+                cur_col = col_start;
+            }
+            if target_end > cur_col {
+                new_spans.push(Span::styled(" ".repeat(target_end - cur_col), sel_style));
+            }
         }
     }
 

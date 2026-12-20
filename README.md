@@ -221,24 +221,31 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 
 `Ctrl+h`, `Ctrl+j`, `Ctrl+k`, and `Ctrl+l` remain unbound in every mode. `tmux` and Vim/Neovim pane navigation pass through undisturbed.
 
-### Browse Mode
+### Browse Mode (Agents & Working Panes)
+
+Use `h`/`Left` to focus the **Agents** pane and `l`/`Right` (or `Enter` from Agents) to focus the **Working** pane. The status bar displays the active mode (`AGENTS`, `NORMAL`, `INSERT`, `VISUAL`, `V-LINE`, `V-BLOCK`, `ACTION`).
 
 | Key | Action |
 |-----|--------|
-| `j` / `Down` | Select next pane (acknowledges an unacknowledged `DONE` pane). |
-| `k` / `Up` | Select previous pane (acknowledges an unacknowledged `DONE` pane). |
+| `h` / `Left` | Focus the Agents pane. |
+| `l` / `Right` / `Enter` | Focus the Working pane (`Enter` from Agents). |
+| `j` / `Down` | Select next agent (Agents pane) or scroll history down 1 line (Working pane). |
+| `k` / `Up` | Select previous agent (Agents pane) or scroll history up 1 line (Working pane). |
 | `Tab` / `n` | Jump to next pane needing attention (`WAIT`, `ERR`, or unacknowledged `DONE`). |
-| `J` / `K` | Scroll live preview down or up by 3 lines. |
-| `PageDown` / `PageUp` | Scroll live preview down or up by 12 lines. |
-| `G` | Snap live preview back to the bottom. |
+| `J` / `K` | Scroll live preview down or up by 3 lines from either pane. |
+| `PageDown` / `PageUp` / `Ctrl+f` / `Ctrl+b` | Page preview down or up by viewport height. |
+| `Ctrl+d` / `Ctrl+u` | Scroll preview down or up by half a viewport height. |
+| `gg` / `Home` | Jump preview to the top of captured scrollback (`gg` in Working pane). |
+| `G` / `End` | Snap live preview back to the bottom. |
+| `v` / `V` / `Ctrl+v` | Enter Visual character, line, or column/block selection in the Working pane. |
 | `[` / `]` | Narrow or widen the roster pane by 3% (clamped to 15%-75%). |
 | `m` | Toggle mouse capture on or off (displays `[mouse:off]` in the header when disabled). |
-| `y` | Re-copy the active preview text selection to the clipboard (OSC 52 fallback). |
-| `Esc` | Clear the active preview text selection. |
+| `y` | Copy the active preview text selection to the clipboard (OSC 52 fallback). |
+| `Esc` | Clear active selection, or return focus to Agents when in Working pane. |
 | `N` / `+` | Open the Launch New Agent wizard for local or remote hosts. |
-| `a` | Open the Quick-Action modal for the selected pane. |
-| `i` | Open the Prompt Composer for the selected pane. |
-| `g` | Jump the local `tmux` client to the selected local pane (requires `$TMUX`). |
+| `a` | Open the Quick-Action bar docked at the bottom of the Working pane. |
+| `i` | Enter Insert mode and open the yellow Prompt Composer at the bottom of the Working pane (`Esc` returns to Navigate mode while keeping the draft; `Ctrl+c` discards it). |
+| `g` | Jump the local `tmux` client to the selected local pane from Agents (requires `$TMUX`). |
 | `c` | Copy a pane locator command to the clipboard (OSC 52 fallback). |
 | `f` | Cycle filter: `All`, `Attention`, and each monitored host. |
 | `s` | Toggle sort order between `Urgency` and `Host/Session`. |
@@ -247,6 +254,20 @@ With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux
 | `r` | Force an immediate refresh across all hosts. |
 | `?` | Toggle the Help modal. |
 | `q` / `Ctrl+c` | Quit `atm`. |
+
+### Visual Selection Mode (`v`, `V`, `Ctrl+v`)
+
+Press `v` (characterwise), `V` (linewise), or `Ctrl+v` (column/block) in the Working pane to select text with the keyboard:
+
+| Key | Action |
+|-----|--------|
+| `h` / `j` / `k` / `l` / Arrows | Move the selection cursor (auto-scrolls at viewport edges). |
+| `w` / `b` / `0` / `$` | Move by word or to line start / end. |
+| `Ctrl+u` / `Ctrl+d` / `Ctrl+b` / `Ctrl+f` / `PgUp` / `PgDn` | Move selection by half-page or full-page. |
+| `gg` / `G` | Extend selection to top or bottom of scrollback. |
+| `v` / `V` / `Ctrl+v` | Switch selection mode (or cancel if pressing the active mode key). |
+| `y` / `Enter` | Yank selected text to clipboard (native + OSC 52) and return to Navigate mode. |
+| `Esc` / `q` / `Ctrl+c` | Cancel selection and return to Navigate mode. |
 
 Terminal bracketed paste in Browse mode opens the Prompt Composer for the selected pane. It inserts pasted text, attaches a dropped or pasted local image path, or reads the system clipboard on an empty paste.
 

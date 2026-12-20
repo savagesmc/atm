@@ -43,7 +43,7 @@ use crate::model::{PaneKey, TrackedPane};
 use crate::state::{Notifier, TerminalAlert};
 use crate::supervisor::{Supervisor, SupervisorHandle};
 use crate::ui::app::{AppState, DragState, InputMode};
-use crate::ui::keymap::{map_key_event, UiCommand};
+use crate::ui::keymap::{map_key_event_for_context, UiCommand};
 use crate::ui::launch_modal::LaunchTransition;
 use crate::ui::mouse::{map_mouse_event, MouseAction};
 
@@ -259,7 +259,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                 };
                 match ev {
                     Event::Key(key) => {
-                        let cmd = map_key_event(app.mode, key);
+                        let cmd = map_key_event_for_context(app.mode, app.focus, key);
                         if handle_command(
                             cmd,
                             &mut app,
@@ -323,7 +323,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 }
                             }
                         }
-                        InputMode::QuickAction | InputMode::Help => {}
+                        InputMode::Visual | InputMode::QuickAction | InputMode::Help => {}
                     },
                     Event::Resize(_, _) => {
                         app.resize_sync_not_before =
@@ -489,9 +489,21 @@ fn handle_command(
     paste_tx: &mpsc::UnboundedSender<ClipboardReadOutcome>,
     launch_tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
 ) -> bool {
+    if !matches!(cmd, UiCommand::PreviewChordG | UiCommand::VisualChordG) {
+        app.pending_g_chord = false;
+    }
+
     match cmd {
         UiCommand::None => false,
         UiCommand::Quit => true,
+        UiCommand::FocusRoster => {
+            app.focus_roster();
+            false
+        }
+        UiCommand::FocusPreview => {
+            app.focus_preview();
+            false
+        }
         UiCommand::SelectNext => {
             if let Some(key) = app.select_next() {
                 if let Some(ack_key) = app.unacked_done_key(&key) {
@@ -526,14 +538,59 @@ fn handle_command(
             app.scroll_preview_down(n);
             false
         }
+        UiCommand::ScrollPreviewPageUp => {
+            let step = app.preview_page_step();
+            app.scroll_preview_up(step);
+            false
+        }
+        UiCommand::ScrollPreviewPageDown => {
+            let step = app.preview_page_step();
+            app.scroll_preview_down(step);
+            false
+        }
+        UiCommand::ScrollPreviewHalfPageUp => {
+            let step = app.preview_half_page_step();
+            app.scroll_preview_up(step);
+            false
+        }
+        UiCommand::ScrollPreviewHalfPageDown => {
+            let step = app.preview_half_page_step();
+            app.scroll_preview_down(step);
+            false
+        }
+        UiCommand::SnapPreviewTop => {
+            app.snap_preview_top();
+            false
+        }
         UiCommand::SnapPreviewBottom => {
             app.snap_preview_bottom();
+            false
+        }
+        UiCommand::PreviewChordG => {
+            if app.pending_g_chord {
+                app.pending_g_chord = false;
+                app.snap_preview_top();
+            } else {
+                app.pending_g_chord = true;
+            }
+            false
+        }
+        UiCommand::PreviewEscape => {
+            if app.preview_selection.is_some() {
+                app.clear_preview_selection();
+            } else {
+                app.focus_roster();
+            }
             false
         }
         UiCommand::EnterCompose => {
             if !app.enter_compose() {
                 app.set_toast("No pane selected", true, Instant::now());
             }
+            false
+        }
+        UiCommand::ExitCompose => {
+            app.exit_compose_preserve_draft();
             false
         }
         UiCommand::EnterQuickAction => {
@@ -660,6 +717,95 @@ fn handle_command(
         }
         UiCommand::ClearPreviewSelection => {
             app.clear_preview_selection();
+            false
+        }
+        UiCommand::EnterVisual(sel_mode) => {
+            if !app.enter_visual(sel_mode) {
+                app.set_toast("No preview content to select", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::ToggleVisualMode(sel_mode) => {
+            app.toggle_visual_mode(sel_mode);
+            false
+        }
+        UiCommand::ExitVisual => {
+            app.exit_visual();
+            false
+        }
+        UiCommand::VisualMoveLeft => {
+            app.visual_move_left();
+            false
+        }
+        UiCommand::VisualMoveRight => {
+            app.visual_move_right();
+            false
+        }
+        UiCommand::VisualMoveUp => {
+            app.visual_move_up(1);
+            false
+        }
+        UiCommand::VisualMoveDown => {
+            app.visual_move_down(1);
+            false
+        }
+        UiCommand::VisualLineStart => {
+            app.visual_line_start();
+            false
+        }
+        UiCommand::VisualLineEnd => {
+            app.visual_line_end();
+            false
+        }
+        UiCommand::VisualWordNext => {
+            app.visual_word_next();
+            false
+        }
+        UiCommand::VisualWordPrev => {
+            app.visual_word_prev();
+            false
+        }
+        UiCommand::VisualPageUp => {
+            let step = app.preview_page_step() as usize;
+            app.visual_move_up(step);
+            false
+        }
+        UiCommand::VisualPageDown => {
+            let step = app.preview_page_step() as usize;
+            app.visual_move_down(step);
+            false
+        }
+        UiCommand::VisualHalfPageUp => {
+            let step = app.preview_half_page_step() as usize;
+            app.visual_move_up(step);
+            false
+        }
+        UiCommand::VisualHalfPageDown => {
+            let step = app.preview_half_page_step() as usize;
+            app.visual_move_down(step);
+            false
+        }
+        UiCommand::VisualChordG => {
+            if app.pending_g_chord {
+                app.pending_g_chord = false;
+                app.visual_jump_top();
+            } else {
+                app.pending_g_chord = true;
+            }
+            false
+        }
+        UiCommand::VisualBottom => {
+            app.visual_jump_bottom();
+            false
+        }
+        UiCommand::VisualYank => {
+            if let Some(text) = app.selected_preview_text() {
+                app.exit_visual();
+                spawn_copy_selection(text, action_tx.clone());
+            } else {
+                app.exit_visual();
+                app.set_toast("Nothing selected", true, Instant::now());
+            }
             false
         }
         UiCommand::SendQuickKey(quick_key) => {

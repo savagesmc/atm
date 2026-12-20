@@ -22,10 +22,11 @@ use atm::state::sanitize_osc_text;
 use atm::supervisor::{DashboardSnapshot, HostInfo};
 use atm::transport::HostTransport;
 use atm::ui::app::{
-    extract_selected_text, AppState, DragState, FilterMode, InputMode, PreviewSelection, SortMode,
-    TextPos, MAX_SPLIT_PERCENT, MIN_SPLIT_PERCENT,
+    extract_selected_text, extract_selected_text_with_mode, AppState, DragState, FilterMode,
+    FocusedPane, InputMode, PreviewSelection, SelectionMode, SortMode, TextPos, MAX_SPLIT_PERCENT,
+    MIN_SPLIT_PERCENT,
 };
-use atm::ui::keymap::{map_key_event, UiCommand};
+use atm::ui::keymap::{map_key_event, map_key_event_for_context, UiCommand};
 use atm::ui::mouse::{map_mouse_event, MouseAction};
 use atm::ui::render;
 use atm::ui::theme::{adapt_preview_colors, PreviewColorMode, Theme, ThemeName};
@@ -804,9 +805,9 @@ fn ratatui_test_backend_renders_all_modes_without_panicking() {
     assert!(quick_text.contains("devbox / api-server:1.0"));
     assert!(quick_text.contains("[y]"));
 
-    // 3. Compose mode (including horizontal scrolling on a line wider than the terminal).
+    // 3. Compose mode (including wrapping/scrolling on a line wider than the Working pane).
     assert!(app.enter_compose());
-    for ch in "x".repeat(140).chars().chain("TAIL_MARKER".chars()) {
+    for ch in "x".repeat(140).chars().chain(" TAIL_MARKER".chars()) {
         app.composer_insert_char(ch);
     }
     terminal
@@ -1344,7 +1345,9 @@ fn preview_selection_highlight_renders_ansi_and_unicode_cleanly() {
     app.preview_selection = Some(PreviewSelection {
         anchor: TextPos { line: 0, col: 3 },
         cursor: TextPos { line: 1, col: 4 },
+        mode: SelectionMode::Char,
         active: false,
+        keyboard: false,
     });
 
     let backend = TestBackend::new(100, 20);
@@ -1821,7 +1824,7 @@ fn render_smoke_test_wrapped_preview_wrapped_composer_and_image_chips() {
     assert!(rendered.contains("Images:"));
     assert!(rendered.contains("[1: screenshot.png 1280x720"));
     assert!(rendered.contains("Ctrl+X drop img"));
-    assert!(rendered.contains("dynamic composer box."));
+    assert!(rendered.contains("dynamic") && rendered.contains("composer box."));
     assert!(app.preview_soft_wrapped.iter().any(|&s| s));
 
     // Removing last attachment clears it cleanly.
@@ -3523,4 +3526,353 @@ fn wrap_styled_text_leaves_fitting_open_grid_table_untouched_and_handles_ruleles
             );
         }
     }
+}
+
+#[test]
+fn vim_pane_focus_navigation_and_ctrl_hjkl_invariant() {
+    // 1. Ctrl+h/j/k/l must NEVER bind in any InputMode or FocusedPane (including Visual).
+    for mode in [
+        InputMode::Browse,
+        InputMode::Visual,
+        InputMode::QuickAction,
+        InputMode::Compose,
+        InputMode::Launch,
+        InputMode::Help,
+    ] {
+        for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+            for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+                let cmd = map_key_event_for_context(
+                    mode,
+                    focus,
+                    key(KeyCode::Char(ch), KeyModifiers::CONTROL),
+                );
+                assert_eq!(
+                    cmd,
+                    UiCommand::None,
+                    "Ctrl+{ch} must never bind in ({mode:?}, {focus:?})"
+                );
+            }
+        }
+    }
+
+    // 2. Pane focus keybindings and context-sensitive j/k/g/Esc/v/V/Ctrl+V.
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Roster,
+            key(KeyCode::Char('l'), KeyModifiers::NONE)
+        ),
+        UiCommand::FocusPreview
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Roster,
+            key(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        UiCommand::FocusPreview
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('h'), KeyModifiers::NONE)
+        ),
+        UiCommand::FocusRoster
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('j'), KeyModifiers::NONE)
+        ),
+        UiCommand::ScrollPreviewDown(1)
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('k'), KeyModifiers::NONE)
+        ),
+        UiCommand::ScrollPreviewUp(1)
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('b'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ScrollPreviewPageUp
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('f'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ScrollPreviewPageDown
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ScrollPreviewHalfPageUp
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::ScrollPreviewHalfPageDown
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('v'), KeyModifiers::NONE)
+        ),
+        UiCommand::EnterVisual(SelectionMode::Char)
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('V'), KeyModifiers::SHIFT)
+        ),
+        UiCommand::EnterVisual(SelectionMode::Line)
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::EnterVisual(SelectionMode::Block)
+    );
+
+    // 3. Render border focus shift + mode pills + mouse focus switch.
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(
+        (0..60)
+            .map(|i| format!("history line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(110, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let theme = Theme::from_name(app.theme_name);
+
+    // Default focus is Roster -> Agents border focused, AGENTS badge shown.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("draw roster focus");
+    let buf = terminal.backend().buffer();
+    assert_eq!(
+        buf[(app.layout.roster_area.x, app.layout.roster_area.y)].fg,
+        theme.border_focus
+    );
+    assert_eq!(
+        buf[(app.layout.preview_area.x, app.layout.preview_area.y)].fg,
+        theme.border
+    );
+    assert!(buffer_to_string(buf).contains(" AGENTS "));
+
+    // Focus Preview -> Preview border focused, NORMAL badge shown, viewport-sized paging works.
+    app.focus_preview();
+    let page = app.preview_page_step();
+    assert!(
+        page >= 15,
+        "viewport page step should scale with preview height, got {page}"
+    );
+    app.scroll_preview_up(page);
+    assert!(app.preview_scroll.is_some());
+
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("draw preview focus");
+    let buf = terminal.backend().buffer();
+    assert_eq!(
+        buf[(app.layout.roster_area.x, app.layout.roster_area.y)].fg,
+        theme.border
+    );
+    assert_eq!(
+        buf[(app.layout.preview_area.x, app.layout.preview_area.y)].fg,
+        theme.border_focus
+    );
+    assert!(buffer_to_string(buf).contains(" NORMAL "));
+
+    // Clicking inside roster returns focus to Roster.
+    let click_roster = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: app.layout.roster_inner.x + 2,
+        row: app.layout.roster_inner.y + 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    let _ = map_mouse_event(&mut app, click_roster);
+    assert_eq!(app.focus, FocusedPane::Roster);
+}
+
+#[test]
+fn scoped_composer_renders_inside_working_pane_and_preserves_draft_on_esc() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some("Agent output line 1\nAgent output line 2".to_string());
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    assert_eq!(
+        map_key_event(InputMode::Compose, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::ExitCompose
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Compose,
+            key(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::CancelModal
+    );
+
+    assert!(app.enter_compose());
+    assert_eq!(app.mode, InputMode::Compose);
+    assert_eq!(app.focus, FocusedPane::Preview);
+    app.composer_insert_str("draft prompt line");
+
+    let backend = TestBackend::new(110, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render scoped composer");
+
+    // Composer is docked exclusively inside the right-hand Working column while Agents stays full height.
+    let composer_rect = app
+        .layout
+        .composer_area
+        .expect("composer_area populated in Compose mode");
+    assert_eq!(composer_rect.x, app.layout.preview_area.x);
+    assert_eq!(composer_rect.width, app.layout.preview_area.width);
+    assert_eq!(app.layout.roster_area.height, app.layout.main_area.height);
+    assert_eq!(
+        app.layout.preview_area.height + composer_rect.height,
+        app.layout.main_area.height
+    );
+
+    let out = buffer_to_string(terminal.backend().buffer());
+    assert!(out.contains(" INSERT "));
+    assert!(out.contains("Send prompt to devbox:%12"));
+    assert!(out.contains("draft prompt line"));
+
+    // Esc exits to Working-pane NORMAL mode and preserves the draft.
+    app.exit_compose_preserve_draft();
+    assert_eq!(app.mode, InputMode::Browse);
+    assert_eq!(app.focus, FocusedPane::Preview);
+    assert!(app.has_draft_for_selected());
+
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render draft badge");
+    assert!(buffer_to_string(terminal.backend().buffer()).contains("[DRAFT - i resume]"));
+
+    // Pressing `i` again restores the saved draft.
+    assert!(app.enter_compose());
+    assert_eq!(app.composer_text(), "draft prompt line");
+
+    // Ctrl+C (cancel_modal) discards the draft completely.
+    app.cancel_modal();
+    assert!(!app.has_draft_for_selected());
+    assert!(app.enter_compose());
+    assert_eq!(app.composer_text(), "");
+}
+
+#[test]
+fn visual_selection_char_line_and_block_modes_navigate_highlight_and_yank() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(
+        [
+            "01 │ alpha   │ first",
+            "02 │ beta    │ second",
+            "03 │ gamma   │ third",
+            "04 │ 日本語  │ fourth",
+        ]
+        .join("\n"),
+    );
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(100, 18);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("initial draw populates preview_plain_lines");
+
+    // 1. Characterwise visual mode (`v`) + arrow/hjkl movement.
+    assert!(app.enter_visual(SelectionMode::Char));
+    assert_eq!(app.mode, InputMode::Visual);
+    assert_eq!(app.visual_mode(), Some(SelectionMode::Char));
+    app.visual_jump_top();
+    app.visual_line_start();
+    // Reset anchor to (0, 5) to test clean charwise slice.
+    if let Some(sel) = &mut app.preview_selection {
+        sel.anchor = TextPos { line: 0, col: 5 };
+        sel.cursor = TextPos { line: 0, col: 5 };
+    }
+    for _ in 0..4 {
+        app.visual_move_right();
+    }
+    assert_eq!(app.selected_preview_text().as_deref(), Some("alpha"));
+
+    // 2. Switch seamlessly to Linewise visual mode (`V`) and move down one line.
+    app.toggle_visual_mode(SelectionMode::Line);
+    assert_eq!(app.visual_mode(), Some(SelectionMode::Line));
+    app.visual_move_down(1);
+    assert_eq!(
+        app.selected_preview_text().as_deref(),
+        Some("01 │ alpha   │ first\n02 │ beta    │ second")
+    );
+
+    // 3. Switch to Column/Block visual mode (`Ctrl+v`) and copy just the middle column across all 4 rows.
+    app.toggle_visual_mode(SelectionMode::Block);
+    assert_eq!(app.visual_mode(), Some(SelectionMode::Block));
+    if let Some(sel) = &mut app.preview_selection {
+        sel.anchor = TextPos { line: 0, col: 5 };
+        sel.cursor = TextPos { line: 3, col: 10 };
+    }
+    assert_eq!(
+        app.selected_preview_text().as_deref(),
+        Some("alpha\nbeta\ngamma\n日本語")
+    );
+
+    // Render V-BLOCK mode and verify badge + cursor highlight render cleanly.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("draw V-BLOCK selection");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains(" V-BLOCK "));
+    assert!(rendered.contains("y yank"));
+
+    // Pressing Ctrl+v again toggles Visual mode off cleanly.
+    app.toggle_visual_mode(SelectionMode::Block);
+    assert_eq!(app.mode, InputMode::Browse);
+    assert_eq!(app.focus, FocusedPane::Preview);
+    assert!(app.preview_selection.is_none());
+
+    // Direct check of extract_selected_text_with_mode for reverse block coordinates.
+    let lines = vec![
+        "aa | 111 | xx".to_string(),
+        "bb | 222 | yy".to_string(),
+        "cc | 333 | zz".to_string(),
+    ];
+    let block = extract_selected_text_with_mode(
+        &lines,
+        &[],
+        &[],
+        TextPos { line: 2, col: 7 },
+        TextPos { line: 0, col: 5 },
+        SelectionMode::Block,
+    );
+    assert_eq!(block, "111\n222\n333");
 }

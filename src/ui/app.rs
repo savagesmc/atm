@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::actions::{ImageAttachment, MAX_COMPOSER_ATTACHMENTS};
 use crate::model::{HostHealth, PaneKey, TrackedPane};
@@ -20,10 +21,36 @@ const EDGE_AUTOSCROLL_LINES: u16 = 2;
 pub enum InputMode {
     #[default]
     Browse,
+    Visual,
     QuickAction,
     Compose,
     Launch,
     Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusedPane {
+    #[default]
+    Roster,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectionMode {
+    #[default]
+    Char,
+    Line,
+    Block,
+}
+
+impl SelectionMode {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Char => "VISUAL",
+            Self::Line => "V-LINE",
+            Self::Block => "V-BLOCK",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,6 +104,7 @@ pub struct UiLayoutGeometry {
     pub roster_scroll_offset: usize,
     pub preview_area: Rect,
     pub preview_inner: Rect,
+    pub composer_area: Option<Rect>,
     pub preview_scroll_y: u16,
     pub split_divider_x: u16,
 }
@@ -91,7 +119,9 @@ pub struct TextPos {
 pub struct PreviewSelection {
     pub anchor: TextPos,
     pub cursor: TextPos,
+    pub mode: SelectionMode,
     pub active: bool,
+    pub keyboard: bool,
 }
 
 impl PreviewSelection {
@@ -104,8 +134,16 @@ impl PreviewSelection {
     }
 
     pub fn is_non_empty(&self) -> bool {
-        self.anchor != self.cursor
+        self.keyboard || self.anchor != self.cursor
     }
+}
+
+#[derive(Debug, Clone)]
+struct ComposerDraft {
+    lines: Vec<String>,
+    row: usize,
+    col: usize,
+    attachments: Vec<ImageAttachment>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,6 +176,8 @@ pub struct AppState {
     pub modal_target: Option<PaneKey>,
     pub launch_modal: Option<LaunchModalState>,
     pub mode: InputMode,
+    pub focus: FocusedPane,
+    pub pending_g_chord: bool,
     pub sort: SortMode,
     pub filter: FilterMode,
     pub theme_name: ThemeName,
@@ -150,6 +190,7 @@ pub struct AppState {
     pub composer_row: usize,
     pub composer_col: usize,
     pub composer_attachments: Vec<ImageAttachment>,
+    composer_drafts: HashMap<PaneKey, ComposerDraft>,
     pub status_toast: Option<(String, Instant, bool)>,
     pub split_percent: u16,
     pub mouse_capture_enabled: bool,
@@ -179,6 +220,8 @@ impl AppState {
             modal_target: None,
             launch_modal: None,
             mode: InputMode::Browse,
+            focus: FocusedPane::Roster,
+            pending_g_chord: false,
             sort: SortMode::Urgency,
             filter: FilterMode::All,
             theme_name: ThemeName::default(),
@@ -191,6 +234,7 @@ impl AppState {
             composer_row: 0,
             composer_col: 0,
             composer_attachments: Vec::new(),
+            composer_drafts: HashMap::new(),
             status_toast: None,
             split_percent: DEFAULT_SPLIT_PERCENT,
             mouse_capture_enabled: true,
@@ -208,6 +252,8 @@ impl AppState {
 
     pub fn update_snapshot(&mut self, snapshot: DashboardSnapshot) {
         self.snapshot = snapshot;
+        self.composer_drafts
+            .retain(|key, _| self.snapshot.panes.iter().any(|p| &p.key == key));
         self.reconcile_selection();
         self.reconcile_modal_target();
     }
@@ -409,8 +455,286 @@ impl AppState {
         }
     }
 
+    pub fn focus_roster(&mut self) {
+        self.focus = FocusedPane::Roster;
+        self.pending_g_chord = false;
+        if self.mode == InputMode::Visual {
+            self.exit_visual();
+        }
+    }
+
+    pub fn focus_preview(&mut self) {
+        self.focus = FocusedPane::Preview;
+        self.pending_g_chord = false;
+    }
+
+    pub fn preview_page_step(&self) -> u16 {
+        let h = self.layout.preview_inner.height;
+        if h >= 3 {
+            h - 2
+        } else if h > 0 {
+            h
+        } else {
+            12
+        }
+    }
+
+    pub fn preview_half_page_step(&self) -> u16 {
+        let h = self.layout.preview_inner.height;
+        if h >= 2 {
+            h / 2
+        } else if h > 0 {
+            1
+        } else {
+            6
+        }
+    }
+
+    pub fn snap_preview_top(&mut self) {
+        self.preview_scroll = Some(0);
+    }
+
     pub fn snap_preview_bottom(&mut self) {
         self.preview_scroll = None;
+    }
+
+    pub fn visual_mode(&self) -> Option<SelectionMode> {
+        if self.mode != InputMode::Visual {
+            return None;
+        }
+        self.preview_selection
+            .filter(|s| s.keyboard && s.active)
+            .map(|s| s.mode)
+    }
+
+    pub fn has_draft_for_selected(&self) -> bool {
+        self.selected_key
+            .as_ref()
+            .is_some_and(|k| self.composer_drafts.contains_key(k))
+    }
+
+    pub fn enter_visual(&mut self, mode: SelectionMode) -> bool {
+        if self.preview_plain_lines.is_empty() {
+            return false;
+        }
+        self.pending_g_chord = false;
+        let last_line = self.preview_plain_lines.len() - 1;
+        let scroll_y = self.effective_preview_scroll_y();
+        let vis_h = self.layout.preview_inner.height.max(1) as usize;
+        let start_line = (scroll_y as usize + vis_h / 2).min(last_line);
+        let start_col = first_non_space_visual_col(&self.preview_plain_lines[start_line]);
+        let pos = TextPos {
+            line: start_line,
+            col: start_col,
+        };
+        // Freeze viewport scrolling while keyboard visual selection is active.
+        self.preview_scroll = Some(scroll_y);
+        self.preview_selection = Some(PreviewSelection {
+            anchor: pos,
+            cursor: pos,
+            mode,
+            active: true,
+            keyboard: true,
+        });
+        self.focus = FocusedPane::Preview;
+        self.mode = InputMode::Visual;
+        true
+    }
+
+    pub fn toggle_visual_mode(&mut self, mode: SelectionMode) {
+        self.pending_g_chord = false;
+        if let Some(sel) = &mut self.preview_selection {
+            if sel.keyboard && sel.active {
+                if sel.mode == mode {
+                    self.exit_visual();
+                } else {
+                    sel.mode = mode;
+                }
+                return;
+            }
+        }
+        self.enter_visual(mode);
+    }
+
+    pub fn exit_visual(&mut self) {
+        self.pending_g_chord = false;
+        self.preview_selection = None;
+        if self.mode == InputMode::Visual {
+            self.mode = InputMode::Browse;
+        }
+    }
+
+    pub fn visual_move_left(&mut self) {
+        self.pending_g_chord = false;
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        let line_str = self
+            .preview_plain_lines
+            .get(sel.cursor.line)
+            .map(String::as_str)
+            .unwrap_or("");
+        if sel.mode == SelectionMode::Block {
+            sel.cursor.col = sel.cursor.col.saturating_sub(1);
+        } else {
+            let max_col = line_max_visual_col(line_str);
+            let cur = sel.cursor.col.min(max_col);
+            sel.cursor.col = prev_char_visual_col(line_str, cur);
+        }
+    }
+
+    pub fn visual_move_right(&mut self) {
+        self.pending_g_chord = false;
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        let line_str = self
+            .preview_plain_lines
+            .get(sel.cursor.line)
+            .map(String::as_str)
+            .unwrap_or("");
+        if sel.mode == SelectionMode::Block {
+            let max_col = self
+                .layout
+                .preview_inner
+                .width
+                .saturating_sub(1)
+                .max(line_max_visual_col(line_str) as u16) as usize;
+            sel.cursor.col = (sel.cursor.col + 1).min(max_col);
+        } else {
+            let max_col = line_max_visual_col(line_str);
+            sel.cursor.col = next_char_visual_col(line_str, sel.cursor.col).min(max_col);
+        }
+    }
+
+    pub fn visual_move_up(&mut self, lines: usize) {
+        self.pending_g_chord = false;
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        sel.cursor.line = sel.cursor.line.saturating_sub(lines);
+        if sel.mode != SelectionMode::Block {
+            if let Some(line_str) = self.preview_plain_lines.get(sel.cursor.line) {
+                sel.cursor.col = sel.cursor.col.min(line_max_visual_col(line_str));
+            }
+        }
+        self.ensure_visual_cursor_visible();
+    }
+
+    pub fn visual_move_down(&mut self, lines: usize) {
+        self.pending_g_chord = false;
+        let last_line = self.preview_plain_lines.len().saturating_sub(1);
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        sel.cursor.line = sel.cursor.line.saturating_add(lines).min(last_line);
+        if sel.mode != SelectionMode::Block {
+            if let Some(line_str) = self.preview_plain_lines.get(sel.cursor.line) {
+                sel.cursor.col = sel.cursor.col.min(line_max_visual_col(line_str));
+            }
+        }
+        self.ensure_visual_cursor_visible();
+    }
+
+    pub fn visual_line_start(&mut self) {
+        self.pending_g_chord = false;
+        if let Some(sel) = &mut self.preview_selection {
+            sel.cursor.col = 0;
+        }
+    }
+
+    pub fn visual_line_end(&mut self) {
+        self.pending_g_chord = false;
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        if let Some(line_str) = self.preview_plain_lines.get(sel.cursor.line) {
+            sel.cursor.col = line_max_visual_col(line_str);
+        }
+    }
+
+    pub fn visual_word_next(&mut self) {
+        self.pending_g_chord = false;
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        if let Some(line_str) = self.preview_plain_lines.get(sel.cursor.line) {
+            if let Some(next_col) = next_word_visual_col(line_str, sel.cursor.col) {
+                sel.cursor.col = next_col;
+                return;
+            }
+        }
+        let last_line = self.preview_plain_lines.len().saturating_sub(1);
+        if sel.cursor.line < last_line {
+            sel.cursor.line += 1;
+            sel.cursor.col = first_non_space_visual_col(&self.preview_plain_lines[sel.cursor.line]);
+            self.ensure_visual_cursor_visible();
+        }
+    }
+
+    pub fn visual_word_prev(&mut self) {
+        self.pending_g_chord = false;
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        if let Some(line_str) = self.preview_plain_lines.get(sel.cursor.line) {
+            if let Some(prev_col) = prev_word_visual_col(line_str, sel.cursor.col) {
+                sel.cursor.col = prev_col;
+                return;
+            }
+        }
+        if sel.cursor.line > 0 {
+            sel.cursor.line -= 1;
+            sel.cursor.col = line_max_visual_col(&self.preview_plain_lines[sel.cursor.line]);
+            self.ensure_visual_cursor_visible();
+        }
+    }
+
+    pub fn visual_jump_top(&mut self) {
+        self.pending_g_chord = false;
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        sel.cursor.line = 0;
+        if sel.mode != SelectionMode::Block {
+            if let Some(line_str) = self.preview_plain_lines.first() {
+                sel.cursor.col = sel.cursor.col.min(line_max_visual_col(line_str));
+            }
+        }
+        self.ensure_visual_cursor_visible();
+    }
+
+    pub fn visual_jump_bottom(&mut self) {
+        self.pending_g_chord = false;
+        let last_line = self.preview_plain_lines.len().saturating_sub(1);
+        let Some(sel) = &mut self.preview_selection else {
+            return;
+        };
+        sel.cursor.line = last_line;
+        if sel.mode != SelectionMode::Block {
+            if let Some(line_str) = self.preview_plain_lines.get(last_line) {
+                sel.cursor.col = sel.cursor.col.min(line_max_visual_col(line_str));
+            }
+        }
+        self.ensure_visual_cursor_visible();
+    }
+
+    fn ensure_visual_cursor_visible(&mut self) {
+        let Some(sel) = self.preview_selection else {
+            return;
+        };
+        let vis_h = self.layout.preview_inner.height.max(1) as usize;
+        let cur_scroll = self.effective_preview_scroll_y() as usize;
+        let target_scroll = if sel.cursor.line < cur_scroll {
+            sel.cursor.line
+        } else if sel.cursor.line >= cur_scroll + vis_h {
+            sel.cursor.line + 1 - vis_h
+        } else {
+            cur_scroll
+        };
+        let clamped = (target_scroll as u16).min(self.last_preview_max_scroll);
+        self.preview_scroll = Some(clamped);
+        self.layout.preview_scroll_y = clamped;
     }
 
     pub fn set_split_percent(&mut self, percent: u16) {
@@ -479,7 +803,9 @@ impl AppState {
         self.preview_selection = Some(PreviewSelection {
             anchor: pos,
             cursor: pos,
+            mode: SelectionMode::Char,
             active: true,
+            keyboard: false,
         });
         true
     }
@@ -539,13 +865,14 @@ impl AppState {
             self.preview_selection = None;
             return None;
         }
-        let (start, end) = sel.normalized_range();
-        let extracted = extract_selected_text(
+        let sel_copy = *sel;
+        let extracted = extract_selected_text_with_mode(
             &self.preview_plain_lines,
             &self.preview_soft_wrap_kinds,
             &self.preview_synthetic_indents,
-            start,
-            end,
+            sel_copy.anchor,
+            sel_copy.cursor,
+            sel_copy.mode,
         );
         if extracted.is_empty() {
             self.preview_selection = None;
@@ -559,13 +886,13 @@ impl AppState {
         if !sel.is_non_empty() {
             return None;
         }
-        let (start, end) = sel.normalized_range();
-        let extracted = extract_selected_text(
+        let extracted = extract_selected_text_with_mode(
             &self.preview_plain_lines,
             &self.preview_soft_wrap_kinds,
             &self.preview_synthetic_indents,
-            start,
-            end,
+            sel.anchor,
+            sel.cursor,
+            sel.mode,
         );
         if extracted.is_empty() {
             None
@@ -585,16 +912,54 @@ impl AppState {
         let Some(key) = self.selected_pane().map(|p| p.key.clone()) else {
             return false;
         };
+        self.pending_g_chord = false;
+        self.preview_selection = None;
+        self.focus = FocusedPane::Preview;
+        if let Some(draft) = self.composer_drafts.remove(&key) {
+            self.composer_lines = draft.lines;
+            self.composer_row = draft.row;
+            self.composer_col = draft.col;
+            self.composer_attachments = draft.attachments;
+            self.ensure_composer_invariant();
+        } else {
+            self.composer_clear();
+        }
         self.modal_target = Some(key);
-        self.composer_clear();
         self.mode = InputMode::Compose;
         true
+    }
+
+    /// Exits Compose mode back to Working-pane Navigate mode while preserving
+    /// any non-empty draft or image attachments for the target pane.
+    pub fn exit_compose_preserve_draft(&mut self) {
+        if self.mode == InputMode::Compose {
+            if let Some(key) = self.modal_target.take() {
+                let has_text = self.composer_lines.iter().any(|l| !l.is_empty());
+                if has_text || !self.composer_attachments.is_empty() {
+                    self.composer_drafts.insert(
+                        key,
+                        ComposerDraft {
+                            lines: self.composer_lines.clone(),
+                            row: self.composer_row,
+                            col: self.composer_col,
+                            attachments: self.composer_attachments.clone(),
+                        },
+                    );
+                }
+            }
+            self.composer_clear();
+            self.focus = FocusedPane::Preview;
+        }
+        self.launch_modal = None;
+        self.modal_target = None;
+        self.mode = InputMode::Browse;
     }
 
     pub fn enter_quick_action(&mut self) -> bool {
         let Some(key) = self.selected_pane().map(|p| p.key.clone()) else {
             return false;
         };
+        self.pending_g_chord = false;
         self.modal_target = Some(key);
         self.mode = InputMode::QuickAction;
         true
@@ -639,8 +1004,15 @@ impl AppState {
 
     pub fn cancel_modal(&mut self) {
         if self.mode == InputMode::Compose {
+            if let Some(key) = self.modal_target.as_ref() {
+                self.composer_drafts.remove(key);
+            }
             self.composer_clear();
         }
+        if self.mode == InputMode::Visual {
+            self.preview_selection = None;
+        }
+        self.pending_g_chord = false;
         self.launch_modal = None;
         self.modal_target = None;
         self.mode = InputMode::Browse;
@@ -872,6 +1244,10 @@ impl AppState {
             self.selected_key = Some(key);
             self.preview_scroll = None;
             self.preview_selection = None;
+            self.pending_g_chord = false;
+            if self.mode == InputMode::Visual {
+                self.mode = InputMode::Browse;
+            }
         }
     }
 
@@ -954,13 +1330,89 @@ pub fn extract_selected_text(
     start: TextPos,
     end: TextPos,
 ) -> String {
+    extract_selected_text_with_mode(
+        lines,
+        soft_wrap_kinds,
+        synthetic_indents,
+        start,
+        end,
+        SelectionMode::Char,
+    )
+}
+
+pub fn extract_selected_text_with_mode(
+    lines: &[String],
+    soft_wrap_kinds: &[SoftWrapKind],
+    synthetic_indents: &[usize],
+    anchor: TextPos,
+    cursor: TextPos,
+    mode: SelectionMode,
+) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    let (start, end) = if start <= end {
-        (start, end)
+
+    match mode {
+        SelectionMode::Block => {
+            let start_line = anchor.line.min(cursor.line);
+            let end_line = anchor.line.max(cursor.line).min(lines.len() - 1);
+            if start_line >= lines.len() {
+                return String::new();
+            }
+            let start_col = anchor.col.min(cursor.col);
+            let end_col = anchor.col.max(cursor.col);
+            let mut rows = Vec::with_capacity(end_line - start_line + 1);
+            for line in &lines[start_line..=end_line] {
+                let (slice, _) = slice_line_by_visual_cols(line, start_col, Some(end_col));
+                rows.push(slice.trim_end().to_string());
+            }
+            return rows.join("\n");
+        }
+        SelectionMode::Line => {
+            let start_line = anchor.line.min(cursor.line);
+            let end_line = anchor.line.max(cursor.line).min(lines.len() - 1);
+            if start_line >= lines.len() {
+                return String::new();
+            }
+            let kind_at = |idx: usize| -> SoftWrapKind {
+                soft_wrap_kinds
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(SoftWrapKind::Hard)
+            };
+            let mut out = String::new();
+            for (idx, line) in lines.iter().enumerate().take(end_line + 1).skip(start_line) {
+                let cur_kind = kind_at(idx);
+                let next_is_soft = idx < end_line && kind_at(idx + 1).is_soft();
+                let skip_cols = if idx > start_line && cur_kind.is_soft() {
+                    synthetic_indents.get(idx).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let (slice, _) = slice_line_by_visual_cols(line, skip_cols, None);
+                let segment = if next_is_soft {
+                    slice
+                } else {
+                    slice.trim_end().to_string()
+                };
+                if idx > start_line {
+                    match cur_kind {
+                        SoftWrapKind::Hard => out.push('\n'),
+                        SoftWrapKind::JoinDirect => {}
+                        SoftWrapKind::JoinSpace => out.push(' '),
+                    }
+                }
+                out.push_str(&segment);
+            }
+            return out;
+        }
+        SelectionMode::Char => {}
+    }
+
+    let (start, end) = if anchor <= cursor {
+        (anchor, cursor)
     } else {
-        (end, start)
+        (cursor, anchor)
     };
     if start.line >= lines.len() {
         return String::new();
@@ -1066,6 +1518,138 @@ fn slice_line_by_visual_cols(
     }
 
     (out, cur_col)
+}
+
+fn first_non_space_visual_col(line: &str) -> usize {
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if !ch.is_whitespace() {
+            return col;
+        }
+        col += UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+    0
+}
+
+fn line_max_visual_col(line: &str) -> usize {
+    let total = line.width();
+    if total == 0 {
+        return 0;
+    }
+    let last_w = line
+        .chars()
+        .rev()
+        .find_map(|c| {
+            let w = UnicodeWidthChar::width(c).unwrap_or(0);
+            (w > 0).then_some(w)
+        })
+        .unwrap_or(1);
+    total.saturating_sub(last_w)
+}
+
+fn prev_char_visual_col(line: &str, col: usize) -> usize {
+    if col == 0 {
+        return 0;
+    }
+    let mut cur = 0usize;
+    let mut prev = 0usize;
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            continue;
+        }
+        if cur >= col {
+            return prev;
+        }
+        prev = cur;
+        cur += w;
+    }
+    prev
+}
+
+fn next_char_visual_col(line: &str, col: usize) -> usize {
+    let mut cur = 0usize;
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            continue;
+        }
+        if cur > col {
+            return cur;
+        }
+        cur += w;
+    }
+    line_max_visual_col(line)
+}
+
+fn next_word_visual_col(line: &str, col: usize) -> Option<usize> {
+    let mut chars: Vec<(usize, char)> = Vec::new();
+    let mut cur = 0usize;
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            continue;
+        }
+        chars.push((cur, ch));
+        cur += w;
+    }
+    let idx = chars
+        .iter()
+        .position(|(c, _)| *c >= col)
+        .unwrap_or(chars.len());
+    if idx >= chars.len() {
+        return None;
+    }
+    let mut i = idx;
+    let on_ws = chars[i].1.is_whitespace();
+    if !on_ws {
+        let is_word = chars[i].1.is_alphanumeric() || chars[i].1 == '_';
+        while i < chars.len()
+            && !chars[i].1.is_whitespace()
+            && (chars[i].1.is_alphanumeric() || chars[i].1 == '_') == is_word
+        {
+            i += 1;
+        }
+    }
+    while i < chars.len() && chars[i].1.is_whitespace() {
+        i += 1;
+    }
+    chars.get(i).map(|(c, _)| *c)
+}
+
+fn prev_word_visual_col(line: &str, col: usize) -> Option<usize> {
+    let mut chars: Vec<(usize, char)> = Vec::new();
+    let mut cur = 0usize;
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            continue;
+        }
+        chars.push((cur, ch));
+        cur += w;
+    }
+    let idx = chars
+        .iter()
+        .rposition(|(c, _)| *c < col)
+        .unwrap_or(usize::MAX);
+    if idx == usize::MAX {
+        return None;
+    }
+    let mut i = idx;
+    while i > 0 && chars[i].1.is_whitespace() {
+        i -= 1;
+    }
+    if chars[i].1.is_whitespace() {
+        return None;
+    }
+    let is_word = chars[i].1.is_alphanumeric() || chars[i].1 == '_';
+    while i > 0
+        && !chars[i - 1].1.is_whitespace()
+        && (chars[i - 1].1.is_alphanumeric() || chars[i - 1].1 == '_') == is_word
+    {
+        i -= 1;
+    }
+    Some(chars[i].0)
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
