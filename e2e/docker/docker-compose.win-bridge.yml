@@ -1,5 +1,5 @@
 # Compose overlay exposing remote-ubuntu and remote-fedora SSH/control ports
-# to a local Vagrant Windows VM running on Parallels, VirtualBox, or VMware.
+# to a local Vagrant Windows VM running on Parallels, libvirt (KVM), VirtualBox, or VMware.
 services:
   remote-ubuntu:
     ports:
