@@ -1135,3 +1135,78 @@ fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
     }
     out
 }
+
+#[cfg(unix)]
+#[test]
+fn host_inspect_discovers_agents_in_nvm_and_interactive_bashrc_path() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_home = tmp.path();
+
+    // 1. Codex installed under nvm (not on minimal SSH PATH).
+    let nvm_bin = fake_home.join(".nvm/versions/node/v22.22.3/bin");
+    std::fs::create_dir_all(&nvm_bin).expect("mkdir nvm bin");
+    let codex_bin = nvm_bin.join("codex");
+    std::fs::write(&codex_bin, "#!/bin/sh\necho codex\n").expect("write fake codex");
+    std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod codex");
+
+    // 2. Gemini installed in a custom directory added only inside an interactive-guarded ~/.bashrc
+    //    (matching Ubuntu/Debian's default `case $- in *i*) ;; *) return;; esac`), plus noisy stdout!
+    let custom_bin = fake_home.join("custom-tools/bin");
+    std::fs::create_dir_all(&custom_bin).expect("mkdir custom bin");
+    let gemini_bin = custom_bin.join("gemini");
+    std::fs::write(&gemini_bin, "#!/bin/sh\necho gemini\n").expect("write fake gemini");
+    std::fs::set_permissions(&gemini_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod gemini");
+
+    std::fs::write(
+        fake_home.join(".bashrc"),
+        "case $- in\n  *i*) ;;\n  *) return;;\nesac\necho 'noisy interactive banner'\nexport PATH=\"$HOME/custom-tools/bin:$PATH\"\n",
+    )
+    .expect("write .bashrc");
+
+    let bash_path = if std::path::Path::new("/bin/bash").exists() {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
+
+    let sentinel = "__ATM_NVM_PATH_TEST__";
+    let script = build_host_inspect_script(sentinel, None, None, &[]);
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env_clear()
+        .env("HOME", fake_home)
+        .env("SHELL", bash_path)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run host inspect script");
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let info = parse_host_inspect_output("remote-box", sentinel, &stdout, &[], &[])
+        .expect("parse host inspect output");
+
+    assert!(
+        info.installed_agents
+            .iter()
+            .any(|a| a.kind == AgentKind::Codex),
+        "expected Codex discovered from ~/.nvm, got: {:?}",
+        info.installed_agents
+    );
+    assert!(
+        info.installed_agents
+            .iter()
+            .any(|a| a.kind == AgentKind::Gemini),
+        "expected Gemini discovered from interactive ~/.bashrc, got: {:?}",
+        info.installed_agents
+    );
+}
