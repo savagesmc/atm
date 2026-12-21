@@ -3,7 +3,7 @@
 Prebuilt binaries, native installers, and SHA-256 checksums for every tagged release are published on the **[GitHub Releases (Downloads) page](https://github.com/savagesmc/atm/releases)**.
 
 - Latest formal release: [github.com/savagesmc/atm/releases/latest](https://github.com/savagesmc/atm/releases/latest)
-- Rolling `staging` pre-release: [github.com/savagesmc/atm/releases/tag/staging](https://github.com/savagesmc/atm/releases/tag/staging)
+- Rolling `dev` pre-release: [github.com/savagesmc/atm/releases/tag/dev](https://github.com/savagesmc/atm/releases/tag/dev)
 - All versions and tags: [github.com/savagesmc/atm/releases](https://github.com/savagesmc/atm/releases)
 
 ## Prebuilt Packages by Platform
@@ -25,10 +25,10 @@ Install the latest formal release with automatic SHA-256 checksum verification:
 curl -fsSL https://raw.githubusercontent.com/savagesmc/atm/main/install.sh | sh
 ```
 
-Install the rolling `staging` pre-release (rebuilt automatically after CI passes on `staging`):
+Install the rolling `dev` pre-release (rebuilt automatically after CI passes on `staging`):
 
 ```sh
-curl -fsSL https://github.com/savagesmc/atm/releases/download/staging/install.sh | ATM_VERSION=staging sh
+curl -fsSL https://github.com/savagesmc/atm/releases/download/dev/install.sh | ATM_VERSION=dev sh
 ```
 
 Override the target version or destination directory with environment variables passed to `sh`:
@@ -88,7 +88,7 @@ Check GitHub Releases or update an installed binary in place (verified against `
 ```sh
 atm update --check
 atm update
-atm update --version staging
+atm update --version dev
 atm update --version v0.1.0
 ```
 

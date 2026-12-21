@@ -265,6 +265,7 @@ fn install_sh_and_homebrew_formula_generator_syntax_and_output() {
 
 #[test]
 fn staging_prerelease_tag_normalization_and_semver_ordering() {
+    assert_eq!(normalize_release_tag("dev").expect("dev"), "dev");
     assert_eq!(
         normalize_release_tag("staging").expect("staging"),
         "staging"
@@ -279,24 +280,24 @@ fn staging_prerelease_tag_normalization_and_semver_ordering() {
     assert!(normalize_release_tag("../bad").is_err());
 
     let formal_prev = SemVer::parse("0.1.0").expect("0.1.0");
-    let staging_1 = SemVer::parse("0.1.1-staging.1+abc1234").expect("staging.1");
-    let staging_25 = SemVer::parse("0.1.1-staging.25+def5678").expect("staging.25");
+    let dev_1 = SemVer::parse("0.1.1-dev.1+abc1234").expect("dev.1");
+    let dev_25 = SemVer::parse("0.1.1-dev.25+def5678").expect("dev.25");
     let formal_next_patch = SemVer::parse("0.1.1").expect("0.1.1");
     let formal_next_minor = SemVer::parse("0.2.0").expect("0.2.0");
 
-    assert!(formal_prev < staging_1);
-    assert!(staging_1 < staging_25);
-    assert!(staging_25 < formal_next_patch);
+    assert!(formal_prev < dev_1);
+    assert!(dev_1 < dev_25);
+    assert!(dev_25 < formal_next_patch);
     assert!(formal_next_patch < formal_next_minor);
-    assert!(!is_newer_tag("v0.1.0", "0.1.1-staging.25+def5678"));
-    assert!(is_newer_tag("v0.1.1", "0.1.1-staging.25+def5678"));
-    assert!(is_newer_tag("v0.2.0", "0.1.1-staging.25+def5678"));
+    assert!(!is_newer_tag("v0.1.0", "0.1.1-dev.25+def5678"));
+    assert!(is_newer_tag("v0.1.1", "0.1.1-dev.25+def5678"));
+    assert!(is_newer_tag("v0.2.0", "0.1.1-dev.25+def5678"));
 
     assert!(SemVer::parse(CURRENT_VERSION).is_ok());
 
     assert_eq!(
-        release_asset_name_for_platform("staging", "linux", "x86_64").as_deref(),
-        Some("atm-staging-x86_64-unknown-linux-gnu.tar.gz")
+        release_asset_name_for_platform("dev", "linux", "x86_64").as_deref(),
+        Some("atm-dev-x86_64-unknown-linux-gnu.tar.gz")
     );
 }
 
@@ -312,7 +313,7 @@ fn install_sh_resolves_named_and_numeric_version_tags() {
     // Extract resolve_tag() and test it directly in POSIX sh.
     let probe = format!(
         "{}\n\
-         VERSION=staging; printf 'staging=%s\\n' \"$(resolve_tag)\"\n\
+         VERSION=dev; printf 'dev=%s\\n' \"$(resolve_tag)\"\n\
          VERSION=0.2.0; printf 'numeric=%s\\n' \"$(resolve_tag)\"\n\
          VERSION=v0.2.0; printf 'prefixed=%s\\n' \"$(resolve_tag)\"\n",
         script.replace("\nmain \"$@\"", "\n# main skipped")
@@ -328,7 +329,7 @@ fn install_sh_resolves_named_and_numeric_version_tags() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("staging=staging\n"), "got: {stdout}");
+    assert!(stdout.contains("dev=dev\n"), "got: {stdout}");
     assert!(stdout.contains("numeric=v0.2.0\n"), "got: {stdout}");
     assert!(stdout.contains("prefixed=v0.2.0\n"), "got: {stdout}");
 }

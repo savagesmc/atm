@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/savagesmc/atm/actions/workflows/ci.yml/badge.svg)](https://github.com/savagesmc/atm/actions/workflows/ci.yml)
 [![Release](https://github.com/savagesmc/atm/actions/workflows/release.yml/badge.svg)](https://github.com/savagesmc/atm/actions/workflows/release.yml)
-[![Staging Pre-release](https://github.com/savagesmc/atm/actions/workflows/staging-release.yml/badge.svg)](https://github.com/savagesmc/atm/releases/tag/staging)
+[![Dev Pre-release](https://github.com/savagesmc/atm/actions/workflows/staging-release.yml/badge.svg)](https://github.com/savagesmc/atm/releases/tag/dev)
 [![Downloads](https://img.shields.io/github/v/release/savagesmc/atm?label=release)](https://github.com/savagesmc/atm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -20,7 +20,7 @@
 
 ## Downloads & Installation
 
-Prebuilt binaries, native installers (`.pkg`, `.deb`, `.rpm`, `.msi`), and `SHA256SUMS.txt` are published on the **[GitHub Releases (Downloads) page](https://github.com/savagesmc/atm/releases)** (latest formal release: [releases/latest](https://github.com/savagesmc/atm/releases/latest), rolling staging pre-release: [releases/tag/staging](https://github.com/savagesmc/atm/releases/tag/staging)).
+Prebuilt binaries, native installers (`.pkg`, `.deb`, `.rpm`, `.msi`), and `SHA256SUMS.txt` are published on the **[GitHub Releases (Downloads) page](https://github.com/savagesmc/atm/releases)** (latest formal release: [releases/latest](https://github.com/savagesmc/atm/releases/latest), rolling `dev` pre-release: [releases/tag/dev](https://github.com/savagesmc/atm/releases/tag/dev)).
 
 ### Shell Installer (macOS and Linux)
 
@@ -30,10 +30,10 @@ Latest formal release:
 curl -fsSL https://raw.githubusercontent.com/savagesmc/atm/main/install.sh | sh
 ```
 
-Rolling `staging` pre-release (rebuilt automatically on every merge to `staging`):
+Rolling `dev` pre-release (rebuilt automatically on every merge to `staging`):
 
 ```sh
-curl -fsSL https://github.com/savagesmc/atm/releases/download/staging/install.sh | ATM_VERSION=staging sh
+curl -fsSL https://github.com/savagesmc/atm/releases/download/dev/install.sh | ATM_VERSION=dev sh
 ```
 
 ### Homebrew (macOS and Linux)
