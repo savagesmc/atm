@@ -65,8 +65,8 @@ jobs:
             COMMIT_COUNT=1
           fi
 
-          BUILD_VER="${NEXT_VER}-staging.${COMMIT_COUNT}+${SHORT_SHA}"
-          DEB_VER="${NEXT_VER}~staging.${COMMIT_COUNT}"
+          BUILD_VER="${NEXT_VER}-dev.${COMMIT_COUNT}+${SHORT_SHA}"
+          DEB_VER="${NEXT_VER}~dev.${COMMIT_COUNT}"
 
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
@@ -74,7 +74,7 @@ jobs:
           echo "pkg_version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
           echo "deb_version=${DEB_VER}" >> "$GITHUB_OUTPUT"
           echo "last_formal_tag=${LAST_TAG:-none}" >> "$GITHUB_OUTPUT"
-          echo "Computed staging build version: ${BUILD_VER} (commit ${SHORT_SHA}, last formal tag: ${LAST_TAG:-none})"
+          echo "Computed dev build version: ${BUILD_VER} (commit ${SHORT_SHA}, last formal tag: ${LAST_TAG:-none})"
 
   linux:
     name: Build & Package Staging (Linux ${{ matrix.pkg_arch }})
@@ -115,7 +115,7 @@ jobs:
           DEB_VER: ${{ needs.prepare.outputs.deb_version }}
         run: |
           set -euo pipefail
-          TAG="staging"
+          TAG="dev"
           mkdir -p dist
 
           ARCHIVE="atm-${TAG}-${{ matrix.target }}"
@@ -163,7 +163,7 @@ jobs:
           PKG_VER: ${{ needs.prepare.outputs.pkg_version }}
         run: |
           set -euo pipefail
-          TAG="staging"
+          TAG="dev"
           mkdir -p dist
 
           for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -240,7 +240,7 @@ jobs:
           MSI_VER: ${{ needs.prepare.outputs.pkg_version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "staging"
+          $tag = "dev"
           $msiVersion = $env:MSI_VER
           if ($msiVersion -notmatch '^\d+\.\d+\.\d+$') {
             $msiVersion = "0.1.1"
@@ -287,18 +287,18 @@ jobs:
           set -euo pipefail
           (cd artifacts && sha256sum * > SHA256SUMS.txt)
           cp install.sh artifacts/install.sh
-      - name: Move rolling staging tag to built commit
+      - name: Move rolling dev tag to built commit
         shell: bash
         env:
           TARGET_SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           set -euo pipefail
-          git tag -f staging "${TARGET_SHA}"
-          git push -f origin refs/tags/staging
+          git tag -f dev "${TARGET_SHA}"
+          git push -f origin refs/tags/dev
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: staging
-          name: "Staging Build (${{ needs.prepare.outputs.build_version }})"
+          tag_name: dev
+          name: "Dev Build (${{ needs.prepare.outputs.build_version }})"
           prerelease: true
           make_latest: false
           body: |
@@ -308,14 +308,14 @@ jobs:
             - **Commit**: `${{ needs.prepare.outputs.sha }}`
             - **Last formal release**: `${{ needs.prepare.outputs.last_formal_tag }}`
 
-            ### Install or Update to Staging Build
+            ### Install or Update to Dev Build
 
             ```sh
             # Via installer script (Linux / macOS)
-            curl -fsSL https://raw.githubusercontent.com/savagesmc/atm/staging/install.sh | ATM_VERSION=staging sh
+            curl -fsSL https://github.com/savagesmc/atm/releases/download/dev/install.sh | ATM_VERSION=dev sh
 
             # Or from an existing atm installation
-            atm update --version staging
+            atm update --version dev
             ```
 
             Formal stable releases remain pinned as **Latest** (`atm update` without `--version`).
