@@ -325,19 +325,89 @@ fn login_path_preamble() -> &'static str {
 if [ ! -x "$USER_SHELL" ]; then
   USER_SHELL="/bin/sh"
 fi
-for _d in "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.hermes/bin" "$HOME/.opencode/bin" "$HOME/.npm-global/bin" /opt/homebrew/bin /usr/local/bin; do
-  if [ -d "$_d" ]; then
+_atm_add_path() {
+  if [ -d "$1" ]; then
     case ":$PATH:" in
-      *":$_d:"*) ;;
-      *) PATH="$_d:$PATH" ;;
+      *":$1:"*) ;;
+      *) PATH="$1:$PATH" ;;
     esac
   fi
+}
+for _d in \
+  "$HOME/.local/bin" \
+  "$HOME/.cargo/bin" \
+  "$HOME/.hermes/bin" \
+  "$HOME/.opencode/bin" \
+  "$HOME/.npm-global/bin" \
+  "$HOME/.npm/bin" \
+  "$HOME/.volta/bin" \
+  "$HOME/.bun/bin" \
+  "$HOME/.yarn/bin" \
+  "$HOME/.local/share/pnpm" \
+  "$HOME/Library/pnpm" \
+  "$HOME/.local/share/mise/shims" \
+  "$HOME/.asdf/shims" \
+  "$HOME/.nodenv/shims" \
+  "$HOME/.fnm/current/bin" \
+  "$HOME/.local/share/fnm/aliases/default/bin" \
+  /opt/homebrew/bin \
+  /usr/local/bin; do
+  _atm_add_path "$_d"
 done
+for _nvm_bin in "$HOME/.nvm/versions/node/"*/bin; do
+  _atm_add_path "$_nvm_bin"
+done
+_atm_shell_probe() {
+  if command -v timeout >/dev/null 2>&1; then
+    if command -v setsid >/dev/null 2>&1; then
+      timeout -k 1 3 setsid "$@" </dev/null 2>/dev/null || true
+    else
+      timeout -k 1 3 "$@" </dev/null 2>/dev/null || true
+    fi
+  elif command -v setsid >/dev/null 2>&1; then
+    setsid "$@" </dev/null 2>/dev/null || true
+  else
+    "$@" </dev/null 2>/dev/null || true
+  fi
+}
+_atm_can_probe_interactive_bash() {
+  command -v setsid >/dev/null 2>&1 || ! (exec </dev/tty) 2>/dev/null
+}
+_atm_extract_path() {
+  printf '%s\n' "$1" | sed -n 's/.*__ATM_P__\(.*\)__ATM_P__.*/\1/p' | tail -n 1
+}
 case "$(basename "$USER_SHELL" 2>/dev/null || true)" in
-  zsh|bash)
-    _LP=$("$USER_SHELL" -lc 'printf "%s" "$PATH"' </dev/null 2>/dev/null || true)
+  zsh)
+    _RAW_LP=$(_atm_shell_probe "$USER_SHELL" -lc 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+    _LP=$(_atm_extract_path "$_RAW_LP")
     if [ -n "$_LP" ]; then
       PATH="$_LP:$PATH"
+    fi
+    _RAW_IP=$(_atm_shell_probe "$USER_SHELL" +m -ic 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+    _IP=$(_atm_extract_path "$_RAW_IP")
+    if [ -n "$_IP" ]; then
+      PATH="$_IP:$PATH"
+    fi
+    ;;
+  bash)
+    _RAW_LP=$(_atm_shell_probe "$USER_SHELL" -lc 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+    _LP=$(_atm_extract_path "$_RAW_LP")
+    if [ -n "$_LP" ]; then
+      PATH="$_LP:$PATH"
+    fi
+    if _atm_can_probe_interactive_bash; then
+      _RAW_IP=$(_atm_shell_probe "$USER_SHELL" -ic 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+      _IP=$(_atm_extract_path "$_RAW_IP")
+      if [ -n "$_IP" ]; then
+        PATH="$_IP:$PATH"
+      fi
+    fi
+    ;;
+  fish)
+    _RAW_IP=$(_atm_shell_probe "$USER_SHELL" -ic 'printf "__ATM_P__%s__ATM_P__\n" (string join : $PATH)')
+    _IP=$(_atm_extract_path "$_RAW_IP")
+    if [ -n "$_IP" ]; then
+      PATH="$_IP:$PATH"
     fi
     ;;
 esac
@@ -902,12 +972,14 @@ pub fn build_launch_script(
         .map(|(c, r)| (c.clamp(40, 500), r.clamp(12, 200)))
         .unwrap_or((118, 40));
 
+    let shell_flags_block = "case \"$(basename \"$USER_SHELL\" 2>/dev/null || true)\" in\n  zsh|bash|fish) _SHELL_FLAGS=\"-lic\" ;;\n  *) _SHELL_FLAGS=\"-lc\" ;;\nesac\n";
+
     let tmux_block = match &req.tmux_placement {
         TmuxPlacement::NewSession { session_name } => {
             let clean = sanitize_tmux_session_name(session_name);
             let q_sess = shell_quote(&clean);
             format!(
-                "SESS={q_sess}\n\
+                "{shell_flags_block}SESS={q_sess}\n\
                  if run_tmux has-session -t \"=$SESS\" 2>/dev/null; then\n\
                    _n=2\n\
                    while run_tmux has-session -t \"=${{SESS}}-${{_n}}\" 2>/dev/null; do\n\
@@ -915,7 +987,7 @@ pub fn build_launch_script(
                    done\n\
                    SESS=\"${{SESS}}-${{_n}}\"\n\
                  fi\n\
-                 CREATED=$(run_tmux new-session -d -P -F '#{{session_name}}	#{{pane_id}}' -x {init_cols} -y {init_rows} -s \"$SESS\" -n {quoted_window} -c \"$TARGET_DIR\" -- \"$USER_SHELL\" -lc {q_inner_cmd}) || exit 1\n\
+                 CREATED=$(run_tmux new-session -d -P -F '#{{session_name}}	#{{pane_id}}' -x {init_cols} -y {init_rows} -s \"$SESS\" -n {quoted_window} -c \"$TARGET_DIR\" -- env PATH=\"$PATH\" \"$USER_SHELL\" \"$_SHELL_FLAGS\" {q_inner_cmd}) || exit 1\n\
                  PANE_ID=$(printf '%s' \"$CREATED\" | cut -f2)\n\
                  run_tmux set-option -t \"$SESS\" @atm_launched 1 2>/dev/null || true\n\
                  if [ -n \"$PANE_ID\" ]; then\n\
@@ -929,8 +1001,8 @@ pub fn build_launch_script(
             let clean = sanitize_tmux_session_name(session_name);
             let q_sess = shell_quote(&clean);
             format!(
-                "SESS={q_sess}\n\
-                 CREATED=$(run_tmux new-window -d -P -F '#{{session_name}}	#{{pane_id}}' -t \"=$SESS:\" -n {quoted_window} -c \"$TARGET_DIR\" -- \"$USER_SHELL\" -lc {q_inner_cmd}) || exit 1\n"
+                "{shell_flags_block}SESS={q_sess}\n\
+                 CREATED=$(run_tmux new-window -d -P -F '#{{session_name}}	#{{pane_id}}' -t \"=$SESS:\" -n {quoted_window} -c \"$TARGET_DIR\" -- env PATH=\"$PATH\" \"$USER_SHELL\" \"$_SHELL_FLAGS\" {q_inner_cmd}) || exit 1\n"
             )
         }
     };
