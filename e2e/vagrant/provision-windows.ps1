@@ -196,4 +196,20 @@ if (-not (Get-Command ssh.exe -ErrorAction SilentlyContinue)) {
     Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0 | Out-Null
 }
 
+# 9. Raise WinRM shell memory and process quotas so parallel Cargo/MSVC builds
+# and pytest ConPTY runs do not hit the default Windows WinRM Job Object caps
+# (1024 MB RAM / 25 processes). Applies to subsequent WinRM shells without
+# restarting WinRM mid-provision.
+Write-Host "==> Raising WinRM shell memory and process quotas..."
+foreach ($quota in @(
+    @{ Path = "WSMan:\localhost\Shell\MaxMemoryPerShellMB"; Value = 16384 },
+    @{ Path = "WSMan:\localhost\Shell\MaxProcessesPerShell"; Value = 256 },
+    @{ Path = "WSMan:\localhost\Plugin\Microsoft.PowerShell\Quotas\MaxMemoryPerShellMB"; Value = 16384 },
+    @{ Path = "WSMan:\localhost\Plugin\Microsoft.PowerShell\Quotas\MaxProcessesPerShell"; Value = 256 }
+)) {
+    if (Test-Path $quota.Path) {
+        Set-Item -Path $quota.Path -Value $quota.Value -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "==> Windows E2E provisioning complete."
