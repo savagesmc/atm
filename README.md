@@ -2,7 +2,8 @@
 
 [![CI](https://github.com/savagesmc/atm/actions/workflows/ci.yml/badge.svg)](https://github.com/savagesmc/atm/actions/workflows/ci.yml)
 [![Release](https://github.com/savagesmc/atm/actions/workflows/release.yml/badge.svg)](https://github.com/savagesmc/atm/actions/workflows/release.yml)
-[![Downloads](https://img.shields.io/github/v/release/savagesmc/atm?include_prereleases&label=downloads)](https://github.com/savagesmc/atm/releases)
+[![Staging Pre-release](https://github.com/savagesmc/atm/actions/workflows/staging-release.yml/badge.svg)](https://github.com/savagesmc/atm/releases/tag/staging)
+[![Downloads](https://img.shields.io/github/v/release/savagesmc/atm?label=release)](https://github.com/savagesmc/atm/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 `atm` monitors and controls AI coding agents running in local and remote SSH `tmux` sessions from a single Rust binary.
@@ -13,18 +14,26 @@
 
 - **Zero-daemon, SSH-native multi-host control**: Discovers local and remote SSH `tmux` sessions with nothing installed on remote hosts and auto-detects active SSH connections.
 - **Non-destructive by design**: Never attaches to or resizes your existing `tmux` panes, leaves `Ctrl+h/j/k/l` unbound for Neovim/tmux, and runs pre-flight checks before sending keystrokes or prompts.
-- **6 built-in agents + custom patterns**: Supports Claude Code (`claude`), OpenAI Codex (`codex`), OpenCode (`opencode`), Pi (`pi`), Hermes (`hermes`), and Antigravity CLI (`agy`) via a 4-tier detection cascade (`OSC` -> `HOOK` -> `OSC94` -> `HEUR`).
+- **9 built-in agents + custom patterns**: Supports Claude Code (`claude`), OpenAI Codex (`codex`), OpenCode (`opencode`), Pi (`pi`), Hermes (`hermes`), Antigravity CLI (`agy`), Gemini CLI (`gemini`), Aider (`aider`), and Amazon Q (`q`) via a 4-tier detection cascade (`OSC` -> `HOOK` -> `OSC94` -> `HEUR`).
 - **Vim-style interaction & Git Diff review**: Navigate panes with `h`/`l`, scroll history with `j`/`k`/`Ctrl+f`/`Ctrl+b`, yank with visual selection (`v`/`V`/`Ctrl+v` + `y`), approve prompts inline (`a`), compose prompts with image paste (`i`), rename agents (`,`), and inspect Unified or Side-by-Side git diffs (`D`).
 - **Launch agents with git worktrees**: Spawn new local or remote agents (`N`/`+`) with interactive directory filtering, automatic git worktree creation, and dynamic preview sizing.
 
 ## Downloads & Installation
 
-Prebuilt binaries, native installers (`.pkg`, `.deb`, `.rpm`, `.msi`), and `SHA256SUMS.txt` are published on the **[GitHub Releases (Downloads) page](https://github.com/savagesmc/atm/releases)** (latest: [releases/latest](https://github.com/savagesmc/atm/releases/latest)).
+Prebuilt binaries, native installers (`.pkg`, `.deb`, `.rpm`, `.msi`), and `SHA256SUMS.txt` are published on the **[GitHub Releases (Downloads) page](https://github.com/savagesmc/atm/releases)** (latest formal release: [releases/latest](https://github.com/savagesmc/atm/releases/latest), rolling staging pre-release: [releases/tag/staging](https://github.com/savagesmc/atm/releases/tag/staging)).
 
 ### Shell Installer (macOS and Linux)
 
+Latest formal release:
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/savagesmc/atm/main/install.sh | sh
+```
+
+Rolling `staging` pre-release (rebuilt automatically on every merge to `staging`):
+
+```sh
+curl -fsSL https://github.com/savagesmc/atm/releases/download/staging/install.sh | ATM_VERSION=staging sh
 ```
 
 ### Homebrew (macOS and Linux)
