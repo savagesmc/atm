@@ -115,12 +115,14 @@ Run local, Docker multi-host, and Linux package suites sequentially:
 - `ssh`: Tests OpenSSH transport, remote uploads, remote launch, and remote hooks.
 - `fault`: Stops and restarts remote `sshd` to verify `[offline]` state detection and recovery.
 - `windows`: Runs natively on Windows (Vagrant Windows VM or `windows-latest` CI).
+- `web`: Runs Playwright desktop and mobile UI tests against the embedded `atm serve` workspace.
 
 ## CI Automation
 
-The GitHub Actions workflow `.github/workflows/e2e.yml` executes four jobs:
+The GitHub Actions workflow `.github/workflows/e2e.yml` executes five jobs:
 
 1. `docker-e2e` on `ubuntu-latest` (`./scripts/e2e.sh docker`).
 2. `package-smoke` on `ubuntu-latest` (`./scripts/e2e.sh packages`).
 3. `macos-local-e2e` on `macos-latest` (`./scripts/e2e.sh local`).
 4. `windows-e2e` on `windows-latest` (`.\e2e\vagrant\run-windows-e2e.ps1` for ConPTY TUI, CLI, hooks, and WiX MSI smoke tests).
+5. `web-ui-e2e` on `ubuntu-latest` (`pytest e2e/tests/test_web_ui.py` for desktop and mobile web workspace checks).

@@ -18,4 +18,5 @@ markers = [
     "ssh: exercises real OpenSSH transport against remote containers",
     "fault: exercises SSH disconnect, offline backoff, and recovery",
     "windows: runs natively inside a Windows host or Vagrant Windows VM (ConPTY + MSI)",
+    "web: exercises the embedded atm serve web workspace in headless Chromium/Chrome via Playwright",
 ]
