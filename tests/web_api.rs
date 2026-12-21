@@ -195,20 +195,24 @@ async fn web_server_enforces_security_serves_spa_and_api_and_sse() {
     let host_hdr = format!("127.0.0.1:{}", addr.port());
     let token = server.token.clone();
 
-    // 1. Embedded SPA assets served cleanly.
+    // 1. Embedded SPA assets served cleanly with light workspace default and workspace landmarks.
     let (status, head, body) = send_raw_http(
         addr,
         &format!("GET / HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
     );
     assert_eq!(status, 200);
     assert!(head.to_ascii_lowercase().contains("text/html"));
-    assert!(body.contains("atm"));
+    assert!(body.contains(r#"data-theme="workspace-light""#));
+    assert!(body.contains("attention-list"));
+    assert!(body.contains("target-list"));
+    assert!(body.contains("session-list"));
 
     let (css_status, _, css_body) = send_raw_http(
         addr,
         &format!("GET /app.css HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
     );
     assert_eq!(css_status, 200);
+    assert!(css_body.contains(r#"[data-theme="workspace-light"]"#));
     assert!(css_body.contains("--bg"));
 
     let (js_status, _, js_body) = send_raw_http(
@@ -274,7 +278,24 @@ async fn web_server_enforces_security_serves_spa_and_api_and_sse() {
     );
     assert_eq!(cfg_status, 200);
     let cfg_json: serde_json::Value = serde_json::from_str(&cfg_body).expect("config json");
-    assert_eq!(cfg_json["themes"].as_array().unwrap().len(), 7);
+    let themes = cfg_json["themes"].as_array().unwrap();
+    assert_eq!(cfg_json["default_theme"], "workspace-light");
+    assert_eq!(themes.len(), 8);
+    assert_eq!(themes[0], "workspace-light");
+    for dark_theme in [
+        "terminal",
+        "midnight",
+        "tokyo-night",
+        "catppuccin-mocha",
+        "gruvbox-dark",
+        "nord",
+        "rose-pine",
+    ] {
+        assert!(
+            themes.iter().any(|t| t == dark_theme),
+            "missing preserved theme {dark_theme}"
+        );
+    }
     assert_eq!(cfg_json["read_only"], false);
 
     let (pane_status, _, pane_body) = send_raw_http(

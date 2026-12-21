@@ -77,3 +77,24 @@ jobs:
         shell: pwsh
         run: |
           .\e2e\vagrant\run-windows-e2e.ps1 -RepoRoot (Get-Location).Path
+
+  web-ui-e2e:
+    name: Web Workspace UI E2E (Desktop & Mobile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build atm binary
+        run: cargo build --locked
+      - name: Run Playwright desktop and mobile UI tests
+        run: |
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            uv run --with playwright playwright install chromium
+          fi
+          uv run --with "pytest>=8.3,<10" --with "pyte>=0.8.2,<1" --with playwright \
+            pytest e2e/tests/test_web_ui.py

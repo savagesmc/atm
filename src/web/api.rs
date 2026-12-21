@@ -33,6 +33,7 @@ use crate::web::security::{
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_CSS: &str = include_str!("assets/app.css");
 const APP_JS: &str = include_str!("assets/app.js");
+pub const WEB_DEFAULT_THEME: &str = "workspace-light";
 
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -423,11 +424,14 @@ async fn route_api(req: &HttpRequest, state: &WebAppState) -> HttpResponse {
 
 fn handle_get_config(state: &WebAppState) -> HttpResponse {
     let snap = state.supervisor.snapshot();
-    let themes: Vec<&str> = ThemeName::all().iter().map(|t| t.as_str()).collect();
+    let mut themes: Vec<&str> = Vec::with_capacity(ThemeName::all().len() + 1);
+    themes.push(WEB_DEFAULT_THEME);
+    themes.extend(ThemeName::all().iter().map(|t| t.as_str()));
     HttpResponse::ok_json(&serde_json::json!({
         "version": env!("ATM_VERSION"),
         "read_only": state.read_only,
-        "default_theme": state.config.theme.as_str(),
+        "default_theme": WEB_DEFAULT_THEME,
+        "tui_theme": state.config.theme.as_str(),
         "preview_colors": state.config.preview_colors.as_str(),
         "themes": themes,
         "hosts": snap.hosts,

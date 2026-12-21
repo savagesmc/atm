@@ -1,20 +1,47 @@
 (() => {
   "use strict";
 
+  const DEFAULT_WEB_THEME = "workspace-light";
+  const THEME_LABELS = {
+    "workspace-light": "Workspace Light",
+    "terminal": "Terminal",
+    "midnight": "Midnight",
+    "tokyo-night": "Tokyo Night",
+    "catppuccin-mocha": "Catppuccin Mocha",
+    "gruvbox-dark": "Gruvbox Dark",
+    "nord": "Nord",
+    "rose-pine": "Rose Pine",
+  };
+
+  // Apply persisted theme immediately on load before initial paint completes.
+  const initialStoredTheme = localStorage.getItem("atm_theme");
+  if (initialStoredTheme) {
+    document.documentElement.setAttribute("data-theme", initialStoredTheme);
+  }
+
   const state = {
     snapshot: { hosts: [], panes: [], worktree_conflicts: [], pr_statuses: [] },
-    config: { themes: ["tokyo-night"], read_only: false, default_theme: "tokyo-night", version: "" },
+    config: {
+      themes: [DEFAULT_WEB_THEME],
+      read_only: false,
+      default_theme: DEFAULT_WEB_THEME,
+      version: "",
+    },
+    selectedTarget: "all",
     selectedKey: null,
     pinnedKey: null,
     filter: "all",
     search: "",
+    searchTarget: "all",
+    searchState: "all",
+    searchOpen: false,
     wrap: true,
     diffOpen: false,
     diffScope: "working",
     diffLayout: "unified",
     diffData: null,
     qaOpen: false,
-    composeOpen: false,
+    composeOpen: true,
     attachments: [],
     notifyEnabled: false,
     eventSource: null,
@@ -33,29 +60,85 @@
       .replace(/"/g, "&quot;");
   }
 
-  // ANSI-to-HTML pipeline supporting 16-color, 256-color, truecolor, and SGR attributes.
-  const ANSI_16 = [
+  function formatRelativeTime(isoOrDate) {
+    if (!isoOrDate) return "";
+    const ts = typeof isoOrDate === "number" ? isoOrDate : Date.parse(isoOrDate);
+    if (!Number.isFinite(ts)) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 45) return "just now";
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return `${Math.floor(diffSec / 86400)}d ago`;
+  }
+
+  function formatCompactCount(n) {
+    if (n == null || !Number.isFinite(n)) return "";
+    if (n < 1000) return String(n);
+    if (n < 1_000_000) {
+      const k = n / 1000;
+      return k >= 100 ? `${Math.round(k)}k` : `${k.toFixed(1).replace(/\.0$/, "")}k`;
+    }
+    const m = n / 1_000_000;
+    return m >= 100 ? `${Math.round(m)}M` : `${m.toFixed(1).replace(/\.0$/, "")}M`;
+  }
+
+  function shortenPath(rawPath) {
+    if (!rawPath) return "";
+    const normalized = String(rawPath).replace(/\\/g, "/");
+    const homeMatch = normalized.match(/^\/(?:Users|home)\/[^/]+(\/.*)?$/);
+    const compact = homeMatch ? `~${homeMatch[1] || ""}` : normalized;
+    const parts = compact.split("/").filter(Boolean);
+    if (parts.length <= 3) return compact;
+    return `${parts[0] === "~" ? "~/" : ".../"}${parts.slice(-2).join("/")}`;
+  }
+
+  function isLightThemeActive() {
+    return document.documentElement.getAttribute("data-theme") === DEFAULT_WEB_THEME;
+  }
+
+  // Theme-aware ANSI-to-HTML pipeline supporting 16-color, 256-color, truecolor, and SGR attributes.
+  const ANSI_16_DARK = [
     "#1e222a", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#dcdfe4",
     "#5c6370", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#ffffff",
   ];
+  const ANSI_16_LIGHT = [
+    "#232620", "#b83232", "#266e2c", "#985e08", "#1d5fa7", "#7e3c98", "#176f7c", "#595e55",
+    "#6d7268", "#cc3333", "#2d7a31", "#a86408", "#2563eb", "#8b3fb0", "#0e7490", "#1c1e1a",
+  ];
 
-  function ansi256ToHex(n) {
-    if (n < 16) return ANSI_16[n] || "#dcdfe4";
+  function adaptRgbForLight(r, g, b) {
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    if (lum <= 0.68) return `rgb(${r},${g},${b})`;
+    const scale = 0.52 / lum;
+    return `rgb(${Math.round(r * scale)},${Math.round(g * scale)},${Math.round(b * scale)})`;
+  }
+
+  function ansi256ToCss(n, lightMode, isFg) {
+    const pal = lightMode ? ANSI_16_LIGHT : ANSI_16_DARK;
+    if (n < 16) return pal[n] || pal[7];
     if (n >= 232) {
       const v = 8 + (n - 232) * 10;
-      return `rgb(${v},${v},${v})`;
+      return lightMode && isFg ? adaptRgbForLight(v, v, v) : `rgb(${v},${v},${v})`;
     }
     const idx = n - 16;
-    const r = Math.floor(idx / 36);
-    const g = Math.floor((idx % 36) / 6);
-    const b = idx % 6;
     const steps = [0, 95, 135, 175, 215, 255];
-    return `rgb(${steps[r]},${steps[g]},${steps[b]})`;
+    const r = steps[Math.floor(idx / 36)];
+    const g = steps[Math.floor((idx % 36) / 6)];
+    const b = steps[idx % 6];
+    return lightMode && isFg ? adaptRgbForLight(r, g, b) : `rgb(${r},${g},${b})`;
+  }
+
+  function stripAnsi(raw) {
+    if (!raw) return "";
+    return raw
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   }
 
   function ansiToHtml(raw) {
-    if (!raw) return '<span class="muted">(waiting for pane capture...)</span>';
-    // Strip OSC and non-SGR CSI sequences safely before SGR rendering.
+    if (!raw) return '<span class="muted">(waiting for session output...)</span>';
+    const lightMode = isLightThemeActive();
+    const pal = lightMode ? ANSI_16_LIGHT : ANSI_16_DARK;
     const cleaned = raw
       .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
       .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, "");
@@ -100,20 +183,21 @@
         else if (c === 22) { bold = false; dim = false; }
         else if (c === 23) italic = false;
         else if (c === 24) underline = false;
-        else if (c >= 30 && c <= 37) fg = ANSI_16[c - 30];
+        else if (c >= 30 && c <= 37) fg = pal[c - 30];
         else if (c === 39) fg = null;
-        else if (c >= 40 && c <= 47) bg = ANSI_16[c - 40];
+        else if (c >= 40 && c <= 47) bg = ANSI_16_DARK[c - 40];
         else if (c === 49) bg = null;
-        else if (c >= 90 && c <= 97) fg = ANSI_16[c - 90 + 8];
-        else if (c >= 100 && c <= 107) bg = ANSI_16[c - 100 + 8];
+        else if (c >= 90 && c <= 97) fg = pal[c - 90 + 8];
+        else if (c >= 100 && c <= 107) bg = ANSI_16_DARK[c - 100 + 8];
         else if (c === 38 && codes[i + 1] === 5 && i + 2 < codes.length) {
-          fg = ansi256ToHex(codes[i + 2]);
+          fg = ansi256ToCss(codes[i + 2], lightMode, true);
           i += 2;
         } else if (c === 48 && codes[i + 1] === 5 && i + 2 < codes.length) {
-          bg = ansi256ToHex(codes[i + 2]);
+          bg = ansi256ToCss(codes[i + 2], false, false);
           i += 2;
         } else if (c === 38 && codes[i + 1] === 2 && i + 4 < codes.length) {
-          fg = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`;
+          const [r, g, b] = [codes[i + 2], codes[i + 3], codes[i + 4]];
+          fg = lightMode && !bg ? adaptRgbForLight(r, g, b) : `rgb(${r},${g},${b})`;
           i += 4;
         } else if (c === 48 && codes[i + 1] === 2 && i + 4 < codes.length) {
           bg = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`;
@@ -126,21 +210,65 @@
   }
 
   function stateInfo(agentState) {
-    if (!agentState) return { kind: "idle", label: "IDLE", detail: "" };
+    if (!agentState) return { kind: "idle", label: "IDLE", attentionTag: "", detail: "" };
     if (typeof agentState === "string") {
-      return { kind: agentState.toLowerCase(), label: agentState.toUpperCase(), detail: "" };
+      const kind = agentState.toLowerCase();
+      return { kind, label: kind.toUpperCase(), attentionTag: kind.toUpperCase(), detail: "" };
     }
     const kind = (agentState.state || "idle").toLowerCase();
     const labelMap = { waiting: "WAIT", error: "ERR", done: "DONE", working: "WORK", idle: "IDLE" };
+    let attentionTag = labelMap[kind] || kind.toUpperCase();
+    if (kind === "waiting" && agentState.kind) {
+      attentionTag = String(agentState.kind).toUpperCase();
+    } else if (kind === "error") {
+      attentionTag = "ERROR";
+    } else if (kind === "done") {
+      attentionTag = "REVIEW";
+    }
     return {
       kind,
       label: labelMap[kind] || kind.toUpperCase(),
+      attentionTag,
       detail: agentState.detail || "",
     };
   }
 
+  function isAttentionPane(pane) {
+    const kind = stateInfo(pane.state).kind;
+    return kind === "waiting" || kind === "error" || kind === "done";
+  }
+
+  function urgencyRank(pane) {
+    const kind = stateInfo(pane.state).kind;
+    const order = { waiting: 0, error: 1, done: 2, working: 3, idle: 4 };
+    return order[kind] ?? 5;
+  }
+
+  function paneDisplayTitle(pane) {
+    if (pane.raw.custom_name && pane.raw.custom_name.trim()) return pane.raw.custom_name.trim();
+    const meta = (pane.raw.agent_metadata || []).find(
+      (m) => m.agent && m.agent.toLowerCase() === String(pane.agent || "").toLowerCase()
+    );
+    if (meta && meta.title && meta.title.trim()) return meta.title.trim();
+    if (pane.raw.pane_title && pane.raw.pane_title.trim()) return pane.raw.pane_title.trim();
+    return pane.raw.session_name;
+  }
+
+  function paneModelName(pane) {
+    const meta = (pane.raw.agent_metadata || []).find(
+      (m) => m.agent && m.agent.toLowerCase() === String(pane.agent || "").toLowerCase()
+    );
+    return meta && meta.model ? meta.model : "";
+  }
+
   function setStatus(msg) {
     el("status-message").textContent = msg;
+  }
+
+  function setMobileDrawerOpen(open) {
+    el("nav-drawer").classList.toggle("open", open);
+    el("mobile-backdrop").classList.toggle("hidden", !open);
+    el("mobile-nav-btn").setAttribute("aria-expanded", String(open));
   }
 
   async function api(path, opts = {}) {
@@ -163,37 +291,70 @@
     return data;
   }
 
-  function applyTheme(name) {
-    document.documentElement.setAttribute("data-theme", name);
-    localStorage.setItem("atm_theme", name);
+  function applyTheme(name, persist = true) {
+    const root = document.documentElement;
+    root.classList.add("theme-switching");
+    root.setAttribute("data-theme", name);
+    // Flush styles synchronously so controls switch themes cleanly in one frame.
+    void root.offsetWidth;
+    root.classList.remove("theme-switching");
+    if (persist) {
+      localStorage.setItem("atm_theme", name);
+    }
     const sel = el("theme-select");
     if (sel && sel.value !== name) sel.value = name;
+    renderPreviews();
   }
 
-  function visiblePanes() {
+  function allPanes() {
+    return state.snapshot.panes || [];
+  }
+
+  function attentionPanes() {
+    return allPanes()
+      .filter(isAttentionPane)
+      .sort((a, b) => {
+        const diff = urgencyRank(a) - urgencyRank(b);
+        if (diff !== 0) return diff;
+        return Date.parse(b.state_since || 0) - Date.parse(a.state_since || 0);
+      });
+  }
+
+  function matchesQuery(pane, query) {
+    if (!query) return true;
+    const st = stateInfo(pane.state);
+    const hay = [
+      pane.key.host,
+      pane.key.pane_id,
+      pane.agent,
+      pane.raw.session_name,
+      pane.raw.custom_name || "",
+      pane.raw.pane_current_path,
+      pane.raw.pane_title,
+      paneDisplayTitle(pane),
+      st.detail,
+      stripAnsi(pane.raw.captured_ansi || "").slice(-600),
+    ].join(" ").toLowerCase();
+    return hay.includes(query);
+  }
+
+  function visibleSessions() {
     const q = state.search.trim().toLowerCase();
-    return (state.snapshot.panes || []).filter((p) => {
-      const st = stateInfo(p.state);
-      if (state.filter === "attention" && !["waiting", "error", "done"].includes(st.kind)) {
-        return false;
-      }
-      if (!q) return true;
-      const hay = [
-        p.key.host,
-        p.key.pane_id,
-        p.agent,
-        p.raw.session_name,
-        p.raw.custom_name || "",
-        p.raw.pane_current_path,
-        p.raw.pane_title,
-        st.detail,
-      ].join(" ").toLowerCase();
-      return hay.includes(q);
-    });
+    return allPanes()
+      .filter((p) => {
+        if (state.selectedTarget !== "all" && p.key.host !== state.selectedTarget) {
+          return false;
+        }
+        const st = stateInfo(p.state);
+        if (state.filter === "attention" && !isAttentionPane(p)) return false;
+        if (state.filter === "working" && st.kind !== "working") return false;
+        return matchesQuery(p, q);
+      })
+      .sort((a, b) => urgencyRank(a) - urgencyRank(b));
   }
 
   function findPane(keyStr) {
-    return (state.snapshot.panes || []).find((p) => paneKeyStr(p.key) === keyStr) || null;
+    return allPanes().find((p) => paneKeyStr(p.key) === keyStr) || null;
   }
 
   function prForPane(keyStr) {
@@ -206,70 +367,279 @@
     );
   }
 
-  function renderHosts() {
-    const wrap = el("host-pills");
-    wrap.innerHTML = (state.snapshot.hosts || [])
-      .map((h) => {
-        const ok = h.health && h.health.status === "connected";
-        const cls = ok ? "ok" : h.health && h.health.status === "offline" ? "err" : "";
-        return `<span class="host-pill ${cls}">${escapeHtml(h.name)} (${h.agent_count})</span>`;
+  function renderAttentionQueue() {
+    const items = attentionPanes();
+    const countEl = el("attention-count");
+    countEl.textContent = String(items.length);
+    countEl.classList.toggle("zero", items.length === 0);
+
+    const mobileDot = el("mobile-attn-dot");
+    mobileDot.textContent = String(items.length);
+    mobileDot.classList.toggle("hidden", items.length === 0);
+
+    const list = el("attention-list");
+    if (!items.length) {
+      list.innerHTML = '<div class="attention-empty">All clear — no sessions need attention.</div>';
+      return;
+    }
+
+    list.innerHTML = items
+      .map((p) => {
+        const k = paneKeyStr(p.key);
+        const st = stateInfo(p.state);
+        const isSel = k === state.selectedKey;
+        const when = formatRelativeTime(p.state_since || p.last_seen);
+        return `
+          <button class="attention-card ${st.kind} ${isSel ? "selected" : ""}" type="button" data-key="${escapeHtml(k)}">
+            <div class="attention-card-top">
+              <span class="attention-card-title">${escapeHtml(paneDisplayTitle(p))}</span>
+              <span class="attention-kind">${escapeHtml(st.attentionTag)}</span>
+            </div>
+            <div class="attention-card-meta">
+              <span>${escapeHtml(p.key.host)}</span>
+              <span>${escapeHtml(when || p.agent)}</span>
+            </div>
+          </button>`;
       })
       .join("");
+
+    list.querySelectorAll(".attention-card").forEach((node) => {
+      node.addEventListener("click", () => {
+        const key = node.getAttribute("data-key");
+        const pane = findPane(key);
+        if (pane && state.selectedTarget !== "all" && state.selectedTarget !== pane.key.host) {
+          state.selectedTarget = pane.key.host;
+        }
+        selectPane(key);
+        setMobileDrawerOpen(false);
+      });
+    });
   }
 
-  function renderRoster() {
-    const panes = visiblePanes();
-    el("roster-title").textContent = `AGENTS (${panes.length})`;
+  function renderTargets() {
+    const hosts = state.snapshot.hosts || [];
+    const panes = allPanes();
+    if (state.selectedTarget !== "all" && !hosts.some((h) => h.name === state.selectedTarget)) {
+      state.selectedTarget = "all";
+    }
+
+    el("target-count").textContent = String(hosts.length);
+    el("scope-pill").textContent = state.selectedTarget === "all" ? "All targets" : state.selectedTarget;
+
+    // Keep search popover target selector synced with current hosts.
+    const searchSel = el("search-target-filter");
+    const prevVal = state.searchTarget;
+    searchSel.innerHTML =
+      '<option value="all">All targets</option>' +
+      hosts.map((h) => `<option value="${escapeHtml(h.name)}">${escapeHtml(h.name)}</option>`).join("");
+    searchSel.value = hosts.some((h) => h.name === prevVal) ? prevVal : "all";
+    state.searchTarget = searchSel.value;
+
+    const allConnected = hosts.some((h) => h.health && h.health.status === "connected");
+    const anyOffline = hosts.some((h) => h.health && h.health.status === "offline");
+    const allHealthCls = anyOffline ? "degraded" : allConnected ? "connected" : "connecting";
+    const totalAttn = attentionPanes().length;
+
+    const cards = [
+      `
+        <button class="target-card ${state.selectedTarget === "all" ? "selected" : ""}" type="button" data-target="all">
+          <div class="target-card-top">
+            <span class="target-name-wrap">
+              <span class="health-dot ${allHealthCls}"></span>
+              <span class="target-name">All targets</span>
+            </span>
+            <span class="target-count-chip">${panes.length}</span>
+          </div>
+          <div class="target-sub">
+            <span>${hosts.length} target${hosts.length === 1 ? "" : "s"}</span>
+            ${totalAttn ? `<span class="target-attn-tag">${totalAttn} attention</span>` : ""}
+          </div>
+        </button>
+      `,
+    ];
+
+    for (const h of hosts) {
+      const healthStatus = (h.health && h.health.status) || "connecting";
+      const healthText = healthStatus === "connected" ? "online" : healthStatus;
+      const recency = h.last_ok ? formatRelativeTime(h.last_ok) : "";
+      const hostPanes = panes.filter((p) => p.key.host === h.name);
+      const attnCount = hostPanes.filter(isAttentionPane).length;
+      const hasErr = hostPanes.some((p) => stateInfo(p.state).kind === "error");
+      const metaLeft = [healthText, recency].filter(Boolean).join(" · ");
+      cards.push(`
+        <button class="target-card ${state.selectedTarget === h.name ? "selected" : ""}" type="button" data-target="${escapeHtml(h.name)}">
+          <div class="target-card-top">
+            <span class="target-name-wrap">
+              <span class="health-dot ${escapeHtml(healthStatus)}"></span>
+              <span class="target-name">${escapeHtml(h.name)}</span>
+            </span>
+            <span class="target-count-chip">${h.agent_count}</span>
+          </div>
+          <div class="target-sub">
+            <span>${escapeHtml(metaLeft)}</span>
+            ${attnCount ? `<span class="target-attn-tag ${hasErr ? "err" : ""}">${attnCount} attn</span>` : ""}
+          </div>
+        </button>
+      `);
+    }
+
+    const list = el("target-list");
+    list.innerHTML = cards.join("");
+    list.querySelectorAll(".target-card").forEach((node) => {
+      node.addEventListener("click", () => {
+        selectTarget(node.getAttribute("data-target"));
+      });
+    });
+  }
+
+  function selectTarget(targetName) {
+    state.selectedTarget = targetName || "all";
+    const sessions = visibleSessions();
+    if (!sessions.some((p) => paneKeyStr(p.key) === state.selectedKey)) {
+      state.selectedKey = sessions.length ? paneKeyStr(sessions[0].key) : null;
+    }
+    renderAll();
+    if (state.selectedKey) {
+      syncSelectedPaneBackend(state.selectedKey);
+    }
+  }
+
+  function renderSessions() {
+    const sessions = visibleSessions();
+    const hosts = state.snapshot.hosts || [];
+    const targetObj = hosts.find((h) => h.name === state.selectedTarget);
+
+    el("session-scope-title").textContent =
+      state.selectedTarget === "all" ? "All targets" : state.selectedTarget;
+    if (targetObj) {
+      const health = (targetObj.health && targetObj.health.status) === "connected"
+        ? "online"
+        : (targetObj.health && targetObj.health.status) || "connecting";
+      el("session-scope-subtitle").textContent =
+        `${health} · ${sessions.length} session${sessions.length === 1 ? "" : "s"}`;
+    } else {
+      el("session-scope-subtitle").textContent =
+        `${sessions.length} session${sessions.length === 1 ? "" : "s"} across ${hosts.length} target${hosts.length === 1 ? "" : "s"}`;
+    }
+
     if (!state.selectedKey || !findPane(state.selectedKey)) {
-      state.selectedKey = panes.length ? paneKeyStr(panes[0].key) : null;
+      state.selectedKey = sessions.length ? paneKeyStr(sessions[0].key) : null;
     }
     if (state.pinnedKey && !findPane(state.pinnedKey)) {
       state.pinnedKey = null;
     }
 
-    const list = el("roster-list");
-    if (!panes.length) {
-      list.innerHTML = '<div class="muted" style="padding:14px;">No active agent panes.</div>';
+    const list = el("session-list");
+    if (!sessions.length) {
+      const targetHint =
+        state.selectedTarget === "all" ? "any target" : `target ${state.selectedTarget}`;
+      const canLaunch = !state.config.read_only;
+      list.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-state-title">No sessions found</div>
+          <div class="empty-state-body">No matching agent sessions on ${escapeHtml(targetHint)}.</div>
+          ${canLaunch ? '<button id="empty-launch-btn" class="mini-btn accent" type="button">+ Launch session</button>' : ""}
+        </div>`;
+      const btn = el("empty-launch-btn");
+      if (btn) btn.addEventListener("click", openLaunchModal);
       return;
     }
 
-    list.innerHTML = panes
+    list.innerHTML = sessions
       .map((p) => {
         const k = paneKeyStr(p.key);
         const st = stateInfo(p.state);
-        const title = p.raw.custom_name || p.raw.pane_title || p.raw.session_name;
+        const title = paneDisplayTitle(p);
         const pr = prForPane(k);
         const conflicts = conflictsForPane(k);
         const isSel = k === state.selectedKey;
         const isPin = k === state.pinnedKey;
         const prHtml = pr
-          ? `<span class="pr-badge ${pr.badge.ci}">#${pr.badge.number}</span>`
+          ? `<span class="pr-badge ${escapeHtml(pr.badge.ci)}">#${pr.badge.number}</span>`
           : "";
         const confHtml = conflicts.length
-          ? `<span class="conflict-pill">!${conflicts.length} conflict</span>`
+          ? `<span class="conflict-pill">!${conflicts.length}</span>`
           : "";
         const pinHtml = isPin ? '<span class="pin-badge">PIN</span>' : "";
+        const targetChip =
+          state.selectedTarget === "all"
+            ? `<span>${escapeHtml(p.key.host)}</span>`
+            : "";
+        const shortDir = shortenPath(p.raw.pane_current_path);
         return `
-          <div class="roster-item ${isSel ? "selected" : ""}" data-key="${escapeHtml(k)}">
-            <div class="roster-row-top">
+          <button class="session-item ${isSel ? "selected" : ""}" type="button" data-key="${escapeHtml(k)}">
+            <div class="session-row-top">
               <span class="state-badge ${st.kind}">${st.label}</span>
-              <span class="roster-title">${escapeHtml(title)}</span>
+              <span class="session-title">${escapeHtml(title)}</span>
             </div>
-            <div class="roster-row-meta">
+            <div class="session-row-meta">
+              <span class="agent-tag">${escapeHtml(p.agent)}</span>
+              ${targetChip}
               ${pinHtml}${confHtml}${prHtml}
-              <span>${escapeHtml(p.agent)}</span>
-              <span>${escapeHtml(p.key.host)}/${escapeHtml(p.raw.session_name)}:${p.raw.window_index}.${p.raw.pane_index}</span>
             </div>
-          </div>`;
+            ${shortDir ? `<div class="session-path">${escapeHtml(shortDir)}</div>` : ""}
+          </button>`;
       })
       .join("");
 
-    list.querySelectorAll(".roster-item").forEach((node) => {
+    list.querySelectorAll(".session-item").forEach((node) => {
       node.addEventListener("click", () => {
         selectPane(node.getAttribute("data-key"));
-        el("roster-panel").classList.remove("open");
+        setMobileDrawerOpen(false);
       });
     });
+  }
+
+  function renderContextFooter(active) {
+    const metricEl = el("context-metric");
+    const trackEl = el("context-bar-track");
+    const fillEl = el("context-bar-fill");
+    const detailEl = el("context-detail");
+
+    if (!active) {
+      metricEl.className = "context-metric muted";
+      metricEl.textContent = "No active session";
+      trackEl.classList.add("hidden");
+      detailEl.textContent = "Select a session to view context and telemetry.";
+      return;
+    }
+
+    const tok = active.tokens;
+    const pct =
+      tok && tok.context_percent != null
+        ? tok.context_percent
+        : tok && tok.context_used != null && tok.context_limit > 0
+          ? Math.min(100, Math.round((tok.context_used / tok.context_limit) * 100))
+          : null;
+
+    if (pct != null) {
+      const tone = pct >= 90 ? "danger" : pct >= 75 ? "warn" : "";
+      metricEl.className = `context-metric ${tone}`;
+      metricEl.textContent = `${pct}%`;
+      trackEl.classList.remove("hidden");
+      fillEl.className = `context-bar-fill ${tone}`;
+      fillEl.style.width = `${Math.max(2, Math.min(100, pct))}%`;
+      const parts = [];
+      if (tok.context_used != null && tok.context_limit != null) {
+        parts.push(`${formatCompactCount(tok.context_used)} / ${formatCompactCount(tok.context_limit)}`);
+      } else if (tok.context_used != null) {
+        parts.push(`${formatCompactCount(tok.context_used)} ctx`);
+      }
+      const model = paneModelName(active);
+      if (model) parts.push(model);
+      if (tok.cache_read_tokens != null) {
+        parts.push(`cache ${formatCompactCount(tok.cache_read_tokens)}`);
+      }
+      detailEl.textContent = parts.join(" · ") || `${active.agent} on ${active.key.host}`;
+      return;
+    }
+
+    trackEl.classList.add("hidden");
+    metricEl.className = "context-metric muted";
+    metricEl.textContent = `${active.agent} · ${active.key.host}`;
+    const model = paneModelName(active);
+    const coords = `${active.raw.session_name}:${active.raw.window_index}.${active.raw.pane_index}`;
+    detailEl.textContent = [model, coords].filter(Boolean).join(" · ");
   }
 
   function renderTerminalInto(container, pane) {
@@ -293,64 +663,161 @@
     grid.classList.toggle("split", Boolean(pinned));
     el("pinned-stage").classList.toggle("hidden", !pinned);
     if (pinned) {
-      el("pinned-title").textContent = `${pinned.key.host} | ${pinned.raw.session_name}:${pinned.raw.window_index}.${pinned.raw.pane_index} | ${pinned.agent}`;
+      el("pinned-title").textContent = `${paneDisplayTitle(pinned)} · ${pinned.key.host} (${pinned.raw.session_name}:${pinned.raw.window_index}.${pinned.raw.pane_index})`;
       renderTerminalInto(el("pinned-terminal"), pinned);
     }
 
+    renderContextFooter(active);
+
     const badge = el("active-state-badge");
     const prEl = el("active-pr-badge");
-    const tokEl = el("active-tokens");
     const confEl = el("conflict-banner");
+    const copyPathBtn = el("copy-path-btn");
+    const pinBtn = el("pin-btn");
+    const diffBtn = el("diff-btn");
+
+    pinBtn.classList.toggle("active", Boolean(active && state.pinnedKey === state.selectedKey));
+    pinBtn.textContent = active && state.pinnedKey === state.selectedKey ? "Pinned" : "Pin";
+    diffBtn.classList.toggle("active", state.diffOpen);
 
     if (!active) {
       badge.className = "state-badge idle";
       badge.textContent = "IDLE";
-      el("active-title").textContent = "Select an agent pane";
+      el("active-title").textContent = "No session selected";
+      el("active-meta").textContent = "Choose a session from the workspace rail or launch a new one.";
       prEl.classList.add("hidden");
-      tokEl.classList.add("hidden");
       confEl.classList.add("hidden");
-      el("terminal-container").innerHTML =
-        '<span class="muted">No active agent pane selected. Press N to launch a new agent.</span>';
+      copyPathBtn.classList.add("hidden");
+      el("composer-bar").classList.add("hidden");
+      el("qa-bar").classList.add("hidden");
+      el("terminal-container").classList.remove("hidden");
+      el("diff-container").classList.add("hidden");
+      const canLaunch = !state.config.read_only;
+      el("terminal-container").innerHTML = `
+        <div class="stage-empty">
+          <h3>Calm workspace ready</h3>
+          <p>Select a target or session on the left to monitor terminal output, review git diffs, and send prompts.</p>
+          ${canLaunch ? '<button id="stage-empty-launch" class="tool-btn primary" type="button">+ Launch Session</button>' : ""}
+        </div>`;
+      const btn = el("stage-empty-launch");
+      if (btn) btn.addEventListener("click", openLaunchModal);
       return;
     }
 
     const st = stateInfo(active.state);
     badge.className = `state-badge ${st.kind}`;
     badge.textContent = st.label;
+    el("active-title").textContent = paneDisplayTitle(active);
 
-    const namePart = active.raw.custom_name ? `${active.raw.custom_name} | ` : "";
-    el("active-title").textContent = `${active.key.host} | ${namePart}${active.raw.session_name}:${active.raw.window_index}.${active.raw.pane_index} | ${active.agent} | ${active.raw.pane_current_path}`;
+    const model = paneModelName(active);
+    const metaParts = [
+      active.key.host,
+      active.agent,
+      `${active.raw.session_name}:${active.raw.window_index}.${active.raw.pane_index}`,
+      shortenPath(active.raw.pane_current_path),
+      model,
+    ].filter(Boolean);
+    el("active-meta").textContent = metaParts.join(" · ");
+    copyPathBtn.classList.toggle("hidden", !active.raw.pane_current_path);
 
     const pr = prForPane(state.selectedKey);
     if (pr) {
-      prEl.className = `pr-badge ${pr.badge.ci}`;
+      prEl.className = `pr-badge ${escapeHtml(pr.badge.ci)}`;
       prEl.textContent = `${pr.branch} #${pr.badge.number}`;
     } else {
       prEl.className = "pr-badge hidden";
-    }
-
-    if (active.tokens && active.tokens.context_percent != null) {
-      tokEl.textContent = `ctx ${active.tokens.context_percent}%`;
-      tokEl.classList.remove("hidden");
-    } else {
-      tokEl.classList.add("hidden");
     }
 
     const conflicts = conflictsForPane(state.selectedKey);
     if (conflicts.length) {
       const first = conflicts[0].path;
       const extra = conflicts.length > 1 ? ` (+${conflicts.length - 1} more)` : "";
-      confEl.textContent = `! Worktree conflict: ${first}${extra} also modified in another active worktree`;
+      confEl.textContent = `Worktree conflict: ${first}${extra} also modified in another active worktree`;
       confEl.classList.remove("hidden");
     } else {
       confEl.classList.add("hidden");
     }
+
+    const showComposer = !state.config.read_only && state.composeOpen;
+    el("composer-bar").classList.toggle("hidden", !showComposer);
+    el("compose-toggle-btn").classList.toggle("active", showComposer);
+    el("qa-bar").classList.toggle("hidden", state.config.read_only || !state.qaOpen);
+    el("qa-toggle-btn").classList.toggle("active", !state.config.read_only && state.qaOpen);
 
     el("terminal-container").classList.toggle("hidden", state.diffOpen);
     el("diff-container").classList.toggle("hidden", !state.diffOpen);
     if (!state.diffOpen) {
       renderTerminalInto(el("terminal-container"), active);
     }
+  }
+
+  function renderSearchPopover() {
+    const pop = el("search-popover");
+    pop.classList.toggle("hidden", !state.searchOpen);
+    if (!state.searchOpen) return;
+
+    const q = state.search.trim().toLowerCase();
+    const matches = allPanes()
+      .filter((p) => {
+        if (state.searchTarget !== "all" && p.key.host !== state.searchTarget) return false;
+        const st = stateInfo(p.state);
+        if (state.searchState === "attention" && !isAttentionPane(p)) return false;
+        if (state.searchState === "working" && st.kind !== "working") return false;
+        if (state.searchState === "idle" && st.kind !== "idle") return false;
+        return matchesQuery(p, q);
+      })
+      .sort((a, b) => urgencyRank(a) - urgencyRank(b))
+      .slice(0, 12);
+
+    const wrap = el("search-results");
+    if (!matches.length) {
+      wrap.innerHTML = '<div class="empty-state"><div class="empty-state-body">No matching sessions.</div></div>';
+      return;
+    }
+
+    wrap.innerHTML = matches
+      .map((p) => {
+        const k = paneKeyStr(p.key);
+        const st = stateInfo(p.state);
+        const when = formatRelativeTime(p.state_since || p.last_seen);
+        const snippet = st.detail || stripAnsi(p.raw.captured_ansi || "").trim().split("\n").pop() || "";
+        return `
+          <button class="search-result-item" type="button" data-key="${escapeHtml(k)}">
+            <div class="search-result-top">
+              <span class="search-result-title">${escapeHtml(paneDisplayTitle(p))}</span>
+              <span class="state-badge ${st.kind}">${st.label}</span>
+            </div>
+            <div class="search-result-meta">
+              <span>${escapeHtml(p.key.host)}</span>
+              <span>·</span>
+              <span>${escapeHtml(shortenPath(p.raw.pane_current_path) || p.raw.session_name)}</span>
+              ${when ? `<span>· ${escapeHtml(when)}</span>` : ""}
+            </div>
+            ${snippet ? `<div class="search-result-snippet">${escapeHtml(snippet.slice(0, 120))}</div>` : ""}
+          </button>`;
+      })
+      .join("");
+
+    wrap.querySelectorAll(".search-result-item").forEach((node) => {
+      node.addEventListener("click", () => {
+        const key = node.getAttribute("data-key");
+        const pane = findPane(key);
+        if (pane && state.selectedTarget !== "all" && state.selectedTarget !== pane.key.host) {
+          state.selectedTarget = pane.key.host;
+        }
+        state.searchOpen = false;
+        el("search-popover").classList.add("hidden");
+        selectPane(key);
+      });
+    });
+  }
+
+  function renderAll() {
+    renderAttentionQueue();
+    renderTargets();
+    renderSessions();
+    renderPreviews();
+    renderSearchPopover();
   }
 
   function renderDiff() {
@@ -371,7 +838,7 @@
       el("diff-branch").textContent = "Not a git repository";
       el("diff-stats").textContent = "";
       filesEl.innerHTML = "";
-      contentEl.innerHTML = '<div class="muted" style="padding:14px;">Selected pane directory is not a git repository.</div>';
+      contentEl.innerHTML = '<div class="muted" style="padding:14px;">Selected session directory is not a git repository.</div>';
       return;
     }
 
@@ -387,7 +854,7 @@
     filesEl.innerHTML = data.files
       .map(
         (f, i) =>
-          `<button class="diff-file-btn" data-file-idx="${i}"><span>${escapeHtml(f.path)}</span><span class="muted">+${f.additions}/-${f.deletions}</span></button>`
+          `<button class="diff-file-btn" type="button" data-file-idx="${i}"><span>${escapeHtml(f.path)}</span><span class="muted">+${f.additions}/-${f.deletions}</span></button>`
       )
       .join("");
     filesEl.querySelectorAll(".diff-file-btn").forEach((btn) => {
@@ -442,22 +909,24 @@
     }
   }
 
-  function selectPane(keyStr) {
-    if (!keyStr) return;
-    state.selectedKey = keyStr;
-    renderRoster();
-    renderPreviews();
+  function syncSelectedPaneBackend(keyStr) {
     const pane = findPane(keyStr);
-    if (pane) {
-      const host = encodeURIComponent(pane.key.host);
-      const pid = encodeURIComponent(pane.key.pane_id);
-      api(`/api/v1/panes/${host}/${pid}`).catch(() => {});
-      if (pane.unacked_done && !state.config.read_only) {
-        api(`/api/v1/panes/${host}/${pid}/ack`, { method: "POST" }).catch(() => {});
-      }
+    if (!pane) return;
+    const host = encodeURIComponent(pane.key.host);
+    const pid = encodeURIComponent(pane.key.pane_id);
+    api(`/api/v1/panes/${host}/${pid}`).catch(() => {});
+    if (pane.unacked_done && !state.config.read_only) {
+      api(`/api/v1/panes/${host}/${pid}/ack`, { method: "POST" }).catch(() => {});
     }
     if (state.diffOpen) loadDiff();
     reconnectEvents();
+  }
+
+  function selectPane(keyStr) {
+    if (!keyStr) return;
+    state.selectedKey = keyStr;
+    renderAll();
+    syncSelectedPaneBackend(keyStr);
   }
 
   function reconnectEvents() {
@@ -472,16 +941,14 @@
 
     es.onopen = () => {
       const pill = el("conn-pill");
-      pill.textContent = "LIVE";
+      pill.textContent = "Live";
       pill.className = "conn-pill live";
     };
 
     es.addEventListener("snapshot", (ev) => {
       try {
         state.snapshot = JSON.parse(ev.data);
-        renderHosts();
-        renderRoster();
-        renderPreviews();
+        renderAll();
       } catch (_) {}
     });
 
@@ -494,7 +961,7 @@
 
     es.onerror = () => {
       const pill = el("conn-pill");
-      pill.textContent = "RECONNECTING";
+      pill.textContent = "Reconnecting";
       pill.className = "conn-pill offline";
     };
   }
@@ -507,9 +974,9 @@
     const key = supEv.key ? paneKeyStr(supEv.key) : null;
     let title = "";
     let body = supEv.detail || "";
-    if (supEv.type === "became_waiting") title = `Agent Waiting (${supEv.agent || "agent"})`;
-    else if (supEv.type === "became_error") title = `Agent Error (${supEv.agent || "agent"})`;
-    else if (supEv.type === "became_done") title = `Agent Done (${supEv.agent || "agent"})`;
+    if (supEv.type === "became_waiting") title = `Session Waiting (${supEv.agent || "agent"})`;
+    else if (supEv.type === "became_error") title = `Session Error (${supEv.agent || "agent"})`;
+    else if (supEv.type === "became_done") title = `Session Done (${supEv.agent || "agent"})`;
     else return;
 
     const n = new Notification(title, { body });
@@ -530,7 +997,7 @@
         method: "POST",
         body: JSON.stringify({ key: k }),
       });
-      setStatus(`Sent key '${k}' to ${pane.agent} (${pane.key.pane_id})`);
+      setStatus(`Sent key '${k}' to ${paneDisplayTitle(pane)}`);
     } catch (err) {
       setStatus(`Key error: ${err.message}`);
     }
@@ -542,7 +1009,7 @@
     strip.innerHTML = state.attachments
       .map(
         (a, i) =>
-          `<span class="attachment-chip">${escapeHtml(a.filename)} <button class="mini-btn" data-rm="${i}">x</button></span>`
+          `<span class="attachment-chip">${escapeHtml(a.filename)} <button class="mini-btn" type="button" data-rm="${i}">x</button></span>`
       )
       .join("");
     strip.querySelectorAll("[data-rm]").forEach((btn) => {
@@ -588,17 +1055,21 @@
       el("composer-input").value = "";
       state.attachments = [];
       renderAttachments();
-      setStatus(`Sent prompt to ${pane.agent} (${pane.key.pane_id})`);
+      setStatus(`Sent prompt to ${paneDisplayTitle(pane)}`);
     } catch (err) {
       setStatus(`Prompt error: ${err.message}`);
     }
   }
 
   async function openLaunchModal() {
+    if (state.config.read_only) return;
     const hostSel = el("launch-host");
     const hosts = (state.snapshot.hosts || []).map((h) => h.name);
     if (!hosts.length) hosts.push("local");
     hostSel.innerHTML = hosts.map((h) => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`).join("");
+    if (state.selectedTarget !== "all" && hosts.includes(state.selectedTarget)) {
+      hostSel.value = state.selectedTarget;
+    }
     el("launch-error").classList.add("hidden");
     el("launch-modal").classList.remove("hidden");
     await inspectLaunchHost();
@@ -694,6 +1165,7 @@
       const res = await api("/api/v1/launch", { method: "POST", body: JSON.stringify(payload) });
       el("launch-modal").classList.add("hidden");
       setStatus(`Launched ${res.agent} on ${res.host} (${res.session_name}, ${res.pane_id})`);
+      state.selectedTarget = res.host;
       selectPane(`${res.host}:${res.pane_id}`);
     } catch (err) {
       el("launch-error").textContent = err.message;
@@ -702,26 +1174,63 @@
   }
 
   function wireControls() {
-    el("mobile-roster-btn").addEventListener("click", () => {
-      el("roster-panel").classList.toggle("open");
+    el("mobile-nav-btn").addEventListener("click", () => {
+      const open = !el("nav-drawer").classList.contains("open");
+      setMobileDrawerOpen(open);
     });
+    el("mobile-drawer-close").addEventListener("click", () => setMobileDrawerOpen(false));
+    el("mobile-backdrop").addEventListener("click", () => setMobileDrawerOpen(false));
 
-    el("search-input").addEventListener("input", (e) => {
+    // Search & discovery popover
+    const searchInput = el("search-input");
+    searchInput.addEventListener("focus", () => {
+      state.searchOpen = true;
+      renderSearchPopover();
+    });
+    searchInput.addEventListener("input", (e) => {
       state.search = e.target.value;
-      renderRoster();
+      state.searchOpen = true;
+      renderSessions();
+      renderSearchPopover();
+    });
+    el("scope-pill").addEventListener("click", () => {
+      if (state.selectedTarget !== "all") {
+        selectTarget("all");
+      } else {
+        state.searchOpen = !state.searchOpen;
+        renderSearchPopover();
+      }
+    });
+    el("search-target-filter").addEventListener("change", (e) => {
+      state.searchTarget = e.target.value;
+      renderSearchPopover();
+    });
+    el("search-state-filter").addEventListener("change", (e) => {
+      state.searchState = e.target.value;
+      renderSearchPopover();
+    });
+    document.addEventListener("click", (e) => {
+      if (!state.searchOpen) return;
+      const cluster = el("search-box").parentElement;
+      if (cluster && !cluster.contains(e.target)) {
+        state.searchOpen = false;
+        el("search-popover").classList.add("hidden");
+      }
     });
 
-    document.querySelectorAll(".roster-filters .chip").forEach((btn) => {
+    // Session filters
+    document.querySelectorAll(".session-filters .chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.filter = btn.getAttribute("data-filter");
-        document.querySelectorAll(".roster-filters .chip").forEach((b) =>
+        document.querySelectorAll(".session-filters .chip").forEach((b) =>
           b.classList.toggle("active", b === btn)
         );
-        renderRoster();
+        renderSessions();
+        renderPreviews();
       });
     });
 
-    el("theme-select").addEventListener("change", (e) => applyTheme(e.target.value));
+    el("theme-select").addEventListener("change", (e) => applyTheme(e.target.value, true));
 
     el("notify-btn").addEventListener("click", async () => {
       if (typeof Notification === "undefined") {
@@ -737,17 +1246,32 @@
       el("notify-btn").textContent = state.notifyEnabled ? "Notify: On" : "Notify: Off";
     });
 
+    el("copy-path-btn").addEventListener("click", async () => {
+      const pane = findPane(state.selectedKey);
+      if (!pane || !pane.raw.pane_current_path) return;
+      try {
+        await navigator.clipboard.writeText(pane.raw.pane_current_path);
+        setStatus(`Copied path: ${pane.raw.pane_current_path}`);
+      } catch (_) {
+        setStatus(pane.raw.pane_current_path);
+      }
+    });
+
     el("pin-btn").addEventListener("click", () => {
       if (!state.selectedKey) return;
       state.pinnedKey = state.pinnedKey === state.selectedKey ? null : state.selectedKey;
-      renderRoster();
+      renderSessions();
       renderPreviews();
       reconnectEvents();
     });
 
+    el("focus-pinned-btn").addEventListener("click", () => {
+      if (state.pinnedKey) selectPane(state.pinnedKey);
+    });
+
     el("unpin-btn").addEventListener("click", () => {
       state.pinnedKey = null;
-      renderRoster();
+      renderSessions();
       renderPreviews();
       reconnectEvents();
     });
@@ -779,12 +1303,12 @@
 
     el("qa-toggle-btn").addEventListener("click", () => {
       state.qaOpen = !state.qaOpen;
-      el("qa-bar").classList.toggle("hidden", !state.qaOpen);
+      renderPreviews();
     });
 
     el("compose-toggle-btn").addEventListener("click", () => {
       state.composeOpen = !state.composeOpen;
-      el("composer-bar").classList.toggle("hidden", !state.composeOpen);
+      renderPreviews();
       if (state.composeOpen) el("composer-input").focus();
     });
 
@@ -845,7 +1369,7 @@
           body: JSON.stringify({ name: el("rename-input").value }),
         });
         el("rename-modal").classList.add("hidden");
-        setStatus("Renamed pane.");
+        setStatus("Renamed session.");
       } catch (err) {
         setStatus(`Rename failed: ${err.message}`);
       }
@@ -853,6 +1377,7 @@
 
     // Launch wizard
     el("launch-btn").addEventListener("click", openLaunchModal);
+    el("new-session-btn").addEventListener("click", openLaunchModal);
     el("launch-cancel-btn").addEventListener("click", () => el("launch-modal").classList.add("hidden"));
     el("launch-host").addEventListener("change", inspectLaunchHost);
     el("launch-inspect-dir-btn").addEventListener("click", inspectLaunchDir);
@@ -883,54 +1408,70 @@
       }
     });
 
-    // TUI-parity keyboard shortcuts
+    // Keyboard shortcuts
     window.addEventListener("keydown", (e) => {
       const tag = (e.target && e.target.tagName) || "";
       if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) {
-        if (e.key === "Escape") e.target.blur();
+        if (e.key === "Escape") {
+          e.target.blur();
+          state.searchOpen = false;
+          el("search-popover").classList.add("hidden");
+        }
         return;
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-      const panes = visiblePanes();
-      const idx = panes.findIndex((p) => paneKeyStr(p.key) === state.selectedKey);
+      const sessions = visibleSessions();
+      const idx = sessions.findIndex((p) => paneKeyStr(p.key) === state.selectedKey);
 
-      if (e.key === "j" && panes.length) {
+      if (e.key === "j" && sessions.length) {
         e.preventDefault();
-        selectPane(paneKeyStr(panes[(idx + 1) % panes.length].key));
-      } else if (e.key === "k" && panes.length) {
+        selectPane(paneKeyStr(sessions[(idx + 1) % sessions.length].key));
+      } else if (e.key === "k" && sessions.length) {
         e.preventDefault();
-        selectPane(paneKeyStr(panes[(idx - 1 + panes.length) % panes.length].key));
-      } else if (e.key === "Tab" && panes.length) {
-        e.preventDefault();
-        const attn = panes.filter((p) => ["waiting", "error", "done"].includes(stateInfo(p.state).kind));
+        selectPane(paneKeyStr(sessions[(idx - 1 + sessions.length) % sessions.length].key));
+      } else if (e.key === "Tab") {
+        const attn = attentionPanes();
         if (attn.length) {
+          e.preventDefault();
           const cur = attn.findIndex((p) => paneKeyStr(p.key) === state.selectedKey);
-          selectPane(paneKeyStr(attn[(cur + 1) % attn.length].key));
+          const next = attn[(cur + 1) % attn.length];
+          if (state.selectedTarget !== "all" && state.selectedTarget !== next.key.host) {
+            state.selectedTarget = next.key.host;
+          }
+          selectPane(paneKeyStr(next.key));
         }
-      } else if (e.key === "a") {
+      } else if (e.key === "a" && !state.config.read_only) {
         e.preventDefault();
         el("qa-toggle-btn").click();
-      } else if (e.key === "i") {
+      } else if (e.key === "i" && !state.config.read_only) {
         e.preventDefault();
-        el("compose-toggle-btn").click();
+        state.composeOpen = true;
+        renderPreviews();
+        el("composer-input").focus();
+      } else if (e.key === "w") {
+        e.preventDefault();
+        el("wrap-btn").click();
+      } else if (e.key === "r") {
+        e.preventDefault();
+        el("refresh-btn").click();
       } else if (e.key === "D") {
         e.preventDefault();
         el("diff-btn").click();
       } else if (e.key === "S" && state.diffOpen) {
         e.preventDefault();
         el("diff-layout-btn").click();
-      } else if (e.key === "N") {
+      } else if (e.key === "N" && !state.config.read_only) {
         e.preventDefault();
         openLaunchModal();
-      } else if (e.key === ",") {
+      } else if (e.key === "," && !state.config.read_only) {
         e.preventDefault();
         el("rename-btn").click();
       } else if (e.key === "t") {
         e.preventDefault();
-        const themes = state.config.themes || ["tokyo-night"];
+        const themes = state.config.themes || [DEFAULT_WEB_THEME];
         const cur = themes.indexOf(document.documentElement.getAttribute("data-theme"));
-        applyTheme(themes[(cur + 1) % themes.length]);
+        applyTheme(themes[(cur + 1) % themes.length], true);
       } else if (e.key === "p") {
         e.preventDefault();
         el("pin-btn").click();
@@ -938,8 +1479,11 @@
         e.preventDefault();
         el("search-input").focus();
       } else if (e.key === "Escape") {
+        state.searchOpen = false;
+        el("search-popover").classList.add("hidden");
         el("rename-modal").classList.add("hidden");
         el("launch-modal").classList.add("hidden");
+        setMobileDrawerOpen(false);
       }
     });
   }
@@ -950,24 +1494,31 @@
       state.config = cfg;
       el("version-label").textContent = `atm v${cfg.version}`;
       el("readonly-pill").classList.toggle("hidden", !cfg.read_only);
+
+      const themes = Array.isArray(cfg.themes) && cfg.themes.length
+        ? cfg.themes
+        : [DEFAULT_WEB_THEME];
       const sel = el("theme-select");
-      sel.innerHTML = (cfg.themes || [])
-        .map((t) => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`)
+      sel.innerHTML = themes
+        .map((t) => `<option value="${escapeHtml(t)}">${escapeHtml(THEME_LABELS[t] || t)}</option>`)
         .join("");
-      const savedTheme = localStorage.getItem("atm_theme") || cfg.default_theme || "tokyo-night";
-      applyTheme(savedTheme);
+
+      const savedTheme = localStorage.getItem("atm_theme");
+      const defaultTheme = cfg.default_theme || DEFAULT_WEB_THEME;
+      const activeTheme = savedTheme && themes.includes(savedTheme) ? savedTheme : defaultTheme;
+      applyTheme(activeTheme, Boolean(savedTheme));
 
       if (cfg.read_only) {
         el("launch-btn").classList.add("hidden");
+        el("new-session-btn").classList.add("hidden");
         el("qa-toggle-btn").classList.add("hidden");
         el("compose-toggle-btn").classList.add("hidden");
         el("rename-btn").classList.add("hidden");
+        state.composeOpen = false;
       }
 
       state.snapshot = await api("/api/v1/snapshot");
-      renderHosts();
-      renderRoster();
-      renderPreviews();
+      renderAll();
       reconnectEvents();
     } catch (_) {
       // Auth modal is shown automatically on 401.
