@@ -19,7 +19,7 @@ use crate::web::{run_web_command, WebServerConfig, DEFAULT_WEB_PORT};
 #[derive(Debug, Parser)]
 #[command(
     name = "atm",
-    version,
+    version = env!("ATM_VERSION"),
     about = "Agentic Tmux Manager - monitor and manage AI coding agents in tmux"
 )]
 pub struct Cli {

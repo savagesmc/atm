@@ -99,8 +99,8 @@ detect_target() {
 resolve_tag() {
     if [ "$VERSION" != "latest" ]; then
         case "$VERSION" in
-            v*) printf '%s' "$VERSION" ;;
-            *) printf 'v%s' "$VERSION" ;;
+            [0-9]*) printf 'v%s' "$VERSION" ;;
+            *) printf '%s' "$VERSION" ;;
         esac
         return
     fi

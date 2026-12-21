@@ -425,7 +425,7 @@ fn handle_get_config(state: &WebAppState) -> HttpResponse {
     let snap = state.supervisor.snapshot();
     let themes: Vec<&str> = ThemeName::all().iter().map(|t| t.as_str()).collect();
     HttpResponse::ok_json(&serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": env!("ATM_VERSION"),
         "read_only": state.read_only,
         "default_theme": state.config.theme.as_str(),
         "preview_colors": state.config.preview_colors.as_str(),
