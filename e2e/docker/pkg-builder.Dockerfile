@@ -5,7 +5,7 @@ WORKDIR /build
 
 RUN cargo install --locked cargo-deb cargo-generate-rpm
 
-COPY Cargo.toml Cargo.lock README.md LICENSE ./
+COPY Cargo.toml Cargo.lock build.rs README.md LICENSE ./
 RUN mkdir -p src && \
     printf 'pub fn _stub() {}\n' > src/lib.rs && \
     printf 'fn main() {}\n' > src/main.rs && \
