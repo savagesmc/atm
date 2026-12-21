@@ -5,17 +5,24 @@
 # and WiX MSI packaging).
 #
 # Environment variables:
-#   ATM_WIN_BOX           Override the Windows Vagrant box name.
-#                         Defaults:
-#                           - Apple Silicon (arm64): parallels/windows-11-arm64
-#                           - x86_64 hosts:          gusztavvargadr/windows-11
-#   ATM_VAGRANT_COMM      Communicator: "winrm" (default) or "ssh".
-#   ATM_WIN_CPUS          Guest vCPU count (default: 4).
-#   ATM_WIN_MEMORY        Guest RAM in MB (default: 4096).
+#   ATM_WIN_BOX               Override the Windows Vagrant box name.
+#                             Defaults:
+#                               - Apple Silicon (arm64): parallels/windows-11-arm64
+#                               - x86_64 hosts:          gusztavvargadr/windows-11
+#   ATM_WIN_BOX_SERVER_URL    Optional custom Vagrant box registry URL.
+#   ATM_VAGRANT_COMM          Communicator: "winrm" (default) or "ssh".
+#   ATM_WIN_CPUS              Guest vCPU count (default: 4).
+#   ATM_WIN_MEMORY            Guest RAM in MB (default: 4096).
+#   ATM_LIBVIRT_STORAGE_POOL  Optional libvirt storage pool name (default: "default").
+#   ATM_LIBVIRT_NET           Optional libvirt management subnet CIDR (default: 192.168.121.0/24).
+#   ATM_LIBVIRT_CPU_MODE      libvirt CPU mode (default: "host-passthrough").
+#   ATM_LIBVIRT_VIDEO         libvirt video model (default: "vga").
+#   ATM_LIBVIRT_GRAPHICS      Optional libvirt graphics type (default: provider default "vnc").
 
 IS_ARM64 = RbConfig::CONFIG["host_cpu"].to_s.match?(/arm64|aarch64/i)
 DEFAULT_BOX = IS_ARM64 ? "parallels/windows-11-arm64" : "gusztavvargadr/windows-11"
 WIN_BOX = ENV.fetch("ATM_WIN_BOX", DEFAULT_BOX)
+WIN_BOX_SERVER_URL = ENV.fetch("ATM_WIN_BOX_SERVER_URL", "").strip
 WIN_CPUS = Integer(ENV.fetch("ATM_WIN_CPUS", "4"))
 WIN_MEMORY = Integer(ENV.fetch("ATM_WIN_MEMORY", "4096"))
 COMM = ENV.fetch("ATM_VAGRANT_COMM", "winrm")
@@ -52,6 +59,7 @@ end
 Vagrant.configure("2") do |config|
   config.vm.define "windows" do |win|
     win.vm.box = WIN_BOX
+    win.vm.box_server_url = WIN_BOX_SERVER_URL unless WIN_BOX_SERVER_URL.empty?
     win.vm.guest = :windows
     win.vm.communicator = COMM.to_sym
     win.vm.boot_timeout = 600
@@ -96,9 +104,25 @@ Vagrant.configure("2") do |config|
     end
 
     # libvirt / KVM (Linux hosts).
-    win.vm.provider "libvirt" do |lv|
+    # vagrant-libvirt assigns a direct guest IP on its management bridge, so
+    # default WinRM host forwarded ports are unnecessary and avoid SSH forwarding errors.
+    win.vm.provider "libvirt" do |lv, override|
+      lv.driver = "kvm"
+      lv.cpu_mode = ENV.fetch("ATM_LIBVIRT_CPU_MODE", "host-passthrough")
       lv.cpus = WIN_CPUS
       lv.memory = WIN_MEMORY
+      lv.video_type = ENV.fetch("ATM_LIBVIRT_VIDEO", "vga")
+      if (graphics = ENV["ATM_LIBVIRT_GRAPHICS"]) && !graphics.strip.empty?
+        lv.graphics_type = graphics.strip
+      end
+      if (pool = ENV["ATM_LIBVIRT_STORAGE_POOL"]) && !pool.strip.empty?
+        lv.storage_pool_name = pool.strip
+      end
+      if (net = ENV["ATM_LIBVIRT_NET"]) && !net.strip.empty?
+        lv.management_network_address = net.strip
+      end
+      override.vm.network "forwarded_port", guest: 5985, host: 55985, id: "winrm", disabled: true
+      override.vm.network "forwarded_port", guest: 5986, host: 55986, id: "winrm-ssl", disabled: true
     end
 
     win.vm.provision "shell",

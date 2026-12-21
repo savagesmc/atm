@@ -96,10 +96,14 @@ detect_vagrant_provider() {
   fi
   if command -v prlctl >/dev/null 2>&1; then
     echo "parallels"
+  elif [ "$(uname -s)" = "Linux" ] && command -v virsh >/dev/null 2>&1; then
+    echo "libvirt"
   elif command -v VBoxManage >/dev/null 2>&1; then
     echo "virtualbox"
   elif command -v vmrun >/dev/null 2>&1; then
     echo "vmware_desktop"
+  elif command -v virsh >/dev/null 2>&1; then
+    echo "libvirt"
   else
     echo "virtualbox"
   fi
@@ -108,6 +112,14 @@ detect_vagrant_provider() {
 default_bridge_host_for_provider() {
   case "$1" in
     parallels) echo "10.211.55.2" ;;
+    libvirt)
+      local gw=""
+      if command -v virsh >/dev/null 2>&1; then
+        gw="$(virsh -c qemu:///system net-dumpxml vagrant-libvirt 2>/dev/null \
+          | sed -n "s/.*<ip[^>]*address=['\"]\([^'\"]*\)['\"].*/\1/p" | head -n 1 || true)"
+      fi
+      echo "${gw:-192.168.121.1}"
+      ;;
     virtualbox) echo "10.0.2.2" ;;
     *) echo "10.0.2.2" ;;
   esac
@@ -123,6 +135,10 @@ Install Vagrant for your hypervisor:
     brew install --cask vagrant
     vagrant plugin install vagrant-parallels
 
+  Linux (x86_64 + KVM / libvirt):
+    # Install qemu-system-x86, libvirt-daemon-system, libvirt-clients, and vagrant
+    vagrant plugin install vagrant-libvirt winrm winrm-fs winrm-elevated
+
   macOS/Linux (x86_64 + VirtualBox):
     brew install --cask vagrant virtualbox   # or distro packages
 
@@ -134,7 +150,6 @@ EOF
 
   local provider bridge_host ubuntu_port fedora_port fedora_ctrl_port
   provider="$(detect_vagrant_provider)"
-  bridge_host="${ATM_SSH_BRIDGE_HOST:-$(default_bridge_host_for_provider "$provider")}"
   ubuntu_port="${ATM_WIN_UBUNTU_PORT:-2221}"
   fedora_port="${ATM_WIN_FEDORA_PORT:-2222}"
   fedora_ctrl_port="${ATM_WIN_FEDORA_CTRL_PORT:-2223}"
@@ -156,8 +171,13 @@ EOF
     > "$VAGRANT_DIR/.ephemeral/id_ed25519"
   chmod 600 "$VAGRANT_DIR/.ephemeral/id_ed25519"
 
-  echo "==> Booting Vagrant Windows VM (provider=${provider}, bridge=${bridge_host})..."
+  echo "==> Booting Vagrant Windows VM (provider=${provider})..."
   (cd "$VAGRANT_DIR" && vagrant up --provider="$provider")
+
+  # Resolve the bridge host IP after `vagrant up` so newly created libvirt
+  # networks are visible to `virsh net-dumpxml`.
+  bridge_host="${ATM_SSH_BRIDGE_HOST:-$(default_bridge_host_for_provider "$provider")}"
+  echo "==> Using SSH bridge host ${bridge_host} (ubuntu:${ubuntu_port}, fedora:${fedora_port})..."
 
   echo "==> Uploading workspace archive and ephemeral SSH key to Windows VM..."
   local repo_tar="$VAGRANT_DIR/.ephemeral/atm-repo.tar.gz"
