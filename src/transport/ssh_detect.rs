@@ -1,13 +1,26 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::process::Command;
 use tracing::debug;
+
+const SSH_CONFIG_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CanonicalSshEndpoint {
+    pub user: String,
+    pub hostname: String,
+    pub port: u16,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedSshHost {
     pub target: String,
     pub display_name: String,
+    pub canonical_endpoint: Option<CanonicalSshEndpoint>,
 }
 
 const OPTION_WITH_ARG: &str = "BbcDEeFIiJLlmoOpPQRSWw";
@@ -70,15 +83,133 @@ pub fn parse_active_ssh_targets(
         detected.push(DetectedSshHost {
             target,
             display_name,
+            canonical_endpoint: None,
         });
     }
 
     detected
 }
 
+/// Parses `ssh -G` output into a canonical `(user, hostname, port)` endpoint.
+pub fn parse_ssh_config_dump(stdout: &str) -> Option<CanonicalSshEndpoint> {
+    let mut user: Option<String> = None;
+    let mut hostname: Option<String> = None;
+    let mut port: u16 = 22;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        let Some((key, val)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "user" if user.is_none() => user = Some(val.to_string()),
+            "hostname" if hostname.is_none() => hostname = Some(val.to_ascii_lowercase()),
+            "port" => {
+                if let Ok(p) = val.parse::<u16>() {
+                    port = p;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(CanonicalSshEndpoint {
+        user: user?,
+        hostname: hostname?,
+        port,
+    })
+}
+
+/// Resolves an SSH target locally via `ssh -G -- <target>` (no network traffic).
+pub async fn resolve_ssh_endpoint(target: &str) -> Option<CanonicalSshEndpoint> {
+    let clean = target.trim();
+    if clean.is_empty()
+        || clean.starts_with('-')
+        || clean.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+
+    let child = Command::new("ssh")
+        .args(["-G", "--", clean])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+
+    let out = tokio::time::timeout(SSH_CONFIG_PROBE_TIMEOUT, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_ssh_config_dump(&stdout)
+}
+
+/// Deduplicates detected SSH hosts that resolve to the same canonical `(user, hostname, port)`
+/// endpoint (for example an `~/.ssh/config` alias and its raw IP address), preferring a friendly
+/// non-IP alias over a literal IP address, and filtering ignored canonical hostnames.
+pub fn deduplicate_detected_by_endpoint(
+    detected: Vec<DetectedSshHost>,
+    ignore_hosts: &[String],
+) -> Vec<DetectedSshHost> {
+    let ignored_lower: Vec<String> = ignore_hosts
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+
+    let mut out: Vec<DetectedSshHost> = Vec::with_capacity(detected.len());
+    let mut endpoint_to_idx: HashMap<CanonicalSshEndpoint, usize> = HashMap::new();
+
+    for item in detected {
+        if let Some(ep) = &item.canonical_endpoint {
+            let user_host = format!("{}@{}", ep.user, ep.hostname);
+            if is_ignored_host(&user_host, &ep.hostname, &ignored_lower) {
+                continue;
+            }
+            if let Some(&existing_idx) = endpoint_to_idx.get(ep) {
+                let existing_is_ip = is_ip_host_label(&out[existing_idx].display_name);
+                let incoming_is_ip = is_ip_host_label(&item.display_name);
+                if existing_is_ip && !incoming_is_ip {
+                    out[existing_idx] = item;
+                }
+                continue;
+            }
+            endpoint_to_idx.insert(ep.clone(), out.len());
+        }
+        out.push(item);
+    }
+
+    out
+}
+
+fn is_ip_host_label(label: &str) -> bool {
+    let host = extract_host_part(label).trim_matches(['[', ']']);
+    host.parse::<IpAddr>().is_ok()
+}
+
 pub async fn detect_active_ssh_hosts(
     ignore_hosts: &[String],
     own_control_dir: &Path,
+) -> Vec<DetectedSshHost> {
+    let mut cache = HashMap::new();
+    detect_active_ssh_hosts_with_cache(ignore_hosts, own_control_dir, &mut cache).await
+}
+
+pub async fn detect_active_ssh_hosts_with_cache(
+    ignore_hosts: &[String],
+    own_control_dir: &Path,
+    endpoint_cache: &mut HashMap<String, Option<CanonicalSshEndpoint>>,
 ) -> Vec<DetectedSshHost> {
     #[cfg(unix)]
     let output_res = {
@@ -113,7 +244,18 @@ pub async fn detect_active_ssh_hosts(
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_active_ssh_targets(&stdout, ignore_hosts, own_control_dir)
+    let mut detected = parse_active_ssh_targets(&stdout, ignore_hosts, own_control_dir);
+    for item in &mut detected {
+        let key = item.target.to_ascii_lowercase();
+        if let Some(cached) = endpoint_cache.get(&key) {
+            item.canonical_endpoint = cached.clone();
+        } else {
+            let resolved = resolve_ssh_endpoint(&item.target).await;
+            endpoint_cache.insert(key, resolved.clone());
+            item.canonical_endpoint = resolved;
+        }
+    }
+    deduplicate_detected_by_endpoint(detected, ignore_hosts)
 }
 
 fn extract_ps_args(line: &str) -> Option<&str> {

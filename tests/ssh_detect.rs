@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use atm::transport::ssh_detect::{parse_active_ssh_targets, DetectedSshHost};
+use atm::transport::ssh_detect::{
+    deduplicate_detected_by_endpoint, parse_active_ssh_targets, parse_ssh_config_dump,
+    CanonicalSshEndpoint, DetectedSshHost,
+};
 
 #[test]
 fn parses_plain_user_and_flag_rich_ssh_invocations() {
@@ -20,22 +23,27 @@ fn parses_plain_user_and_flag_rich_ssh_invocations() {
             DetectedSshHost {
                 target: "devbox".to_string(),
                 display_name: "devbox".to_string(),
+                canonical_endpoint: None,
             },
             DetectedSshHost {
                 target: "user@10.0.0.5".to_string(),
                 display_name: "10.0.0.5".to_string(),
+                canonical_endpoint: None,
             },
             DetectedSshHost {
                 target: "admin@prod-1".to_string(),
                 display_name: "prod-1".to_string(),
+                canonical_endpoint: None,
             },
             DetectedSshHost {
                 target: "gpu-node".to_string(),
                 display_name: "gpu-node".to_string(),
+                canonical_endpoint: None,
             },
             DetectedSshHost {
                 target: "ubuntu@staging.internal".to_string(),
                 display_name: "staging.internal".to_string(),
+                canonical_endpoint: None,
             },
         ]
     );
@@ -71,6 +79,7 @@ fn skips_tunnels_proxy_control_mux_own_processes_and_non_interactive_commands() 
         vec![DetectedSshHost {
             target: "real-host".to_string(),
             display_name: "real-host".to_string(),
+            canonical_endpoint: None,
         }]
     );
 }
@@ -100,10 +109,12 @@ fn filters_ignored_hosts_case_insensitively_for_raw_target_and_host_part() {
             DetectedSshHost {
                 target: "alice@bastion.corp".to_string(),
                 display_name: "bastion.corp".to_string(),
+                canonical_endpoint: None,
             },
             DetectedSshHost {
                 target: "devbox".to_string(),
                 display_name: "devbox".to_string(),
+                canonical_endpoint: None,
             },
         ]
     );
@@ -128,14 +139,17 @@ fn deduplicates_targets_preserving_order_and_disambiguates_display_names() {
             DetectedSshHost {
                 target: "devbox".to_string(),
                 display_name: "devbox".to_string(),
+                canonical_endpoint: None,
             },
             DetectedSshHost {
                 target: "alice@shared-host".to_string(),
                 display_name: "shared-host".to_string(),
+                canonical_endpoint: None,
             },
             DetectedSshHost {
                 target: "bob@shared-host".to_string(),
                 display_name: "bob@shared-host".to_string(),
+                canonical_endpoint: None,
             },
         ]
     );
@@ -152,6 +166,71 @@ fn does_not_overwrite_explicit_user_in_target_with_dash_l() {
         vec![DetectedSshHost {
             target: "explicit@target-box".to_string(),
             display_name: "target-box".to_string(),
+            canonical_endpoint: None,
         }]
     );
+}
+
+#[test]
+fn parses_ssh_g_dump_and_deduplicates_alias_and_ip_preferring_friendly_alias() {
+    let dump = "\
+user dev\n\
+hostname 198.51.100.72\n\
+port 22\n\
+identityfile ~/.ssh/id_ed25519\n";
+    let ep = parse_ssh_config_dump(dump).expect("parse ssh -G dump");
+    assert_eq!(
+        ep,
+        CanonicalSshEndpoint {
+            user: "dev".to_string(),
+            hostname: "198.51.100.72".to_string(),
+            port: 22,
+        }
+    );
+
+    // Raw IP seen BEFORE friendly SSH alias pointing to the exact same (user, hostname, port).
+    let detected = vec![
+        DetectedSshHost {
+            target: "198.51.100.72".to_string(),
+            display_name: "198.51.100.72".to_string(),
+            canonical_endpoint: Some(ep.clone()),
+        },
+        DetectedSshHost {
+            target: "worker".to_string(),
+            display_name: "worker".to_string(),
+            canonical_endpoint: Some(ep.clone()),
+        },
+        // Different user on same IP must remain separate.
+        DetectedSshHost {
+            target: "ops@198.51.100.72".to_string(),
+            display_name: "ops@198.51.100.72".to_string(),
+            canonical_endpoint: Some(CanonicalSshEndpoint {
+                user: "ops".to_string(),
+                hostname: "198.51.100.72".to_string(),
+                port: 22,
+            }),
+        },
+        // Different port on same IP must remain separate.
+        DetectedSshHost {
+            target: "worker-alt".to_string(),
+            display_name: "worker-alt".to_string(),
+            canonical_endpoint: Some(CanonicalSshEndpoint {
+                user: "dev".to_string(),
+                hostname: "198.51.100.72".to_string(),
+                port: 2222,
+            }),
+        },
+    ];
+
+    let deduped = deduplicate_detected_by_endpoint(detected, &[]);
+    assert_eq!(deduped.len(), 3);
+    // Friendly alias "worker" wins over raw IP "198.51.100.72".
+    assert_eq!(deduped[0].target, "worker");
+    assert_eq!(deduped[0].display_name, "worker");
+    assert_eq!(deduped[1].target, "ops@198.51.100.72");
+    assert_eq!(deduped[2].target, "worker-alt");
+
+    // Ignoring the canonical IP filters out the alias too.
+    let ignored = deduplicate_detected_by_endpoint(deduped, &["198.51.100.72".to_string()]);
+    assert!(ignored.is_empty());
 }
