@@ -10,9 +10,11 @@
 #                               - Apple Silicon (arm64): parallels/windows-11-arm64
 #                               - x86_64 hosts:          gusztavvargadr/windows-11
 #   ATM_WIN_BOX_SERVER_URL    Optional custom Vagrant box registry URL.
+#                             Defaults to https://registry.vagrant.gusztavvargadr.me
+#                             when ATM_WIN_BOX starts with "gusztavvargadr/".
 #   ATM_VAGRANT_COMM          Communicator: "winrm" (default) or "ssh".
 #   ATM_WIN_CPUS              Guest vCPU count (default: 4).
-#   ATM_WIN_MEMORY            Guest RAM in MB (default: 4096).
+#   ATM_WIN_MEMORY            Guest RAM in MB (default: 6144).
 #   ATM_LIBVIRT_STORAGE_POOL  Optional libvirt storage pool name (default: "default").
 #   ATM_LIBVIRT_NET           Optional libvirt management subnet CIDR (default: 192.168.121.0/24).
 #   ATM_LIBVIRT_CPU_MODE      libvirt CPU mode (default: "host-passthrough").
@@ -22,9 +24,10 @@
 IS_ARM64 = RbConfig::CONFIG["host_cpu"].to_s.match?(/arm64|aarch64/i)
 DEFAULT_BOX = IS_ARM64 ? "parallels/windows-11-arm64" : "gusztavvargadr/windows-11"
 WIN_BOX = ENV.fetch("ATM_WIN_BOX", DEFAULT_BOX)
-WIN_BOX_SERVER_URL = ENV.fetch("ATM_WIN_BOX_SERVER_URL", "").strip
+DEFAULT_BOX_SERVER_URL = WIN_BOX.start_with?("gusztavvargadr/") ? "https://registry.vagrant.gusztavvargadr.me" : ""
+WIN_BOX_SERVER_URL = ENV.fetch("ATM_WIN_BOX_SERVER_URL", DEFAULT_BOX_SERVER_URL).strip
 WIN_CPUS = Integer(ENV.fetch("ATM_WIN_CPUS", "4"))
-WIN_MEMORY = Integer(ENV.fetch("ATM_WIN_MEMORY", "4096"))
+WIN_MEMORY = Integer(ENV.fetch("ATM_WIN_MEMORY", "6144"))
 COMM = ENV.fetch("ATM_VAGRANT_COMM", "winrm")
 
 # Work around a vagrant-parallels + WinRM bug where Parallels reports an IPv6

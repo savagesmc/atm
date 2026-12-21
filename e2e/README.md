@@ -77,7 +77,7 @@ brew install --cask vagrant virtualbox
 
 The default Windows box is `parallels/windows-11-arm64` on arm64 and `gusztavvargadr/windows-11` on x86_64.
 Set `ATM_WIN_BOX` to override the box name.
-Set `ATM_WIN_BOX_SERVER_URL` to use a custom Vagrant box registry.
+`ATM_WIN_BOX_SERVER_URL` defaults to `https://registry.vagrant.gusztavvargadr.me` for `gusztavvargadr/*` boxes and can be overridden for other registries.
 
 To package an existing stopped Parallels Windows 11 VM into `parallels/windows-11-arm64`:
 
