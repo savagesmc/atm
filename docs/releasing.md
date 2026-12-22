@@ -53,6 +53,7 @@ Requirements: Docker Engine / Docker Desktop with Compose v2.
 
 ### Outputs
 
-- `docs/assets/demo.gif` — palette-optimized animated GIF embedded in `README.md`
+- `docs/assets/demo.gif` — palette-optimized animated TUI GIF embedded in `README.md`
+- `docs/assets/usage.gif` — palette-optimized animated web workspace GIF embedded in `README.md` (recorded with `./scripts/record-web-demo.sh`)
 - `docs/assets/demo.mp4` — optional H.264 MP4 video (pass `--mp4`)
 - `docs/assets/demo.cast` — optional asciinema v2 recording (pass `--cast`)
