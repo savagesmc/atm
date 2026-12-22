@@ -77,10 +77,8 @@ impl WebAppState {
         self.supervisor.set_watched_panes(union);
     }
 
-    fn note_inspected_pane(&self, key: PaneKey) {
-        let mut set = HashSet::new();
-        set.insert(key);
-        let union = self.watched_registry.set(0, set);
+    fn note_inspected_panes(&self, panes: HashSet<PaneKey>) {
+        let union = self.watched_registry.set(0, panes);
         self.supervisor.set_watched_panes(union);
     }
 }
@@ -384,7 +382,9 @@ async fn route_api(req: &HttpRequest, state: &WebAppState) -> HttpResponse {
             state.supervisor.refresh_now();
             HttpResponse::ok_json(&serde_json::json!({ "ok": true }))
         }
-        ("GET", ["api", "v1", "panes", host, pane_id]) => handle_get_pane(state, host, pane_id),
+        ("GET", ["api", "v1", "panes", host, pane_id]) => {
+            handle_get_pane(req, state, host, pane_id)
+        }
         ("GET", ["api", "v1", "panes", host, pane_id, "explain"]) => {
             handle_explain_pane(state, host, pane_id)
         }
@@ -438,9 +438,16 @@ fn handle_get_config(state: &WebAppState) -> HttpResponse {
     }))
 }
 
-fn handle_get_pane(state: &WebAppState, host: &str, pane_id: &str) -> HttpResponse {
+fn handle_get_pane(
+    req: &HttpRequest,
+    state: &WebAppState,
+    host: &str,
+    pane_id: &str,
+) -> HttpResponse {
     let key = PaneKey::new(host, pane_id);
-    state.note_inspected_pane(key.clone());
+    let mut watched = parse_watch_param(req.query_param("watch"));
+    watched.insert(key.clone());
+    state.note_inspected_panes(watched);
     let snap = state.supervisor.snapshot();
     let Some(pane) = snap.panes.iter().find(|p| p.key == key) else {
         return HttpResponse::error(404, "Not Found", "pane not found");

@@ -45,12 +45,76 @@
     attachments: [],
     notifyEnabled: false,
     eventSource: null,
+    lastSearchHostsSig: "",
     launchDirInfo: null,
     launchIssues: [],
   };
 
   const el = (id) => document.getElementById(id);
   const paneKeyStr = (k) => (k ? `${k.host}:${k.pane_id}` : "");
+
+  function setText(node, text) {
+    if (node && node.textContent !== text) {
+      node.textContent = text;
+    }
+  }
+
+  function setClass(node, cls) {
+    if (node && node.className !== cls) {
+      node.className = cls;
+    }
+  }
+
+  // Keyed in-place DOM reconciler: preserves mounted element identity across SSE
+  // snapshot updates so hover/focus and mousedown->mouseup clicks never drop or flicker.
+  function reconcileKeyedList(container, items, keyFn, createFn, updateFn, emptyHtml) {
+    if (!items.length) {
+      if (container.dataset.emptyState !== emptyHtml) {
+        container.innerHTML = emptyHtml;
+        container.dataset.emptyState = emptyHtml;
+      }
+      return;
+    }
+    if (container.dataset.emptyState) {
+      container.innerHTML = "";
+      delete container.dataset.emptyState;
+    }
+
+    const existingByKey = new Map();
+    for (const child of Array.from(container.children)) {
+      const k = child.dataset && child.dataset.reconcileKey;
+      if (k !== undefined) {
+        existingByKey.set(k, child);
+      } else {
+        child.remove();
+      }
+    }
+
+    const desiredNodes = items.map((item) => {
+      const k = keyFn(item);
+      let node = existingByKey.get(k);
+      if (node) {
+        existingByKey.delete(k);
+      } else {
+        node = createFn(item, k);
+        node.dataset.reconcileKey = k;
+      }
+      updateFn(node, item, k);
+      return node;
+    });
+
+    for (const stale of existingByKey.values()) {
+      stale.remove();
+    }
+
+    for (let i = 0; i < desiredNodes.length; i++) {
+      const node = desiredNodes[i];
+      const current = container.children[i];
+      if (current !== node) {
+        container.insertBefore(node, current || null);
+      }
+    }
+  }
 
   function escapeHtml(str) {
     return String(str)
@@ -316,7 +380,9 @@
       .sort((a, b) => {
         const diff = urgencyRank(a) - urgencyRank(b);
         if (diff !== 0) return diff;
-        return Date.parse(b.state_since || 0) - Date.parse(a.state_since || 0);
+        const tsDiff = Date.parse(b.state_since || 0) - Date.parse(a.state_since || 0);
+        if (tsDiff !== 0) return tsDiff;
+        return paneKeyStr(a.key).localeCompare(paneKeyStr(b.key));
       });
   }
 
@@ -350,7 +416,11 @@
         if (state.filter === "working" && st.kind !== "working") return false;
         return matchesQuery(p, q);
       })
-      .sort((a, b) => urgencyRank(a) - urgencyRank(b));
+      .sort((a, b) => {
+        const diff = urgencyRank(a) - urgencyRank(b);
+        if (diff !== 0) return diff;
+        return paneKeyStr(a.key).localeCompare(paneKeyStr(b.key));
+      });
   }
 
   function findPane(keyStr) {
@@ -370,50 +440,45 @@
   function renderAttentionQueue() {
     const items = attentionPanes();
     const countEl = el("attention-count");
-    countEl.textContent = String(items.length);
+    setText(countEl, String(items.length));
     countEl.classList.toggle("zero", items.length === 0);
 
     const mobileDot = el("mobile-attn-dot");
-    mobileDot.textContent = String(items.length);
+    setText(mobileDot, String(items.length));
     mobileDot.classList.toggle("hidden", items.length === 0);
 
     const list = el("attention-list");
-    if (!items.length) {
-      list.innerHTML = '<div class="attention-empty">All clear — no sessions need attention.</div>';
-      return;
-    }
-
-    list.innerHTML = items
-      .map((p) => {
-        const k = paneKeyStr(p.key);
+    reconcileKeyedList(
+      list,
+      items,
+      (p) => paneKeyStr(p.key),
+      (_p, k) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.setAttribute("data-key", k);
+        btn.innerHTML =
+          '<div class="attention-card-top">' +
+          '<span class="attention-card-title"></span>' +
+          '<span class="attention-kind"></span>' +
+          "</div>" +
+          '<div class="attention-card-meta">' +
+          '<span class="attention-host"></span>' +
+          '<span class="attention-when"></span>' +
+          "</div>";
+        return btn;
+      },
+      (node, p, k) => {
         const st = stateInfo(p.state);
         const isSel = k === state.selectedKey;
-        const when = formatRelativeTime(p.state_since || p.last_seen);
-        return `
-          <button class="attention-card ${st.kind} ${isSel ? "selected" : ""}" type="button" data-key="${escapeHtml(k)}">
-            <div class="attention-card-top">
-              <span class="attention-card-title">${escapeHtml(paneDisplayTitle(p))}</span>
-              <span class="attention-kind">${escapeHtml(st.attentionTag)}</span>
-            </div>
-            <div class="attention-card-meta">
-              <span>${escapeHtml(p.key.host)}</span>
-              <span>${escapeHtml(when || p.agent)}</span>
-            </div>
-          </button>`;
-      })
-      .join("");
-
-    list.querySelectorAll(".attention-card").forEach((node) => {
-      node.addEventListener("click", () => {
-        const key = node.getAttribute("data-key");
-        const pane = findPane(key);
-        if (pane && state.selectedTarget !== "all" && state.selectedTarget !== pane.key.host) {
-          state.selectedTarget = pane.key.host;
-        }
-        selectPane(key);
-        setMobileDrawerOpen(false);
-      });
-    });
+        setClass(node, `attention-card ${st.kind}${isSel ? " selected" : ""}`);
+        node.setAttribute("data-key", k);
+        setText(node.querySelector(".attention-card-title"), paneDisplayTitle(p));
+        setText(node.querySelector(".attention-kind"), st.attentionTag);
+        setText(node.querySelector(".attention-host"), p.key.host);
+        setText(node.querySelector(".attention-when"), formatRelativeTime(p.state_since || p.last_seen) || p.agent);
+      },
+      '<div class="attention-empty">All clear — no sessions need attention.</div>'
+    );
   }
 
   function renderTargets() {
@@ -423,73 +488,92 @@
       state.selectedTarget = "all";
     }
 
-    el("target-count").textContent = String(hosts.length);
-    el("scope-pill").textContent = state.selectedTarget === "all" ? "All targets" : state.selectedTarget;
+    setText(el("target-count"), String(hosts.length));
+    setText(el("scope-pill"), state.selectedTarget === "all" ? "All targets" : state.selectedTarget);
 
-    // Keep search popover target selector synced with current hosts.
+    // Only rebuild search target dropdown when the host roster actually changes.
+    const hostsSig = hosts.map((h) => h.name).join("\0");
     const searchSel = el("search-target-filter");
-    const prevVal = state.searchTarget;
-    searchSel.innerHTML =
-      '<option value="all">All targets</option>' +
-      hosts.map((h) => `<option value="${escapeHtml(h.name)}">${escapeHtml(h.name)}</option>`).join("");
-    searchSel.value = hosts.some((h) => h.name === prevVal) ? prevVal : "all";
-    state.searchTarget = searchSel.value;
+    if (hostsSig !== state.lastSearchHostsSig) {
+      state.lastSearchHostsSig = hostsSig;
+      const prevVal = state.searchTarget;
+      searchSel.innerHTML =
+        '<option value="all">All targets</option>' +
+        hosts.map((h) => `<option value="${escapeHtml(h.name)}">${escapeHtml(h.name)}</option>`).join("");
+      searchSel.value = hosts.some((h) => h.name === prevVal) ? prevVal : "all";
+      state.searchTarget = searchSel.value;
+    }
 
     const allConnected = hosts.some((h) => h.health && h.health.status === "connected");
     const anyOffline = hosts.some((h) => h.health && h.health.status === "offline");
     const allHealthCls = anyOffline ? "degraded" : allConnected ? "connected" : "connecting";
     const totalAttn = attentionPanes().length;
 
-    const cards = [
-      `
-        <button class="target-card ${state.selectedTarget === "all" ? "selected" : ""}" type="button" data-target="all">
-          <div class="target-card-top">
-            <span class="target-name-wrap">
-              <span class="health-dot ${allHealthCls}"></span>
-              <span class="target-name">All targets</span>
-            </span>
-            <span class="target-count-chip">${panes.length}</span>
-          </div>
-          <div class="target-sub">
-            <span>${hosts.length} target${hosts.length === 1 ? "" : "s"}</span>
-            ${totalAttn ? `<span class="target-attn-tag">${totalAttn} attention</span>` : ""}
-          </div>
-        </button>
-      `,
+    const targetItems = [
+      {
+        id: "all",
+        name: "All targets",
+        healthCls: allHealthCls,
+        count: panes.length,
+        metaLeft: `${hosts.length} target${hosts.length === 1 ? "" : "s"}`,
+        attnText: totalAttn ? `${totalAttn} attention` : "",
+        hasErr: false,
+      },
+      ...hosts.map((h) => {
+        const healthStatus = (h.health && h.health.status) || "connecting";
+        const healthText = healthStatus === "connected" ? "online" : healthStatus;
+        const recency = h.last_ok ? formatRelativeTime(h.last_ok) : "";
+        const hostPanes = panes.filter((p) => p.key.host === h.name);
+        const attnCount = hostPanes.filter(isAttentionPane).length;
+        const hasErr = hostPanes.some((p) => stateInfo(p.state).kind === "error");
+        return {
+          id: h.name,
+          name: h.name,
+          healthCls: healthStatus,
+          count: h.agent_count,
+          metaLeft: [healthText, recency].filter(Boolean).join(" · "),
+          attnText: attnCount ? `${attnCount} attn` : "",
+          hasErr,
+        };
+      }),
     ];
 
-    for (const h of hosts) {
-      const healthStatus = (h.health && h.health.status) || "connecting";
-      const healthText = healthStatus === "connected" ? "online" : healthStatus;
-      const recency = h.last_ok ? formatRelativeTime(h.last_ok) : "";
-      const hostPanes = panes.filter((p) => p.key.host === h.name);
-      const attnCount = hostPanes.filter(isAttentionPane).length;
-      const hasErr = hostPanes.some((p) => stateInfo(p.state).kind === "error");
-      const metaLeft = [healthText, recency].filter(Boolean).join(" · ");
-      cards.push(`
-        <button class="target-card ${state.selectedTarget === h.name ? "selected" : ""}" type="button" data-target="${escapeHtml(h.name)}">
-          <div class="target-card-top">
-            <span class="target-name-wrap">
-              <span class="health-dot ${escapeHtml(healthStatus)}"></span>
-              <span class="target-name">${escapeHtml(h.name)}</span>
-            </span>
-            <span class="target-count-chip">${h.agent_count}</span>
-          </div>
-          <div class="target-sub">
-            <span>${escapeHtml(metaLeft)}</span>
-            ${attnCount ? `<span class="target-attn-tag ${hasErr ? "err" : ""}">${attnCount} attn</span>` : ""}
-          </div>
-        </button>
-      `);
-    }
-
-    const list = el("target-list");
-    list.innerHTML = cards.join("");
-    list.querySelectorAll(".target-card").forEach((node) => {
-      node.addEventListener("click", () => {
-        selectTarget(node.getAttribute("data-target"));
-      });
-    });
+    reconcileKeyedList(
+      el("target-list"),
+      targetItems,
+      (t) => t.id,
+      (_t, id) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.setAttribute("data-target", id);
+        btn.innerHTML =
+          '<div class="target-card-top">' +
+          '<span class="target-name-wrap"><span class="health-dot"></span><span class="target-name"></span></span>' +
+          '<span class="target-count-chip"></span>' +
+          "</div>" +
+          '<div class="target-sub">' +
+          '<span class="target-meta-left"></span>' +
+          '<span class="target-attn-tag hidden"></span>' +
+          "</div>";
+        return btn;
+      },
+      (node, t) => {
+        setClass(node, `target-card${state.selectedTarget === t.id ? " selected" : ""}`);
+        node.setAttribute("data-target", t.id);
+        setClass(node.querySelector(".health-dot"), `health-dot ${t.healthCls}`);
+        setText(node.querySelector(".target-name"), t.name);
+        setText(node.querySelector(".target-count-chip"), String(t.count));
+        setText(node.querySelector(".target-meta-left"), t.metaLeft);
+        const attnEl = node.querySelector(".target-attn-tag");
+        if (t.attnText) {
+          setText(attnEl, t.attnText);
+          setClass(attnEl, `target-attn-tag${t.hasErr ? " err" : ""}`);
+        } else {
+          setClass(attnEl, "target-attn-tag hidden");
+        }
+      },
+      ""
+    );
   }
 
   function selectTarget(targetName) {
@@ -509,17 +593,23 @@
     const hosts = state.snapshot.hosts || [];
     const targetObj = hosts.find((h) => h.name === state.selectedTarget);
 
-    el("session-scope-title").textContent =
-      state.selectedTarget === "all" ? "All targets" : state.selectedTarget;
+    setText(
+      el("session-scope-title"),
+      state.selectedTarget === "all" ? "All targets" : state.selectedTarget
+    );
     if (targetObj) {
       const health = (targetObj.health && targetObj.health.status) === "connected"
         ? "online"
         : (targetObj.health && targetObj.health.status) || "connecting";
-      el("session-scope-subtitle").textContent =
-        `${health} · ${sessions.length} session${sessions.length === 1 ? "" : "s"}`;
+      setText(
+        el("session-scope-subtitle"),
+        `${health} · ${sessions.length} session${sessions.length === 1 ? "" : "s"}`
+      );
     } else {
-      el("session-scope-subtitle").textContent =
-        `${sessions.length} session${sessions.length === 1 ? "" : "s"} across ${hosts.length} target${hosts.length === 1 ? "" : "s"}`;
+      setText(
+        el("session-scope-subtitle"),
+        `${sessions.length} session${sessions.length === 1 ? "" : "s"} across ${hosts.length} target${hosts.length === 1 ? "" : "s"}`
+      );
     }
 
     if (!state.selectedKey || !findPane(state.selectedKey)) {
@@ -529,65 +619,92 @@
       state.pinnedKey = null;
     }
 
-    const list = el("session-list");
-    if (!sessions.length) {
-      const targetHint =
-        state.selectedTarget === "all" ? "any target" : `target ${state.selectedTarget}`;
-      const canLaunch = !state.config.read_only;
-      list.innerHTML = `
-        <div class="empty-state">
-          <div class="empty-state-title">No sessions found</div>
-          <div class="empty-state-body">No matching agent sessions on ${escapeHtml(targetHint)}.</div>
-          ${canLaunch ? '<button id="empty-launch-btn" class="mini-btn accent" type="button">+ Launch session</button>' : ""}
-        </div>`;
-      const btn = el("empty-launch-btn");
-      if (btn) btn.addEventListener("click", openLaunchModal);
-      return;
-    }
+    const targetHint =
+      state.selectedTarget === "all" ? "any target" : `target ${state.selectedTarget}`;
+    const canLaunch = !state.config.read_only;
+    const emptyHtml =
+      '<div class="empty-state">' +
+      '<div class="empty-state-title">No sessions found</div>' +
+      `<div class="empty-state-body">No matching agent sessions on ${escapeHtml(targetHint)}.</div>` +
+      (canLaunch ? '<button class="mini-btn accent" type="button" data-action="launch">+ Launch session</button>' : "") +
+      "</div>";
 
-    list.innerHTML = sessions
-      .map((p) => {
-        const k = paneKeyStr(p.key);
+    reconcileKeyedList(
+      el("session-list"),
+      sessions,
+      (p) => paneKeyStr(p.key),
+      (_p, k) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.setAttribute("data-key", k);
+        btn.innerHTML =
+          '<div class="session-row-top">' +
+          '<span class="state-badge"></span>' +
+          '<span class="session-title"></span>' +
+          "</div>" +
+          '<div class="session-row-meta">' +
+          '<span class="agent-tag"></span>' +
+          '<span class="session-host hidden"></span>' +
+          '<span class="pin-badge hidden">PIN</span>' +
+          '<span class="conflict-pill hidden"></span>' +
+          '<span class="pr-badge hidden"></span>' +
+          "</div>" +
+          '<div class="session-path hidden"></div>';
+        return btn;
+      },
+      (node, p, k) => {
         const st = stateInfo(p.state);
-        const title = paneDisplayTitle(p);
         const pr = prForPane(k);
         const conflicts = conflictsForPane(k);
         const isSel = k === state.selectedKey;
         const isPin = k === state.pinnedKey;
-        const prHtml = pr
-          ? `<span class="pr-badge ${escapeHtml(pr.badge.ci)}">#${pr.badge.number}</span>`
-          : "";
-        const confHtml = conflicts.length
-          ? `<span class="conflict-pill">!${conflicts.length}</span>`
-          : "";
-        const pinHtml = isPin ? '<span class="pin-badge">PIN</span>' : "";
-        const targetChip =
-          state.selectedTarget === "all"
-            ? `<span>${escapeHtml(p.key.host)}</span>`
-            : "";
         const shortDir = shortenPath(p.raw.pane_current_path);
-        return `
-          <button class="session-item ${isSel ? "selected" : ""}" type="button" data-key="${escapeHtml(k)}">
-            <div class="session-row-top">
-              <span class="state-badge ${st.kind}">${st.label}</span>
-              <span class="session-title">${escapeHtml(title)}</span>
-            </div>
-            <div class="session-row-meta">
-              <span class="agent-tag">${escapeHtml(p.agent)}</span>
-              ${targetChip}
-              ${pinHtml}${confHtml}${prHtml}
-            </div>
-            ${shortDir ? `<div class="session-path">${escapeHtml(shortDir)}</div>` : ""}
-          </button>`;
-      })
-      .join("");
 
-    list.querySelectorAll(".session-item").forEach((node) => {
-      node.addEventListener("click", () => {
-        selectPane(node.getAttribute("data-key"));
-        setMobileDrawerOpen(false);
-      });
-    });
+        setClass(node, `session-item${isSel ? " selected" : ""}`);
+        node.setAttribute("data-key", k);
+
+        const badge = node.querySelector(".state-badge");
+        setClass(badge, `state-badge ${st.kind}`);
+        setText(badge, st.label);
+        setText(node.querySelector(".session-title"), paneDisplayTitle(p));
+        setText(node.querySelector(".agent-tag"), p.agent);
+
+        const hostEl = node.querySelector(".session-host");
+        if (state.selectedTarget === "all") {
+          setText(hostEl, p.key.host);
+          hostEl.classList.remove("hidden");
+        } else {
+          hostEl.classList.add("hidden");
+        }
+
+        node.querySelector(".pin-badge").classList.toggle("hidden", !isPin);
+
+        const confEl = node.querySelector(".conflict-pill");
+        if (conflicts.length) {
+          setText(confEl, `!${conflicts.length}`);
+          confEl.classList.remove("hidden");
+        } else {
+          confEl.classList.add("hidden");
+        }
+
+        const prEl = node.querySelector(".pr-badge");
+        if (pr) {
+          setText(prEl, `#${pr.badge.number}`);
+          setClass(prEl, `pr-badge ${pr.badge.ci}`);
+        } else {
+          setClass(prEl, "pr-badge hidden");
+        }
+
+        const pathEl = node.querySelector(".session-path");
+        if (shortDir) {
+          setText(pathEl, shortDir);
+          pathEl.classList.remove("hidden");
+        } else {
+          pathEl.classList.add("hidden");
+        }
+      },
+      emptyHtml
+    );
   }
 
   function renderContextFooter(active) {
@@ -643,10 +760,17 @@
   }
 
   function renderTerminalInto(container, pane) {
+    const rawAnsi = pane ? (pane.raw.captured_ansi || "") : "";
+    const theme = document.documentElement.getAttribute("data-theme") || "";
+    const sig = `${pane ? paneKeyStr(pane.key) : ""}|${theme}|${state.wrap ? 1 : 0}|${rawAnsi}`;
+    container.classList.toggle("nowrap", !state.wrap);
+    if (container._lastRenderSig === sig) {
+      return;
+    }
+    container._lastRenderSig = sig;
     const atBottom =
       container.scrollHeight - container.scrollTop - container.clientHeight < 48;
-    container.classList.toggle("nowrap", !state.wrap);
-    container.innerHTML = ansiToHtml(pane ? pane.raw.captured_ansi : "");
+    container.innerHTML = ansiToHtml(rawAnsi);
     if (atBottom) {
       container.scrollTop = container.scrollHeight;
     }
@@ -693,21 +817,24 @@
       el("terminal-container").classList.remove("hidden");
       el("diff-container").classList.add("hidden");
       const canLaunch = !state.config.read_only;
-      el("terminal-container").innerHTML = `
-        <div class="stage-empty">
-          <h3>Calm workspace ready</h3>
-          <p>Select a target or session on the left to monitor terminal output, review git diffs, and send prompts.</p>
-          ${canLaunch ? '<button id="stage-empty-launch" class="tool-btn primary" type="button">+ Launch Session</button>' : ""}
-        </div>`;
-      const btn = el("stage-empty-launch");
-      if (btn) btn.addEventListener("click", openLaunchModal);
+      const term = el("terminal-container");
+      const emptySig = `__empty__|${canLaunch ? 1 : 0}`;
+      if (term._lastRenderSig !== emptySig) {
+        term._lastRenderSig = emptySig;
+        term.innerHTML = `
+          <div class="stage-empty">
+            <h3>Calm workspace ready</h3>
+            <p>Select a target or session on the left to monitor terminal output, review git diffs, and send prompts.</p>
+            ${canLaunch ? '<button id="stage-empty-launch" class="tool-btn primary" type="button" data-action="launch">+ Launch Session</button>' : ""}
+          </div>`;
+      }
       return;
     }
 
     const st = stateInfo(active.state);
-    badge.className = `state-badge ${st.kind}`;
-    badge.textContent = st.label;
-    el("active-title").textContent = paneDisplayTitle(active);
+    setClass(badge, `state-badge ${st.kind}`);
+    setText(badge, st.label);
+    setText(el("active-title"), paneDisplayTitle(active));
 
     const model = paneModelName(active);
     const metaParts = [
@@ -717,22 +844,22 @@
       shortenPath(active.raw.pane_current_path),
       model,
     ].filter(Boolean);
-    el("active-meta").textContent = metaParts.join(" · ");
+    setText(el("active-meta"), metaParts.join(" · "));
     copyPathBtn.classList.toggle("hidden", !active.raw.pane_current_path);
 
     const pr = prForPane(state.selectedKey);
     if (pr) {
-      prEl.className = `pr-badge ${escapeHtml(pr.badge.ci)}`;
-      prEl.textContent = `${pr.branch} #${pr.badge.number}`;
+      setClass(prEl, `pr-badge ${pr.badge.ci}`);
+      setText(prEl, `${pr.branch} #${pr.badge.number}`);
     } else {
-      prEl.className = "pr-badge hidden";
+      setClass(prEl, "pr-badge hidden");
     }
 
     const conflicts = conflictsForPane(state.selectedKey);
     if (conflicts.length) {
       const first = conflicts[0].path;
       const extra = conflicts.length > 1 ? ` (+${conflicts.length - 1} more)` : "";
-      confEl.textContent = `Worktree conflict: ${first}${extra} also modified in another active worktree`;
+      setText(confEl, `Worktree conflict: ${first}${extra} also modified in another active worktree`);
       confEl.classList.remove("hidden");
     } else {
       confEl.classList.add("hidden");
@@ -769,47 +896,46 @@
       .sort((a, b) => urgencyRank(a) - urgencyRank(b))
       .slice(0, 12);
 
-    const wrap = el("search-results");
-    if (!matches.length) {
-      wrap.innerHTML = '<div class="empty-state"><div class="empty-state-body">No matching sessions.</div></div>';
-      return;
-    }
-
-    wrap.innerHTML = matches
-      .map((p) => {
-        const k = paneKeyStr(p.key);
+    reconcileKeyedList(
+      el("search-results"),
+      matches,
+      (p) => paneKeyStr(p.key),
+      (_p, k) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "search-result-item";
+        btn.setAttribute("data-key", k);
+        btn.innerHTML =
+          '<div class="search-result-top">' +
+          '<span class="search-result-title"></span>' +
+          '<span class="state-badge"></span>' +
+          "</div>" +
+          '<div class="search-result-meta"></div>' +
+          '<div class="search-result-snippet hidden"></div>';
+        return btn;
+      },
+      (node, p, k) => {
         const st = stateInfo(p.state);
         const when = formatRelativeTime(p.state_since || p.last_seen);
         const snippet = st.detail || stripAnsi(p.raw.captured_ansi || "").trim().split("\n").pop() || "";
-        return `
-          <button class="search-result-item" type="button" data-key="${escapeHtml(k)}">
-            <div class="search-result-top">
-              <span class="search-result-title">${escapeHtml(paneDisplayTitle(p))}</span>
-              <span class="state-badge ${st.kind}">${st.label}</span>
-            </div>
-            <div class="search-result-meta">
-              <span>${escapeHtml(p.key.host)}</span>
-              <span>·</span>
-              <span>${escapeHtml(shortenPath(p.raw.pane_current_path) || p.raw.session_name)}</span>
-              ${when ? `<span>· ${escapeHtml(when)}</span>` : ""}
-            </div>
-            ${snippet ? `<div class="search-result-snippet">${escapeHtml(snippet.slice(0, 120))}</div>` : ""}
-          </button>`;
-      })
-      .join("");
-
-    wrap.querySelectorAll(".search-result-item").forEach((node) => {
-      node.addEventListener("click", () => {
-        const key = node.getAttribute("data-key");
-        const pane = findPane(key);
-        if (pane && state.selectedTarget !== "all" && state.selectedTarget !== pane.key.host) {
-          state.selectedTarget = pane.key.host;
+        node.setAttribute("data-key", k);
+        setText(node.querySelector(".search-result-title"), paneDisplayTitle(p));
+        const badge = node.querySelector(".state-badge");
+        setClass(badge, `state-badge ${st.kind}`);
+        setText(badge, st.label);
+        const metaParts = [p.key.host, shortenPath(p.raw.pane_current_path) || p.raw.session_name];
+        if (when) metaParts.push(when);
+        setText(node.querySelector(".search-result-meta"), metaParts.join(" · "));
+        const snipEl = node.querySelector(".search-result-snippet");
+        if (snippet) {
+          setText(snipEl, snippet.slice(0, 120));
+          snipEl.classList.remove("hidden");
+        } else {
+          snipEl.classList.add("hidden");
         }
-        state.searchOpen = false;
-        el("search-popover").classList.add("hidden");
-        selectPane(key);
-      });
-    });
+      },
+      '<div class="empty-state"><div class="empty-state-body">No matching sessions.</div></div>'
+    );
   }
 
   function renderAll() {
@@ -909,17 +1035,26 @@
     }
   }
 
-  function syncSelectedPaneBackend(keyStr) {
-    const pane = findPane(keyStr);
+  function syncWatchedPanes(keyStr) {
+    const pane = findPane(keyStr || state.selectedKey);
     if (!pane) return;
     const host = encodeURIComponent(pane.key.host);
     const pid = encodeURIComponent(pane.key.pane_id);
-    api(`/api/v1/panes/${host}/${pid}`).catch(() => {});
+    const watch = [state.selectedKey, state.pinnedKey].filter(Boolean);
+    const qs = watch.length ? `?watch=${encodeURIComponent(watch.join(","))}` : "";
+    api(`/api/v1/panes/${host}/${pid}${qs}`).catch(() => {});
+  }
+
+  function syncSelectedPaneBackend(keyStr) {
+    const pane = findPane(keyStr);
+    if (!pane) return;
+    syncWatchedPanes(keyStr);
     if (pane.unacked_done && !state.config.read_only) {
+      const host = encodeURIComponent(pane.key.host);
+      const pid = encodeURIComponent(pane.key.pane_id);
       api(`/api/v1/panes/${host}/${pid}/ack`, { method: "POST" }).catch(() => {});
     }
     if (state.diffOpen) loadDiff();
-    reconnectEvents();
   }
 
   function selectPane(keyStr) {
@@ -929,7 +1064,7 @@
     syncSelectedPaneBackend(keyStr);
   }
 
-  function reconnectEvents() {
+  function connectEvents() {
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
@@ -941,8 +1076,8 @@
 
     es.onopen = () => {
       const pill = el("conn-pill");
-      pill.textContent = "Live";
-      pill.className = "conn-pill live";
+      setText(pill, "Live");
+      setClass(pill, "conn-pill live");
     };
 
     es.addEventListener("snapshot", (ev) => {
@@ -961,8 +1096,8 @@
 
     es.onerror = () => {
       const pill = el("conn-pill");
-      pill.textContent = "Reconnecting";
-      pill.className = "conn-pill offline";
+      setText(pill, "Reconnecting");
+      setClass(pill, "conn-pill offline");
     };
   }
 
@@ -1174,6 +1309,56 @@
   }
 
   function wireControls() {
+    // Event delegation on static list containers so clicks survive live SSE updates.
+    el("attention-list").addEventListener("click", (e) => {
+      const card = e.target.closest(".attention-card");
+      if (!card) return;
+      const key = card.getAttribute("data-key");
+      const pane = findPane(key);
+      if (pane && state.selectedTarget !== "all" && state.selectedTarget !== pane.key.host) {
+        state.selectedTarget = pane.key.host;
+      }
+      selectPane(key);
+      setMobileDrawerOpen(false);
+    });
+
+    el("target-list").addEventListener("click", (e) => {
+      const card = e.target.closest(".target-card");
+      if (!card) return;
+      selectTarget(card.getAttribute("data-target"));
+    });
+
+    el("session-list").addEventListener("click", (e) => {
+      const launchBtn = e.target.closest('[data-action="launch"]');
+      if (launchBtn) {
+        openLaunchModal();
+        return;
+      }
+      const item = e.target.closest(".session-item");
+      if (!item) return;
+      selectPane(item.getAttribute("data-key"));
+      setMobileDrawerOpen(false);
+    });
+
+    el("terminal-container").addEventListener("click", (e) => {
+      if (e.target.closest('[data-action="launch"]')) {
+        openLaunchModal();
+      }
+    });
+
+    el("search-results").addEventListener("click", (e) => {
+      const item = e.target.closest(".search-result-item");
+      if (!item) return;
+      const key = item.getAttribute("data-key");
+      const pane = findPane(key);
+      if (pane && state.selectedTarget !== "all" && state.selectedTarget !== pane.key.host) {
+        state.selectedTarget = pane.key.host;
+      }
+      state.searchOpen = false;
+      el("search-popover").classList.add("hidden");
+      selectPane(key);
+    });
+
     el("mobile-nav-btn").addEventListener("click", () => {
       const open = !el("nav-drawer").classList.contains("open");
       setMobileDrawerOpen(open);
@@ -1262,7 +1447,7 @@
       state.pinnedKey = state.pinnedKey === state.selectedKey ? null : state.selectedKey;
       renderSessions();
       renderPreviews();
-      reconnectEvents();
+      syncWatchedPanes();
     });
 
     el("focus-pinned-btn").addEventListener("click", () => {
@@ -1273,7 +1458,7 @@
       state.pinnedKey = null;
       renderSessions();
       renderPreviews();
-      reconnectEvents();
+      syncWatchedPanes();
     });
 
     el("diff-btn").addEventListener("click", () => {
@@ -1519,7 +1704,7 @@
 
       state.snapshot = await api("/api/v1/snapshot");
       renderAll();
-      reconnectEvents();
+      connectEvents();
     } catch (_) {
       // Auth modal is shown automatically on 401.
     }
