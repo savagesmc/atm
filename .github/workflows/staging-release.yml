@@ -1,0 +1,323 @@
+name: Staging Pre-release
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches:
+      - staging
+  workflow_dispatch:
+
+concurrency:
+  group: staging-release
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Compute Staging Build Version
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'staging')
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      build_version: ${{ steps.meta.outputs.build_version }}
+      pkg_version: ${{ steps.meta.outputs.pkg_version }}
+      deb_version: ${{ steps.meta.outputs.deb_version }}
+      last_formal_tag: ${{ steps.meta.outputs.last_formal_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+      - name: Derive intermediate semver build version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+
+          BASE_VER="$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "${BASE_VER}" ]; then
+            echo "failed to parse version from Cargo.toml" >&2
+            exit 1
+          fi
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE_VER}"
+          NEXT_VER="${MAJOR}.${MINOR}.$((PATCH + 1))"
+
+          LAST_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' 2>/dev/null || true)"
+          if [ -n "${LAST_TAG}" ]; then
+            COMMIT_COUNT="$(git rev-list --count "${LAST_TAG}..HEAD")"
+          else
+            COMMIT_COUNT="$(git rev-list --count HEAD)"
+          fi
+          if [ "${COMMIT_COUNT}" -lt 1 ]; then
+            COMMIT_COUNT=1
+          fi
+
+          BUILD_VER="${NEXT_VER}-dev.${COMMIT_COUNT}+${SHORT_SHA}"
+          DEB_VER="${NEXT_VER}~dev.${COMMIT_COUNT}"
+
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_version=${BUILD_VER}" >> "$GITHUB_OUTPUT"
+          echo "pkg_version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "deb_version=${DEB_VER}" >> "$GITHUB_OUTPUT"
+          echo "last_formal_tag=${LAST_TAG:-none}" >> "$GITHUB_OUTPUT"
+          echo "Computed dev build version: ${BUILD_VER} (commit ${SHORT_SHA}, last formal tag: ${LAST_TAG:-none})"
+
+  linux:
+    name: Build & Package Staging (Linux ${{ matrix.pkg_arch }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            pkg_arch: amd64
+            rpm_arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            pkg_arch: arm64
+            rpm_arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: staging-linux-${{ matrix.pkg_arch }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: Build staging release binary
+        env:
+          ATM_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+        run: |
+          cargo build --release --locked
+          ./target/release/atm --version
+      - name: Package archive, deb, and rpm
+        shell: bash
+        env:
+          DEB_VER: ${{ needs.prepare.outputs.deb_version }}
+        run: |
+          set -euo pipefail
+          TAG="dev"
+          mkdir -p dist
+
+          ARCHIVE="atm-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${ARCHIVE}"
+          cp target/release/atm "dist/${ARCHIVE}/atm"
+          cp README.md LICENSE "dist/${ARCHIVE}/"
+          tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
+          rm -rf "dist/${ARCHIVE}"
+
+          cargo deb --no-build --deb-version "${DEB_VER}" --output "dist/atm-${TAG}-${{ matrix.pkg_arch }}-linux.deb"
+          cargo generate-rpm
+          cp target/generate-rpm/*.rpm "dist/atm-${TAG}-${{ matrix.rpm_arch }}-linux.rpm"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: staging-linux-${{ matrix.pkg_arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+
+  macos:
+    name: Build & Package Staging (macOS amd64 + arm64)
+    needs: [prepare]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: staging-macos
+      - name: Build Apple Silicon (arm64) and Intel (amd64) staging binaries
+        env:
+          ATM_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          ./target/aarch64-apple-darwin/release/atm --version
+      - name: Package per-arch archives and universal pkg installer
+        shell: bash
+        env:
+          PKG_VER: ${{ needs.prepare.outputs.pkg_version }}
+        run: |
+          set -euo pipefail
+          TAG="dev"
+          mkdir -p dist
+
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            ARCHIVE="atm-${TAG}-${TARGET}"
+            mkdir -p "dist/${ARCHIVE}"
+            cp "target/${TARGET}/release/atm" "dist/${ARCHIVE}/atm"
+            cp README.md LICENSE "dist/${ARCHIVE}/"
+            tar -C dist -czf "dist/${ARCHIVE}.tar.gz" "${ARCHIVE}"
+            rm -rf "dist/${ARCHIVE}"
+          done
+
+          mkdir -p pkgroot/usr/local/bin
+          lipo -create \
+            target/aarch64-apple-darwin/release/atm \
+            target/x86_64-apple-darwin/release/atm \
+            -output pkgroot/usr/local/bin/atm
+          chmod 755 pkgroot/usr/local/bin/atm
+
+          pkgbuild \
+            --root pkgroot \
+            --identifier "dev.savagesmc.atm" \
+            --version "${PKG_VER}" \
+            --install-location "/" \
+            "dist/atm-${TAG}-universal-macos.pkg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: staging-macos
+          path: |
+            dist/*.tar.gz
+            dist/*.pkg
+
+  windows:
+    name: Build & Package Staging (Windows ${{ matrix.pkg_arch }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            wix_arch: x64
+            pkg_arch: amd64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            wix_arch: arm64
+            pkg_arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: staging-windows-${{ matrix.pkg_arch }}
+      - name: Build staging release binary
+        env:
+          ATM_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          .\target\${{ matrix.target }}\release\atm.exe --version
+      - name: Install WiX toolset CLI
+        shell: pwsh
+        run: |
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 5.*
+            "$HOME\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Package zip archive and MSI installer
+        shell: pwsh
+        env:
+          MSI_VER: ${{ needs.prepare.outputs.pkg_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "dev"
+          $msiVersion = $env:MSI_VER
+          if ($msiVersion -notmatch '^\d+\.\d+\.\d+$') {
+            $msiVersion = "0.1.1"
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $archiveDir = "dist\atm-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $archiveDir | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\atm.exe" "$archiveDir\atm.exe"
+          Copy-Item README.md, LICENSE $archiveDir
+          Compress-Archive -Path $archiveDir -DestinationPath "dist\atm-$tag-${{ matrix.target }}.zip" -Force
+          Remove-Item -Recurse -Force $archiveDir
+
+          wix build packaging\windows\atm.wxs `
+            -arch ${{ matrix.wix_arch }} `
+            -d "Version=$msiVersion" `
+            -d "BinaryPath=target\${{ matrix.target }}\release\atm.exe" `
+            -d "ReadmePath=README.md" `
+            -d "LicensePath=LICENSE" `
+            -o "dist\atm-$tag-${{ matrix.pkg_arch }}-windows.msi"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: staging-windows-${{ matrix.pkg_arch }}
+          path: |
+            dist/*.zip
+            dist/*.msi
+
+  publish:
+    name: Publish Rolling Staging Pre-release
+    needs: [prepare, linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256 checksums and bundle install.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd artifacts && sha256sum * > SHA256SUMS.txt)
+          cp install.sh artifacts/install.sh
+      - name: Move rolling dev tag to built commit
+        shell: bash
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git tag -f dev "${TARGET_SHA}"
+          git push -f origin refs/tags/dev
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: dev
+          name: "Dev Build (${{ needs.prepare.outputs.build_version }})"
+          prerelease: true
+          make_latest: false
+          body: |
+            Rolling pre-release built from `staging` after CI passed.
+
+            - **Build version**: `${{ needs.prepare.outputs.build_version }}`
+            - **Commit**: `${{ needs.prepare.outputs.sha }}`
+            - **Last formal release**: `${{ needs.prepare.outputs.last_formal_tag }}`
+
+            ### Install or Update to Dev Build
+
+            ```sh
+            # Via installer script (Linux / macOS)
+            curl -fsSL https://github.com/savagesmc/atm/releases/download/dev/install.sh | ATM_VERSION=dev sh
+
+            # Or from an existing atm installation
+            atm update --version dev
+            ```
+
+            Formal stable releases remain pinned as **Latest** (`atm update` without `--version`).
+          files: |
+            artifacts/*

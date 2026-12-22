@@ -196,4 +196,36 @@ if (-not (Get-Command ssh.exe -ErrorAction SilentlyContinue)) {
     Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0 | Out-Null
 }
 
+# 9. Raise WinRM shell memory and process quotas so parallel Cargo/MSVC builds
+# and pytest ConPTY runs do not hit the default Windows WinRM Job Object caps
+# (typically 800-1024 MB RAM / 25 processes). Trigger a brief detached WinRM
+# restart when a value changes so subsequent WinRM shells pick it up immediately.
+Write-Host "==> Checking WinRM shell memory and process quotas..."
+$winrmChanged = $false
+foreach ($quota in @(
+    @{ Path = "WSMan:\localhost\Shell\MaxMemoryPerShellMB"; MinValue = 16384 },
+    @{ Path = "WSMan:\localhost\Shell\MaxProcessesPerShell"; MinValue = 256 },
+    @{ Path = "WSMan:\localhost\Plugin\Microsoft.PowerShell\Quotas\MaxMemoryPerShellMB"; MinValue = 16384 },
+    @{ Path = "WSMan:\localhost\Plugin\Microsoft.PowerShell\Quotas\MaxProcessesPerShell"; MinValue = 256 }
+)) {
+    if (Test-Path $quota.Path) {
+        $current = 0
+        try {
+            $current = [long](Get-Item -Path $quota.Path).Value
+        } catch {
+            $current = 0
+        }
+        if ($current -gt 0 -and $current -lt $quota.MinValue) {
+            Write-Host "    Raising $($quota.Path): $current -> $($quota.MinValue)"
+            Set-Item -Path $quota.Path -Value $quota.MinValue -ErrorAction SilentlyContinue
+            $winrmChanged = $true
+        }
+    }
+}
+if ($winrmChanged) {
+    Write-Host "==> Scheduling detached WinRM restart to activate updated quotas..."
+    Start-Process -FilePath "powershell.exe" -WindowStyle Hidden `
+        -ArgumentList "-NoProfile -Command `"Start-Sleep -Seconds 2; Restart-Service WinRM -Force`""
+}
+
 Write-Host "==> Windows E2E provisioning complete."

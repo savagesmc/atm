@@ -4,7 +4,7 @@
 
 ## Browse Mode (Agents & Working Panes)
 
-Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from Agents) to focus the **Working** pane. The bottom status bar shows the active mode (`AGENTS`, `NORMAL`, `INSERT`, `VISUAL`, `V-LINE`, `V-BLOCK`, `DIFF`, `ACTION`, `RENAME`).
+Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from Agents) to focus the **Working** pane. The bottom status bar shows the active mode (`AGENTS`, `NORMAL`, `INSERT`, `VISUAL`, `V-LINE`, `V-BLOCK`, `DIFF`, `ACTION`, `RENAME`, `CLOSE`, `META`, `SEARCH`).
 
 | Key | Action |
 |-----|--------|
@@ -12,7 +12,8 @@ Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from
 | `l` / `Right` / `Enter` | Focus the Working pane (`Enter` from Agents). |
 | `j` / `Down` | Select next agent (Agents pane) or scroll history down 1 line (Working pane). |
 | `k` / `Up` | Select previous agent (Agents pane) or scroll history up 1 line (Working pane). |
-| `Tab` / `n` | Jump to the next pane needing attention (`WAIT`, `ERR`, or unacknowledged `DONE`). |
+| `Tab` / `n` | Jump to the next pane needing attention (`WAIT`, `ERR`, or unacknowledged `DONE`). In Working pane with active search, `n` / `N` jump to the next or previous match. |
+| `/` | Open incremental search. Filters Agents by title, directory, host, session, or agent type (`~term` searches scrollback), or searches Working-pane history. |
 | `J` / `K` | Scroll live preview down or up by 3 lines from either pane. |
 | `PageDown` / `PageUp` / `Ctrl+f` / `Ctrl+b` | Page preview down or up by viewport height. |
 | `Ctrl+d` / `Ctrl+u` | Scroll preview down or up by half a viewport height. |
@@ -20,14 +21,21 @@ Use `h` / `Left` to focus the **Agents** pane and `l` / `Right` (or `Enter` from
 | `G` / `End` | Snap live preview back to the bottom. |
 | `v` / `V` / `Ctrl+v` | Enter Visual character, line, or column/block selection in the Working pane. |
 | `D` | Toggle the in-preview Git Diff viewer for the selected agent's repository. |
+| `p` | Pin or unpin the selected pane for side-by-side split preview monitoring. |
+| `P` | Toggle focus between the pinned preview pane and the active preview pane for independent scrolling. |
 | `[` / `]` | Narrow or widen the Agents pane by 3% (clamped to 15%–75%). |
 | `m` | Toggle mouse capture on or off (`[mouse:off]` indicator in header). |
 | `y` | Copy the active preview text selection to the clipboard (OSC 52 fallback). |
-| `Esc` | Clear active selection, close Git Diff, or return focus to Agents. |
+| `Esc` | Clear active selection, clear locked search, close Git Diff, or return focus to Agents. |
 | `N` / `+` | Open the Launch New Agent wizard for local or remote hosts. |
 | `a` | Open the Quick-Action bar docked at the bottom of the Working pane. |
 | `i` | Enter Insert mode and open the yellow Prompt Composer at the bottom of the Working pane (`Esc` returns to Navigate mode while keeping the draft; `Ctrl+c` discards it). |
 | `,` / `R` | Rename the selected agent (sets `@atm_name` on the pane and runs `tmux rename-window`; submit empty to reset). |
+| `x` / `X` | Open the Session Lifecycle confirmation modal to stop or kill an agent pane or session, with optional linked git worktree cleanup. |
+| `H` | Open the Cross-Agent Handoff modal to launch another installed agent in the same workspace and optionally stage a handoff summary prompt. |
+| `*` | Pin or unpin the selected session as a favorite (`*`) near the top of the Agents list. |
+| `M` | Open the Session Group & Note modal (persisted locally under `~/.local/state/atm/session_meta.json`). |
+| `z` / `Z` | Collapse the selected session's group (`z`) or expand all collapsed groups (`Z`). |
 | `g` | Jump the local `tmux` client to the selected local pane from Agents (requires `$TMUX`). |
 | `c` | Copy a pane locator command to the clipboard (OSC 52 fallback). |
 | `f` | Cycle filter: `All`, `Attention`, and each monitored host. |
@@ -76,8 +84,9 @@ Press `N` or `+` in Browse mode to start a new interactive agent in `tmux` on an
 1. **Host**: Choose `local` or any configured/auto-detected SSH host.
 2. **Agent**: Choose from coding agents installed on that host (built-in agents plus `[[custom_agents]]` with `launch_command`).
 3. **Directory**: Narrow suggested directories live as you type, or type a path ending in `/` (`/` or `~/`) to list local or remote subfolders dynamically.
-4. **Git Options** (for git repos): Create a sibling git worktree (`../<repo>-<branch-slug>`) on a new branch, create a new branch in place, or use the current checkout as-is. `atm` warns when the repository is on a protected branch (`main`, `master`, `develop`, `dev`, `staging`, `trunk`).
-5. **Tmux Placement**: Create a new detached `tmux` session (editable session name) or add a new window to an existing session.
+4. **Session** (when recent conversations exist for the agent and directory): Start a new blank conversation or resume a recent session. Press `f` or `Tab` to toggle **Fork** mode where supported (`Claude`, `Codex`, `Antigravity`).
+5. **Git Options** (for git repos): Create a sibling git worktree (`../<repo>-<branch-slug>`) on a new branch, create a new branch in place, or use the current checkout as-is. On the Branch Name step, press `Up` or `Down` to pick an open GitHub issue via `gh` and populate the branch name and sibling worktree path automatically. `atm` warns when the repository is on a protected branch (`main`, `master`, `develop`, `dev`, `staging`, `trunk`).
+6. **Tmux Placement**: Create a new detached `tmux` session (editable session name) or add a new window to an existing session.
 
 Newly created detached sessions receive `@atm_launched=1`, match `atm`'s preview dimensions while detached, and clear the manual size override automatically when a `tmux` client attaches.
 

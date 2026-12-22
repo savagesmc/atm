@@ -4,6 +4,7 @@ use crate::agents::plugin_for;
 use crate::config::Config;
 use crate::detector::identify::identify_agent_at;
 use crate::detector::parsers::{strip_ansi_lines, HeuristicAssessment};
+use crate::detector::summary::{extract_done_outcome_summary, is_generic_done_detail};
 use crate::detector::tokens::resolve_tokens;
 use crate::model::{AgentKind, AgentState, DetectionResult, DetectionSource, RawPane, WaitKind};
 
@@ -15,7 +16,7 @@ pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Optio
     if let Some((state, reason)) = eval_osc7501(pane) {
         return Some(DetectionResult {
             agent,
-            state,
+            state: enrich_done_state(state, plain_lines.as_deref()),
             source: DetectionSource::Osc7501,
             reason,
             tokens,
@@ -54,7 +55,7 @@ pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Optio
         }
         return Some(DetectionResult {
             agent,
-            state,
+            state: enrich_done_state(state, plain_lines.as_deref()),
             source: DetectionSource::HookOption,
             reason,
             tokens,
@@ -64,7 +65,7 @@ pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Optio
     if let Some((state, reason)) = eval_osc94(pane) {
         return Some(DetectionResult {
             agent,
-            state,
+            state: enrich_done_state(state, plain_lines.as_deref()),
             source: DetectionSource::Osc94,
             reason,
             tokens,
@@ -76,11 +77,23 @@ pub fn detect_pane(pane: &RawPane, config: &Config, now: DateTime<Utc>) -> Optio
 
     Some(DetectionResult {
         agent,
-        state: heuristic.state,
+        state: enrich_done_state(heuristic.state, plain_lines.as_deref()),
         source: DetectionSource::Heuristic,
         reason: heuristic.reason,
         tokens,
     })
+}
+
+fn enrich_done_state(state: AgentState, plain_lines: Option<&[String]>) -> AgentState {
+    match state {
+        AgentState::Done { detail } if is_generic_done_detail(detail.as_deref()) => {
+            let enriched = plain_lines
+                .and_then(extract_done_outcome_summary)
+                .or(detail);
+            AgentState::Done { detail: enriched }
+        }
+        other => other,
+    }
 }
 
 fn compute_heuristic(

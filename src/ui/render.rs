@@ -10,15 +10,18 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::actions::SessionLifecycleAction;
 use crate::detector::parsers::strip_ansi_lines;
+use crate::git_diff::conflicts_for_pane;
+use crate::github::{pr_status_for_pane, CiCheckState, PanePrStatus};
 use crate::model::{
     AgentKind, AgentState, DetectionSource, HostHealth, TokenUsage, TrackedPane, UnmanagedAgent,
     WaitKind,
 };
 use crate::supervisor::HostInfo;
 use crate::ui::app::{
-    AppState, DragState, FilterMode, FocusedPane, InputMode, PreviewSelection, SelectionMode,
-    SoftWrapKind,
+    AppState, DragState, FilterMode, FocusedPane, InputMode, PreviewSearchMatch, PreviewSelection,
+    SearchTarget, SelectionMode, SessionMetaField, SoftWrapKind,
 };
 use crate::ui::diff_view;
 use crate::ui::launch_modal::{GitChoice, LaunchStep};
@@ -77,6 +80,12 @@ pub fn draw(frame: &mut Frame, state: &mut AppState, now: Instant) {
         render_launch_modal(frame, state, area, &theme);
     } else if state.mode == InputMode::Rename {
         render_rename_modal(frame, state, area, &theme);
+    } else if state.mode == InputMode::Lifecycle {
+        render_lifecycle_modal(frame, state, area, &theme);
+    } else if state.mode == InputMode::Handoff {
+        render_handoff_modal(frame, state, area, &theme);
+    } else if state.mode == InputMode::SessionMeta {
+        render_session_meta_modal(frame, state, area, &theme);
     }
 }
 
@@ -326,7 +335,28 @@ fn render_main_split(
 
     render_roster(frame, state, split[0], theme);
 
-    let work_area = split[1];
+    let full_work_area = split[1];
+    let work_area = if state.is_pinned_split_active()
+        && full_work_area.width >= 30
+        && full_work_area.height >= 8
+    {
+        let direction = if full_work_area.width >= 96 {
+            Direction::Horizontal
+        } else {
+            Direction::Vertical
+        };
+        let panes = Layout::default()
+            .direction(direction)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(full_work_area);
+        state.layout.pinned_preview_area = Some(panes[0]);
+        render_pinned_preview(frame, state, panes[0], theme);
+        panes[1]
+    } else {
+        state.layout.pinned_preview_area = None;
+        state.layout.pinned_preview_inner = None;
+        full_work_area
+    };
     match state.mode {
         InputMode::Compose => {
             let inner_width = work_area.width.saturating_sub(2) as usize;
@@ -379,13 +409,19 @@ fn render_main_split(
 fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
     let visible = state.visible_panes();
     let total = state.snapshot.panes.len();
-    let title = if state.filter == FilterMode::All {
+    let collapsed_groups = state.collapsed_group_counts();
+    let is_filtered = state.filter != FilterMode::All
+        || state.has_active_roster_search()
+        || !collapsed_groups.is_empty();
+    let title = if !is_filtered {
         format!(" Agents ({}) ", visible.len())
     } else {
         format!(" Agents ({}/{}) ", visible.len(), total)
     };
 
-    let border_color = if state.drag_state == DragState::ResizingSplit {
+    let roster_search_editing =
+        state.mode == InputMode::Search && state.search_target == SearchTarget::Roster;
+    let border_color = if state.drag_state == DragState::ResizingSplit || roster_search_editing {
         theme.accent
     } else if state.mode == InputMode::Browse && state.focus == FocusedPane::Roster {
         theme.border_focus
@@ -402,26 +438,71 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
         .border_style(Style::default().fg(border_color));
 
     let roster_inner_full = block.inner(area);
+    frame.render_widget(block, area);
+
+    let show_search_bar = (roster_search_editing || state.has_active_roster_search())
+        && roster_inner_full.height >= 3;
+    let (search_area, after_search) = if show_search_bar {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(2)])
+            .split(roster_inner_full);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, roster_inner_full)
+    };
+
+    let show_collapsed_bar = !collapsed_groups.is_empty() && after_search.height >= 3;
+    let (after_collapsed, collapsed_area) = if show_collapsed_bar {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(after_search);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (after_search, None)
+    };
+
     let unmanaged_notice = state
         .warn_unmanaged_agents
         .then(|| format_unmanaged_notice(&state.snapshot.unmanaged_agents))
         .flatten();
-    let show_notice = unmanaged_notice.is_some() && roster_inner_full.height >= 4;
-
-    frame.render_widget(block, area);
+    let show_notice = unmanaged_notice.is_some() && after_collapsed.height >= 4;
 
     let (roster_inner, notice_area) = if show_notice {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(2), Constraint::Length(2)])
-            .split(roster_inner_full);
+            .split(after_collapsed);
         (chunks[0], Some(chunks[1]))
     } else {
-        (roster_inner_full, None)
+        (after_collapsed, None)
     };
+
+    if let Some(search_rect) = search_area {
+        let suffix = if roster_search_editing {
+            format!(" ({}/{})", visible.len(), total)
+        } else {
+            " [Esc clear]".to_string()
+        };
+        render_inline_search_bar(
+            frame,
+            search_rect,
+            &state.roster_search_query,
+            state.roster_search_cursor,
+            roster_search_editing,
+            &suffix,
+            theme,
+        );
+    }
 
     if visible.is_empty() {
         let empty_text = if total > 0 {
+            let hint = if state.has_active_roster_search() {
+                "Press [Esc] to clear search or [f] to cycle filter."
+            } else {
+                "Press [f] to cycle filter."
+            };
             Text::from(vec![
                 Line::from(""),
                 Line::from(Span::styled(
@@ -429,10 +510,7 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
                     Style::default().fg(theme.wait),
                 )),
                 Line::from(""),
-                Line::from(Span::styled(
-                    "Press [f] to cycle filter.",
-                    Style::default().fg(theme.muted),
-                )),
+                Line::from(Span::styled(hint, Style::default().fg(theme.muted))),
             ])
         } else {
             Text::from(vec![
@@ -479,7 +557,24 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
             .iter()
             .enumerate()
             .map(|(idx, pane)| {
-                build_roster_item(pane, Some(idx) == selected_idx, inner_width, now, theme)
+                let is_fav = state.session_meta.is_favorite(pane);
+                let is_pinned = state.pinned_pane_key.as_ref() == Some(&pane.key);
+                let group = state.session_meta.group_for(pane);
+                let conflict_count =
+                    conflicts_for_pane(&state.snapshot.worktree_conflicts, &pane.key).len();
+                let pr_status = pr_status_for_pane(&state.snapshot.pr_statuses, &pane.key);
+                build_roster_item(
+                    pane,
+                    Some(idx) == selected_idx,
+                    is_fav,
+                    is_pinned,
+                    group,
+                    conflict_count,
+                    pr_status,
+                    inner_width,
+                    now,
+                    theme,
+                )
             })
             .collect();
 
@@ -491,6 +586,26 @@ fn render_roster(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Th
         frame.render_stateful_widget(list, roster_inner, &mut list_state);
         state.layout.roster_inner = roster_inner;
         state.layout.roster_scroll_offset = list_state.offset();
+    }
+
+    if let Some(collapsed_rect) = collapsed_area {
+        let summary = collapsed_groups
+            .iter()
+            .map(|(g, count)| format!("{g} ({count})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = format!(" ▸ Collapsed: {summary}  [Z expand]");
+        let fitted = truncate_to_width(&text, collapsed_rect.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                fitted,
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(theme.header_bg)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            collapsed_rect,
+        );
     }
 
     if let (Some(notice_rect), Some(notice_text)) = (notice_area, unmanaged_notice) {
@@ -527,16 +642,23 @@ pub fn format_unmanaged_notice(unmanaged: &[UnmanagedAgent]) -> Option<String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_roster_item<'a>(
     pane: &'a TrackedPane,
     selected: bool,
+    is_favorite: bool,
+    is_pinned: bool,
+    group: Option<&str>,
+    conflict_count: usize,
+    pr_status: Option<&PanePrStatus>,
     inner_width: usize,
     now: DateTime<Utc>,
     theme: &Theme,
 ) -> ListItem<'a> {
     let (badge, badge_color) = state_badge(&pane.state, theme);
     let marker = if selected { "▸ " } else { "  " };
-    let prefix_width = marker.width() + badge.width() + 1;
+    let fav_prefix = if is_favorite { "* " } else { "" };
+    let prefix_width = marker.width() + fav_prefix.width() + badge.width() + 1;
     let line1_budget = if inner_width == 0 {
         48
     } else {
@@ -554,21 +676,25 @@ fn build_roster_item<'a>(
         }
     };
 
-    let mut line1_spans = vec![
-        Span::styled(
-            marker,
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            badge,
-            Style::default()
-                .fg(badge_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-    ];
+    let mut line1_spans = vec![Span::styled(
+        marker,
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if is_favorite {
+        line1_spans.push(Span::styled(
+            "* ",
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+        ));
+    }
+    line1_spans.push(Span::styled(
+        badge,
+        Style::default()
+            .fg(badge_color)
+            .add_modifier(Modifier::BOLD),
+    ));
+    line1_spans.push(Span::raw(" "));
 
     let is_alert = pane.state.is_waiting() || pane.state.is_error();
     match (session_title, detail) {
@@ -618,6 +744,38 @@ fn build_roster_item<'a>(
                 ));
             }
         }
+        (Some(title), Some(summary))
+            if pane.state.is_done() && !summary.eq_ignore_ascii_case(&title) =>
+        {
+            let sep_w = 3; // " · "
+            if title.width() + sep_w + summary.width() <= line1_budget {
+                line1_spans.push(Span::styled(
+                    title,
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ));
+                line1_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                line1_spans.push(Span::styled(summary, Style::default().fg(theme.done)));
+            } else if line1_budget >= 20 {
+                let title_budget = (line1_budget / 2).min(title.width()).max(8);
+                let summary_budget = line1_budget.saturating_sub(sep_w + title_budget);
+                line1_spans.push(Span::styled(
+                    truncate_to_width(&title, title_budget),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ));
+                if summary_budget >= 6 {
+                    line1_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                    line1_spans.push(Span::styled(
+                        truncate_to_width(&summary, summary_budget),
+                        Style::default().fg(theme.done),
+                    ));
+                }
+            } else {
+                line1_spans.push(Span::styled(
+                    truncate_to_width(&title, line1_budget),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         (Some(title), _) => {
             line1_spans.push(Span::styled(
                 truncate_to_width(&title, line1_budget),
@@ -640,6 +798,16 @@ fn build_roster_item<'a>(
     }
 
     let agent_name = pane.agent.as_str().to_string();
+    let pin_tag = is_pinned.then(|| "[PIN]".to_string());
+    let group_tag = group.map(|g| format!("[{g}]"));
+    let conflict_tag = (conflict_count > 0).then(|| {
+        if conflict_count == 1 {
+            "[!1 conflict]".to_string()
+        } else {
+            format!("[!{conflict_count} conflicts]")
+        }
+    });
+    let pr_badge = pr_status.map(|p| (p.badge.format_compact(), pr_ci_color(p.badge.ci, theme)));
     let loc = format!(
         "{} / {}:{}.{}",
         pane.key.host, pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index
@@ -650,9 +818,13 @@ fn build_roster_item<'a>(
         .as_ref()
         .and_then(TokenUsage::format_compact_badge);
 
-    // Line 2: agent · host / session:w.p · elapsed · ctx (truncating `loc` first if narrow so
-    // agent, elapsed time, and context badge stay visible).
-    let fixed_w = 4 + agent_name.width() + 3 + elapsed.width();
+    // Line 2: [PIN] [group] [!conflict] #PR ci agent · host / session:w.p · elapsed · ctx
+    let pin_w = pin_tag.as_ref().map(|p| p.width() + 1).unwrap_or(0);
+    let group_w = group_tag.as_ref().map(|g| g.width() + 1).unwrap_or(0);
+    let conflict_w = conflict_tag.as_ref().map(|c| c.width() + 1).unwrap_or(0);
+    let pr_w = pr_badge.as_ref().map(|(s, _)| s.width() + 1).unwrap_or(0);
+    let fixed_w =
+        4 + pin_w + group_w + conflict_w + pr_w + agent_name.width() + 3 + elapsed.width();
     let badge_w = token_badge.as_ref().map(|b| 3 + b.width()).unwrap_or(0);
     let include_badge =
         token_badge.is_some() && (inner_width == 0 || fixed_w + badge_w <= inner_width);
@@ -663,10 +835,38 @@ fn build_roster_item<'a>(
         inner_width.saturating_sub(reserved_w + 3) // " · " before loc
     };
 
-    let mut line2_spans = vec![
-        Span::raw("    "),
-        Span::styled(agent_name, Style::default().fg(theme.muted)),
-    ];
+    let mut line2_spans = vec![Span::raw("    ")];
+    if let Some(ptag) = pin_tag {
+        line2_spans.push(Span::styled(
+            ptag,
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+        ));
+        line2_spans.push(Span::raw(" "));
+    }
+    if let Some(tag) = group_tag {
+        line2_spans.push(Span::styled(
+            tag,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        line2_spans.push(Span::raw(" "));
+    }
+    if let Some(ctag) = conflict_tag {
+        line2_spans.push(Span::styled(
+            ctag,
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        ));
+        line2_spans.push(Span::raw(" "));
+    }
+    if let Some((pr_text, pr_color)) = pr_badge {
+        line2_spans.push(Span::styled(
+            pr_text,
+            Style::default().fg(pr_color).add_modifier(Modifier::BOLD),
+        ));
+        line2_spans.push(Span::raw(" "));
+    }
+    line2_spans.push(Span::styled(agent_name, Style::default().fg(theme.muted)));
     if loc_budget >= 6 {
         line2_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
         line2_spans.push(Span::styled(
@@ -809,11 +1009,129 @@ fn clean_pane_title(raw: &str, host: &str, agent: &AgentKind) -> Option<String> 
             | "agy"
             | "antigravity"
             | "antigravity cli"
+            | "gemini"
+            | "gemini cli"
+            | "aider"
+            | "amazon q"
+            | "amazonq"
     ) {
         return None;
     }
 
     Some(cleaned)
+}
+
+fn render_pinned_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
+    let Some(pane) = state.pinned_pane().cloned() else {
+        state.layout.pinned_preview_inner = None;
+        state.last_pinned_preview_max_scroll = 0;
+        return;
+    };
+
+    let is_focused = state.focus == FocusedPane::PinnedPreview && state.mode == InputMode::Browse;
+    let border_color = if is_focused {
+        theme.border_focus
+    } else {
+        theme.wait
+    };
+
+    let state_desc = match format_state_detail(&pane.state, &pane.agent) {
+        Some(detail) => format!("{} ({})", pane.state.label(), truncate_chars(&detail, 24)),
+        None => pane.state.label().to_string(),
+    };
+    let pane_loc = format!(
+        "{}:{}.{} ({})",
+        pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index, pane.raw.pane_id
+    );
+    let raw_title = format!(
+        " [PIN] {} | {} | {} | {} ",
+        pane.key.host, pane_loc, pane.agent, state_desc
+    );
+    let max_title_w = (area.width as usize).saturating_sub(4);
+    let title = if raw_title.width() > max_title_w && max_title_w > 1 {
+        format!("{} ", truncate_to_width(&raw_title, max_title_w - 1))
+    } else {
+        raw_title
+    };
+
+    let mut block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+    if theme.preview_bg != Color::Reset {
+        block = block.style(Style::default().bg(theme.preview_bg));
+    }
+
+    if state.pinned_preview_scroll.is_some() {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                " [SCROLLED - P focus / G bottom] ",
+                Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+        );
+    } else {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                " [P focus split | p unpin] ",
+                Style::default().fg(theme.muted),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
+
+    let inner = block.inner(area);
+    state.layout.pinned_preview_inner = Some(inner);
+
+    let mut raw_text = match pane.raw.captured_ansi.as_deref() {
+        Some(raw_ansi) if !raw_ansi.is_empty() => {
+            let mut parsed = parse_ansi_preview(raw_ansi);
+            adapt_preview_colors(&mut parsed, theme, state.preview_colors);
+            parsed
+        }
+        _ => Text::from(Line::from(Span::styled(
+            "(waiting for pinned pane capture...)",
+            Style::default().fg(theme.muted),
+        ))),
+    };
+
+    if pane.raw.pane_alternate_on {
+        if let Some(history) = pane.raw.history_text.as_deref() {
+            if !history.trim().is_empty() {
+                let mut combined =
+                    build_history_preview_lines(history, inner.width as usize, theme);
+                combined.extend(raw_text.lines);
+                raw_text = Text::from(combined);
+            }
+        }
+    }
+
+    let wrap_width = if state.preview_wrap {
+        inner.width as usize
+    } else {
+        0
+    };
+    let wrapped = wrap_styled_text(raw_text, wrap_width);
+    let preview_text = Text::from(wrapped.lines);
+    let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
+    let max_scroll = total_lines.saturating_sub(inner.height);
+    state.last_pinned_preview_max_scroll = max_scroll;
+
+    let scroll_y = match state.pinned_preview_scroll {
+        Some(offset) => offset.min(max_scroll),
+        None => max_scroll,
+    };
+    state.layout.pinned_preview_scroll_y = scroll_y;
+
+    frame.render_widget(block, area);
+    let mut paragraph = Paragraph::new(preview_text).scroll((scroll_y, 0));
+    if theme.preview_bg != Color::Reset {
+        paragraph = paragraph.style(Style::default().bg(theme.preview_bg));
+    }
+    frame.render_widget(paragraph, inner);
 }
 
 fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &Theme) {
@@ -822,19 +1140,23 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         return;
     }
     let selected = state.selected_pane().cloned();
-    let border_color =
-        if state.drag_state == DragState::ResizingSplit || state.mode == InputMode::Visual {
-            theme.accent
-        } else if state.focus == FocusedPane::Preview
-            && matches!(
-                state.mode,
-                InputMode::Browse | InputMode::Compose | InputMode::QuickAction
-            )
-        {
-            theme.border_focus
-        } else {
-            theme.border
-        };
+    let preview_search_editing =
+        state.mode == InputMode::Search && state.search_target == SearchTarget::Preview;
+    let border_color = if state.drag_state == DragState::ResizingSplit
+        || state.mode == InputMode::Visual
+        || preview_search_editing
+    {
+        theme.accent
+    } else if state.focus == FocusedPane::Preview
+        && matches!(
+            state.mode,
+            InputMode::Browse | InputMode::Compose | InputMode::QuickAction
+        )
+    {
+        theme.border_focus
+    } else {
+        theme.border
+    };
 
     let Some(pane) = selected else {
         let mut block = Block::default()
@@ -874,6 +1196,9 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         "{}:{}.{} ({})",
         pane.raw.session_name, pane.raw.window_index, pane.raw.pane_index, pane.raw.pane_id
     );
+    let pr_suffix = pr_status_for_pane(&state.snapshot.pr_statuses, &pane.key)
+        .map(|p| format!(" | {} ({})", p.branch, p.badge.format_compact()))
+        .unwrap_or_default();
     let raw_title = match pane
         .raw
         .custom_name
@@ -882,20 +1207,22 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         .filter(|s| !s.is_empty())
     {
         Some(custom) => format!(
-            " {} | {} | {} | {} | {} | {} ",
+            " {} | {} | {} | {} | {}{} | {} ",
             pane.key.host,
             custom,
             pane_loc,
             pane.agent,
             compact_path(&pane.raw.pane_current_path),
+            pr_suffix,
             state_desc,
         ),
         None => format!(
-            " {} | {} | {} | {} | {} ",
+            " {} | {} | {} | {}{} | {} ",
             pane.key.host,
             pane_loc,
             pane.agent,
             compact_path(&pane.raw.pane_current_path),
+            pr_suffix,
             state_desc,
         ),
     };
@@ -1026,7 +1353,44 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         }
     }
 
-    let inner = block.inner(area);
+    let inner_full = block.inner(area);
+    let pane_conflicts: Vec<String> =
+        conflicts_for_pane(&state.snapshot.worktree_conflicts, &pane.key)
+            .into_iter()
+            .map(|c| c.path.clone())
+            .collect();
+    let (conflict_bar_area, inner_after_conflict) =
+        if !pane_conflicts.is_empty() && inner_full.height >= 4 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(2)])
+                .split(inner_full);
+            (Some(chunks[0]), chunks[1])
+        } else {
+            (None, inner_full)
+        };
+    let pane_note = state.session_meta.note_for(&pane).map(ToString::to_string);
+    let (note_bar_area, inner_after_note) =
+        if pane_note.is_some() && inner_after_conflict.height >= 4 {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(2)])
+                .split(inner_after_conflict);
+            (Some(chunks[0]), chunks[1])
+        } else {
+            (None, inner_after_conflict)
+        };
+    let show_preview_search_bar = preview_search_editing && inner_after_note.height >= 3;
+    let (inner, search_bar_area) = if show_preview_search_bar {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(2), Constraint::Length(1)])
+            .split(inner_after_note);
+        (chunks[0], Some(chunks[1]))
+    } else {
+        (inner_after_note, None)
+    };
+
     let mut raw_preview_text = match pane.raw.captured_ansi.as_deref() {
         Some(raw_ansi) if !raw_ansi.is_empty() => {
             let mut parsed = parse_ansi_preview(raw_ansi);
@@ -1065,14 +1429,54 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
     let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner.height);
     state.last_preview_max_scroll = max_scroll;
+    state.layout.preview_inner = inner;
+
+    if state.has_active_preview_search() {
+        state.recompute_preview_search_matches(false);
+        let match_style = Style::default()
+            .bg(theme.wait)
+            .fg(theme.badge_fg)
+            .add_modifier(Modifier::BOLD);
+        let active_style = Style::default()
+            .bg(theme.accent)
+            .fg(theme.badge_fg)
+            .add_modifier(Modifier::BOLD);
+        apply_search_highlights(
+            &mut preview_text,
+            &state.preview_search_matches,
+            state.preview_search_index,
+            match_style,
+            active_style,
+        );
+    }
 
     let scroll_y = match state.preview_scroll {
         Some(offset) => offset.min(max_scroll),
         None => max_scroll,
     };
 
-    state.layout.preview_inner = inner;
     state.layout.preview_scroll_y = scroll_y;
+
+    if state.has_active_preview_search() && !preview_search_editing && !has_selection {
+        let count_str = format_search_match_count(
+            state.preview_search_matches.len(),
+            state.preview_search_index,
+        );
+        let badge = format!(
+            " [/{} {} - n/N, Esc] ",
+            truncate_chars(&state.preview_search_query, 24),
+            count_str
+        );
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                badge,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Left),
+        );
+    }
 
     if let Some(sel) = state.preview_selection {
         if sel.is_non_empty() {
@@ -1087,13 +1491,77 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         }
     }
 
-    let mut paragraph = Paragraph::new(preview_text)
-        .block(block)
-        .scroll((scroll_y, 0));
+    frame.render_widget(block, area);
+    if let Some(conflict_rect) = conflict_bar_area {
+        let first = pane_conflicts.first().map(String::as_str).unwrap_or("");
+        let extra = pane_conflicts.len().saturating_sub(1);
+        let msg = if extra > 0 {
+            format!(
+                " ! Worktree conflict: {first} (+{extra} more) also modified in another worktree"
+            )
+        } else {
+            format!(" ! Worktree conflict: {first} also modified in another worktree")
+        };
+        let fitted = truncate_to_width(&msg, conflict_rect.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                fitted,
+                Style::default()
+                    .fg(theme.err)
+                    .bg(theme.header_bg)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(theme.header_bg)),
+            conflict_rect,
+        );
+    }
+    if let (Some(note_rect), Some(note_text)) = (note_bar_area, pane_note) {
+        let prefix = " Note: ";
+        let budget = (note_rect.width as usize).saturating_sub(prefix.width());
+        let fitted = truncate_to_width(&note_text, budget);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    prefix,
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.header_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(fitted, Style::default().fg(theme.text).bg(theme.header_bg)),
+            ]))
+            .style(Style::default().bg(theme.header_bg)),
+            note_rect,
+        );
+    }
+    let mut paragraph = Paragraph::new(preview_text).scroll((scroll_y, 0));
     if theme.preview_bg != Color::Reset {
         paragraph = paragraph.style(Style::default().bg(theme.preview_bg));
     }
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph, inner);
+
+    if let Some(search_rect) = search_bar_area {
+        let suffix = if state.has_active_preview_search() {
+            format!(
+                " [{}]",
+                format_search_match_count(
+                    state.preview_search_matches.len(),
+                    state.preview_search_index
+                )
+            )
+        } else {
+            String::new()
+        };
+        render_inline_search_bar(
+            frame,
+            search_rect,
+            &state.preview_search_query,
+            state.preview_search_cursor,
+            true,
+            &suffix,
+            theme,
+        );
+    }
 }
 
 fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Instant, theme: &Theme) {
@@ -1109,6 +1577,33 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             theme.accent,
             " Enter save (empty resets to auto)  Ctrl+U clear  Ctrl+W del word  Esc cancel",
         ),
+        InputMode::Lifecycle => (
+            " CLOSE ",
+            theme.err,
+            " j/k/1-3 choose action  Space/w toggle worktree  f force dirty  Enter confirm  Esc cancel",
+        ),
+        InputMode::Handoff => (
+            " HANDOFF ",
+            theme.accent,
+            " j/k choose agent  p/Space toggle prompt  w/Tab placement  Enter launch  Esc cancel",
+        ),
+        InputMode::SessionMeta => (
+            " META ",
+            theme.accent,
+            " Tab switch Group/Note  Enter save (empty clears)  Ctrl+U clear  Esc cancel",
+        ),
+        InputMode::Search => match state.search_target {
+            SearchTarget::Roster => (
+                " SEARCH ",
+                theme.accent,
+                " Filter agents (~term searches scrollback)  Enter lock  Ctrl+U clear  Esc cancel",
+            ),
+            SearchTarget::Preview => (
+                " SEARCH ",
+                theme.accent,
+                " Search scrollback  Enter lock (n/N jump)  Ctrl+U clear  Esc cancel",
+            ),
+        },
         InputMode::QuickAction => (
             " ACTION ",
             theme.accent,
@@ -1132,15 +1627,20 @@ fn render_bottom_bar(frame: &mut Frame, state: &AppState, area: Rect, now: Insta
             theme.accent,
             " D live  b scope  S split  F files  (/) file  {/} hunk  j/k scroll  v select  r refresh  h agents  ? help",
         ),
+        InputMode::Browse if state.focus == FocusedPane::PinnedPreview => (
+            " PINNED ",
+            theme.wait,
+            " P active preview  p unpin  h agents  j/k scroll  Ctrl+b/f page  gg/G top/bot  ? help",
+        ),
         InputMode::Browse if state.focus == FocusedPane::Preview => (
             " NORMAL ",
             theme.border_focus,
-            " h agents  j/k scroll  Ctrl+b/f page  Ctrl+u/d half  gg/G top/bot  D diff  i insert  v select  a act  ? help",
+            " h agents  j/k scroll  / search (n/N)  Ctrl+b/f page  gg/G top/bot  D diff  i insert  v select  ? help",
         ),
         _ => (
             " AGENTS ",
             theme.muted,
-            " h/l pane  j/k nav  Tab next  N new  a act  i insert  [/] split  w wrap  f filter  s sort  t theme  ? help  q quit",
+            " h/l pane  j/k nav  / search  Tab next  N new  a act  i insert  f filter  s sort  t theme  ? help  q quit",
         ),
     };
 
@@ -1433,7 +1933,7 @@ fn render_quick_action_bar(
 }
 
 fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let popup = centered_rect(86, 32, area);
+    let popup = centered_rect(86, 34, area);
     frame.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -1443,6 +1943,13 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ))
+        .title_bottom(
+            Line::from(Span::styled(
+                " Ctrl+h / Ctrl+j / Ctrl+k / Ctrl+l remain unbound for tmux/nvim navigation ",
+                Style::default().fg(theme.muted),
+            ))
+            .alignment(Alignment::Center),
+        )
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.accent))
         .style(Style::default().bg(theme.modal_bg));
@@ -1474,8 +1981,18 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             theme,
         ),
         help_row(
+            "p / P",
+            "Pin or unpin pane for split preview / toggle split focus",
+            theme,
+        ),
+        help_row(
             "f / s / t / w / r",
             "Filter / sort / theme / toggle wrap / refresh",
+            theme,
+        ),
+        help_row(
+            "/  (n / N in preview)",
+            "Filter agents (~term for scrollback) or search history",
             theme,
         ),
         Line::from(""),
@@ -1526,6 +2043,21 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             theme,
         ),
         help_row(
+            "* / M / z / Z",
+            "Favorite / edit group & note / collapse group / expand all",
+            theme,
+        ),
+        help_row(
+            "x / X",
+            "Stop or kill agent session (optional linked worktree cleanup)",
+            theme,
+        ),
+        help_row(
+            "H",
+            "Hand off task to another installed agent in the same workspace",
+            theme,
+        ),
+        help_row(
             "g / c",
             "Jump to local tmux pane / copy pane locator",
             theme,
@@ -1548,11 +2080,6 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             "Screen heuristics with anti-flicker hysteresis",
             theme,
         ),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Ctrl+h / Ctrl+j / Ctrl+k / Ctrl+l are unbound for tmux/nvim navigation.",
-            Style::default().fg(theme.muted),
-        )),
     ];
 
     let paragraph = Paragraph::new(lines)
@@ -1677,6 +2204,526 @@ fn render_rename_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
     }
 }
 
+fn render_handoff_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let Some(pane) = state.modal_target_pane() else {
+        return;
+    };
+    let Some(modal) = state.handoff_modal.as_ref() else {
+        return;
+    };
+
+    let popup = centered_rect(82, 22, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(
+            format!(
+                " Cross-Agent Handoff ({} on {}) ",
+                pane.agent, pane.key.host
+            ),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(
+            Line::from(Span::styled(
+                " j/k select agent  p/Space prompt  w/Tab placement  Enter hand off  Esc cancel ",
+                Style::default().fg(theme.muted),
+            ))
+            .alignment(Alignment::Center),
+        )
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 10 || inner.height < 6 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" Workspace: ", Style::default().fg(theme.muted)),
+        Span::styled(
+            truncate_to_width(
+                &compact_path(&pane.raw.pane_current_path),
+                inner.width.saturating_sub(14) as usize,
+            ),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    if modal.inspecting {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                " Inspecting installed agents and git status on {}...",
+                pane.key.host
+            ),
+            Style::default().fg(theme.muted),
+        )));
+    } else if modal.launching {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Launching replacement agent in workspace...",
+            Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
+        )));
+    } else {
+        let branch_label = modal.git_branch.as_deref().unwrap_or("not a git checkout");
+        let dirty_label = if modal.dirty_files.is_empty() {
+            "clean".to_string()
+        } else {
+            format!("{} modified file(s)", modal.dirty_files.len())
+        };
+        lines.push(Line::from(vec![
+            Span::styled(" Git state: ", Style::default().fg(theme.muted)),
+            Span::styled(
+                format!("{branch_label} ({dirty_label})"),
+                Style::default().fg(theme.done),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " Choose replacement agent:",
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        )));
+
+        if modal.candidates.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "   (No installed agents detected on this host)",
+                Style::default().fg(theme.err),
+            )));
+        } else {
+            for (idx, agent) in modal.candidates.iter().take(7).enumerate() {
+                let selected = idx == modal.selected_idx;
+                let marker = if selected { " ▸ " } else { "   " };
+                let style = if selected {
+                    Style::default()
+                        .bg(theme.selected_bg)
+                        .fg(theme.text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{marker}{}  ({})", agent.display_name, agent.launch_command),
+                    style,
+                )));
+            }
+        }
+
+        lines.push(Line::from(""));
+        let prompt_box = if modal.include_prompt { "[x]" } else { "[ ]" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {prompt_box} "),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "Stage handoff summary prompt in composer ({} recent lines)",
+                    modal.recent_context.len()
+                ),
+                Style::default().fg(theme.text),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(" Placement [w]: ", Style::default().fg(theme.muted)),
+            Span::styled(
+                modal.placement.label(),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    if let Some(err) = modal.error.as_deref() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" Error: {err}"),
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_lifecycle_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let Some(modal) = state.lifecycle_modal.as_ref() else {
+        return;
+    };
+
+    let popup = centered_rect(82, 18, area);
+    frame.render_widget(Clear, popup);
+
+    let target_desc = state
+        .modal_target_pane()
+        .map(|p| {
+            format!(
+                "{} / {}:{}.{} ({}) [{}]",
+                p.key.host,
+                p.raw.session_name,
+                p.raw.window_index,
+                p.raw.pane_index,
+                p.agent,
+                p.state
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let target_dir = state
+        .modal_target_pane()
+        .map(|p| compact_path(&p.raw.pane_current_path))
+        .unwrap_or_default();
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Session Lifecycle — Confirm Action ",
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.err))
+        .style(Style::default().bg(theme.modal_bg));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width < 10 || inner.height < 6 {
+        return;
+    }
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" Target: ", Style::default().fg(theme.muted)),
+            Span::styled(
+                truncate_to_width(&target_desc, inner.width.saturating_sub(10) as usize),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" Dir:    ", Style::default().fg(theme.muted)),
+            Span::styled(
+                truncate_to_width(&target_dir, inner.width.saturating_sub(10) as usize),
+                Style::default().fg(theme.muted),
+            ),
+        ]),
+        Line::from(""),
+    ];
+
+    for (idx, action) in SessionLifecycleAction::ALL.iter().enumerate() {
+        let selected = *action == modal.action;
+        let marker = if selected { "▸ " } else { "  " };
+        let num = idx + 1;
+        let label_color = if selected {
+            if *action == SessionLifecycleAction::GracefulStop {
+                theme.accent
+            } else {
+                theme.err
+            }
+        } else {
+            theme.text
+        };
+        let row_bg = if selected {
+            theme.selected_bg
+        } else {
+            theme.modal_bg
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {marker}[{num}] "),
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<15}", action.label()),
+                Style::default()
+                    .fg(label_color)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                action.description(),
+                Style::default().fg(theme.muted).bg(row_bg),
+            ),
+        ]));
+    }
+
+    if modal.action == SessionLifecycleAction::KillSession && modal.other_panes_in_session > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " ! Session has {} other tracked pane(s); non-agent panes will block Kill Session.",
+                modal.other_panes_in_session
+            ),
+            Style::default().fg(theme.wait).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    lines.push(Line::from(""));
+
+    if modal.inspecting_worktree {
+        lines.push(Line::from(Span::styled(
+            " Inspecting git worktree status...",
+            Style::default().fg(theme.muted),
+        )));
+    } else if let Some(err) = modal.worktree_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!(" Worktree check unavailable: {err}"),
+            Style::default().fg(theme.muted),
+        )));
+    } else if let Some(wt) = modal.worktree_info.as_ref() {
+        if wt.is_linked_worktree {
+            let wt_path = wt.worktree_path.as_deref().unwrap_or("");
+            let branch = wt.branch.as_deref().unwrap_or("detached");
+            let can_toggle = modal.action.allows_worktree_cleanup();
+            let checkbox = if modal.remove_worktree { "[x]" } else { "[ ]" };
+            let wt_style = if can_toggle {
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {checkbox} "), wt_style),
+                Span::styled(
+                    format!(
+                        "Remove linked git worktree ({branch}): {}",
+                        compact_path(wt_path)
+                    ),
+                    wt_style,
+                ),
+            ]));
+            if !can_toggle {
+                lines.push(Line::from(Span::styled(
+                    "     (Select Kill Pane or Kill Session to enable worktree removal)",
+                    Style::default().fg(theme.muted),
+                )));
+            } else if wt.is_dirty {
+                let force_box = if modal.force_dirty_worktree {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " ! Worktree has {} uncommitted change(s). {force_box} Press [f] to force-remove dirty worktree.",
+                        wt.dirty_count
+                    ),
+                    Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+                )));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                " Worktree cleanup: not a linked worktree (main checkout is never removed).",
+                Style::default().fg(theme.muted),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        key_span(" [j/k / 1-3]", theme),
+        Span::styled(" Select   ", Style::default().fg(theme.text)),
+        key_span("[Space/w]", theme),
+        Span::styled(" Worktree   ", Style::default().fg(theme.text)),
+        key_span("[Enter]", theme),
+        Span::styled(
+            " Confirm   ",
+            Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
+        ),
+        key_span("[Esc/q]", theme),
+        Span::styled(" Cancel", Style::default().fg(theme.muted)),
+    ]));
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, inner);
+}
+
+fn render_session_meta_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
+    let Some(modal) = state.session_meta_modal.as_ref() else {
+        return;
+    };
+
+    let popup = centered_rect(76, 11, area);
+    frame.render_widget(Clear, popup);
+
+    let target = state
+        .modal_target_pane()
+        .map(|p| {
+            format!(
+                "{} / {}:{}.{} ({})",
+                p.key.host, p.raw.session_name, p.raw.window_index, p.raw.pane_index, p.agent
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    let title_budget = popup.width.saturating_sub(2) as usize;
+    let raw_title = format!(" Session Group & Note -> {target} ");
+    let title = if raw_title.width() > title_budget && title_budget > 1 {
+        format!("{} ", truncate_to_width(&raw_title, title_budget - 1))
+    } else {
+        raw_title
+    };
+
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(Style::default().bg(theme.modal_bg));
+
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.width < 12 || inner.height < 6 {
+        return;
+    }
+
+    let label_w = 10usize;
+    let field_budget = (inner.width as usize).saturating_sub(label_w + 1);
+
+    let group_active = modal.field == SessionMetaField::Group;
+    let note_active = modal.field == SessionMetaField::Note;
+
+    let (group_vis, group_cursor_x) =
+        slice_input_for_cursor(&modal.group_input, modal.group_cursor, field_budget);
+    let (note_vis, note_cursor_x) =
+        slice_input_for_cursor(&modal.note_input, modal.note_cursor, field_budget);
+
+    let group_marker = if group_active {
+        "▸ Group: "
+    } else {
+        "  Group: "
+    };
+    let note_marker = if note_active {
+        "▸ Note:  "
+    } else {
+        "  Note:  "
+    };
+
+    let group_bg = if group_active {
+        theme.selected_bg
+    } else {
+        theme.modal_bg
+    };
+    let note_bg = if note_active {
+        theme.selected_bg
+    } else {
+        theme.modal_bg
+    };
+
+    let rows = vec![
+        Line::from(Span::styled(
+            " Stored locally under ~/.local/state/atm/session_meta.json (empty clears):",
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                group_marker,
+                Style::default()
+                    .fg(if group_active {
+                        theme.accent
+                    } else {
+                        theme.muted
+                    })
+                    .bg(group_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                group_vis,
+                Style::default()
+                    .fg(theme.text)
+                    .bg(group_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                note_marker,
+                Style::default()
+                    .fg(if note_active {
+                        theme.accent
+                    } else {
+                        theme.muted
+                    })
+                    .bg(note_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                note_vis,
+                Style::default()
+                    .fg(theme.text)
+                    .bg(note_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            key_span(" [Tab]", theme),
+            Span::styled(" Switch field   ", Style::default().fg(theme.text)),
+            key_span("[Enter]", theme),
+            Span::styled(" Save   ", Style::default().fg(theme.done)),
+            key_span("[Ctrl+U]", theme),
+            Span::styled(" Clear   ", Style::default().fg(theme.text)),
+            key_span("[Esc]", theme),
+            Span::styled(" Cancel", Style::default().fg(theme.muted)),
+        ]),
+    ];
+
+    frame.render_widget(Paragraph::new(rows), inner);
+
+    let (cursor_row, cursor_x_offset) = if group_active {
+        (2u16, group_cursor_x)
+    } else {
+        (4u16, note_cursor_x)
+    };
+    let cursor_x = (inner.x + group_marker.width() as u16 + cursor_x_offset as u16)
+        .min(inner.right().saturating_sub(1));
+    let cursor_y = inner.y + cursor_row;
+    if cursor_y < inner.bottom() {
+        frame.set_cursor_position((cursor_x, cursor_y));
+    }
+}
+
+fn slice_input_for_cursor(input: &str, cursor: usize, avail: usize) -> (String, usize) {
+    let chars: Vec<char> = input.chars().collect();
+    let cursor_idx = cursor.min(chars.len());
+    let mut start_idx = 0usize;
+    let prefix_width: usize = chars[..cursor_idx]
+        .iter()
+        .map(|&c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum();
+    if prefix_width > avail {
+        let mut skipped = 0usize;
+        while start_idx < cursor_idx && prefix_width.saturating_sub(skipped) > avail {
+            skipped += UnicodeWidthChar::width(chars[start_idx]).unwrap_or(0);
+            start_idx += 1;
+        }
+    }
+
+    let mut visible = String::new();
+    let mut used_w = 0usize;
+    let mut cursor_x_offset = 0usize;
+    for (idx, &ch) in chars.iter().enumerate().skip(start_idx) {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used_w + w > avail + 1 {
+            break;
+        }
+        if idx < cursor_idx {
+            cursor_x_offset += w;
+        }
+        visible.push(ch);
+        used_w += w;
+    }
+    (visible, cursor_x_offset)
+}
+
 fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &Theme) {
     let Some(modal) = &state.launch_modal else {
         return;
@@ -1688,7 +2735,7 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
     let step_idx = match modal.step {
         LaunchStep::Host | LaunchStep::InspectingHost => 1,
         LaunchStep::Agent => 2,
-        LaunchStep::Directory | LaunchStep::InspectingDir => 3,
+        LaunchStep::Directory | LaunchStep::InspectingDir | LaunchStep::SessionMode => 3,
         LaunchStep::GitOptions | LaunchStep::BranchName => 4,
         LaunchStep::TmuxTarget | LaunchStep::Launching => 5,
     };
@@ -1901,6 +2948,77 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                 Style::default().fg(theme.work).add_modifier(Modifier::BOLD),
             )));
         }
+        LaunchStep::SessionMode => {
+            let can_fork = modal.selected_agent_supports_fork();
+            let mode_badge = if modal.session_idx == 0 {
+                "NEW"
+            } else if modal.fork_selected_session && can_fork {
+                "FORK"
+            } else {
+                "RESUME"
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "Start new conversation or resume a recent session ",
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{mode_badge}]"),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            if can_fork {
+                lines.push(Line::from(Span::styled(
+                    "Press [f] or [Tab] on a recent session to toggle Resume vs Fork.",
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            lines.push(Line::from(""));
+
+            let new_sel = modal.session_idx == 0;
+            let new_marker = if new_sel { "▸ " } else { "  " };
+            let new_style = if new_sel {
+                Style::default()
+                    .bg(theme.selected_bg)
+                    .fg(theme.done)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text)
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{new_marker}Start new blank conversation"),
+                new_style,
+            )));
+
+            if let Some(info) = &modal.dir_info {
+                let max_show = inner.height.saturating_sub(lines.len() as u16 + 3) as usize;
+                let max_show = max_show.max(1);
+                let action_word = if modal.fork_selected_session && can_fork {
+                    "Fork"
+                } else {
+                    "Resume"
+                };
+                for (i, ses) in info.recent_sessions.iter().take(max_show).enumerate() {
+                    let row_idx = i + 1;
+                    let selected = modal.session_idx == row_idx;
+                    let marker = if selected { "▸ " } else { "  " };
+                    let short_id: String = ses.session_id.chars().take(12).collect();
+                    let label = format!("{marker}{action_word}: {} ({short_id})", ses.title);
+                    let fitted = truncate_to_width(&label, inner.width as usize);
+                    let style = if selected {
+                        Style::default()
+                            .bg(theme.selected_bg)
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    lines.push(Line::from(Span::styled(fitted, style)));
+                }
+            }
+        }
         LaunchStep::GitOptions => {
             if let Some(info) = &modal.dir_info {
                 let branch = info.current_branch.as_deref().unwrap_or("detached HEAD");
@@ -1995,6 +3113,57 @@ fn render_launch_modal(frame: &mut Frame, state: &AppState, area: Rect, theme: &
                     Span::styled("Sibling worktree: ", Style::default().fg(theme.muted)),
                     Span::styled(wt_preview, Style::default().fg(theme.done)),
                 ]));
+            }
+
+            if modal.github_issues_loading {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Loading open GitHub issues via gh...",
+                    Style::default().fg(theme.muted),
+                )));
+            } else if !modal.github_issues.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Open GitHub issues (Up/Down to populate branch):",
+                    Style::default().fg(theme.muted),
+                )));
+                let max_rows = (inner.height as usize)
+                    .saturating_sub(lines.len() + 2)
+                    .clamp(1, 8);
+                let sel = modal.selected_issue_idx.unwrap_or(0);
+                let start = if sel >= max_rows {
+                    sel + 1 - max_rows
+                } else {
+                    0
+                };
+                for (offset, issue) in modal
+                    .github_issues
+                    .iter()
+                    .skip(start)
+                    .take(max_rows)
+                    .enumerate()
+                {
+                    let idx = start + offset;
+                    let selected = modal.selected_issue_idx == Some(idx);
+                    let marker = if selected { "▸ " } else { "  " };
+                    let label_suffix = if issue.labels.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", issue.labels.join(", "))
+                    };
+                    let row_text =
+                        format!("{marker}#{} {}{label_suffix}", issue.number, issue.title);
+                    let fitted = truncate_to_width(&row_text, inner.width as usize);
+                    let style = if selected {
+                        Style::default()
+                            .bg(theme.selected_bg)
+                            .fg(theme.text)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    lines.push(Line::from(Span::styled(fitted, style)));
+                }
             }
         }
         LaunchStep::TmuxTarget => {
@@ -3393,6 +4562,108 @@ fn parse_ansi_preview(raw_ansi: &str) -> Text<'static> {
     }
 }
 
+pub(crate) fn format_search_match_count(total: usize, current: Option<usize>) -> String {
+    if total == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", current.unwrap_or(0) + 1, total)
+    }
+}
+
+pub(crate) fn render_inline_search_bar(
+    frame: &mut Frame,
+    area: Rect,
+    query: &str,
+    cursor: usize,
+    editing: bool,
+    suffix: &str,
+    theme: &Theme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    let bg = if editing {
+        theme.selected_bg
+    } else {
+        theme.header_bg
+    };
+    let width = area.width as usize;
+    let suffix_w = suffix.width();
+    let prefix = "/";
+    let query_budget = width.saturating_sub(prefix.width() + suffix_w);
+
+    let chars: Vec<char> = query.chars().collect();
+    let clamped_cursor = cursor.min(chars.len());
+    let mut start_idx = 0usize;
+    let mut prefix_w = 0usize;
+    for &ch in &chars[..clamped_cursor] {
+        prefix_w += UnicodeWidthChar::width(ch).unwrap_or(0);
+    }
+    while start_idx < clamped_cursor && prefix_w >= query_budget && query_budget > 0 {
+        prefix_w = prefix_w.saturating_sub(UnicodeWidthChar::width(chars[start_idx]).unwrap_or(0));
+        start_idx += 1;
+    }
+
+    let mut visible_query = String::new();
+    let mut used_w = 0usize;
+    for &ch in &chars[start_idx..] {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used_w + cw > query_budget {
+            break;
+        }
+        visible_query.push(ch);
+        used_w += cw;
+    }
+
+    let pad_w = width.saturating_sub(prefix.width() + used_w + suffix_w);
+    let line = Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(theme.accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(visible_query, Style::default().fg(theme.text).bg(bg)),
+        Span::styled(" ".repeat(pad_w), Style::default().bg(bg)),
+        Span::styled(suffix, Style::default().fg(theme.muted).bg(bg)),
+    ]);
+
+    frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), area);
+
+    if editing {
+        let cursor_col = (prefix.width() + prefix_w).min(width.saturating_sub(1)) as u16;
+        frame.set_cursor_position((area.x + cursor_col, area.y));
+    }
+}
+
+pub(crate) fn apply_search_highlights(
+    text: &mut Text<'static>,
+    matches: &[PreviewSearchMatch],
+    active_index: Option<usize>,
+    match_style: Style,
+    active_style: Style,
+) {
+    for (idx, m) in matches.iter().enumerate() {
+        if m.line >= text.lines.len() {
+            continue;
+        }
+        let style = if active_index == Some(idx) {
+            active_style
+        } else {
+            match_style
+        };
+        highlight_line_columns(
+            &mut text.lines[m.line],
+            m.col_start,
+            Some(m.col_end),
+            style,
+            false,
+        );
+    }
+}
+
 pub(crate) fn apply_selection_highlight(
     text: &mut Text<'static>,
     sel: PreviewSelection,
@@ -3540,6 +4811,15 @@ fn highlight_line_columns(
     }
 
     line.spans = new_spans;
+}
+
+fn pr_ci_color(ci: CiCheckState, theme: &Theme) -> Color {
+    match ci {
+        CiCheckState::Passing => theme.done,
+        CiCheckState::Pending => theme.wait,
+        CiCheckState::Failing => theme.err,
+        CiCheckState::Unknown => theme.accent,
+    }
 }
 
 fn state_badge(state: &AgentState, theme: &Theme) -> (&'static str, Color) {

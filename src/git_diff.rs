@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
+use crate::model::{PaneKey, TrackedPane};
 use crate::transport::probe_script::{generate_sentinel, shell_quote};
 use crate::transport::HostTransport;
 
@@ -11,7 +13,8 @@ const MAX_UNTRACKED_FILE_BYTES: usize = 32 * 1024;
 const MAX_UNTRACKED_LINES: usize = 200;
 const MAX_INLINE_TOKENS: usize = 240;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffScope {
     #[default]
     WorkingTree,
@@ -57,7 +60,8 @@ impl DiffLayout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileStatus {
     Modified,
     Added,
@@ -78,7 +82,8 @@ impl FileStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffLineKind {
     Context,
     Addition,
@@ -86,7 +91,7 @@ pub enum DiffLineKind {
     Meta,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub old_line: Option<u32>,
@@ -94,7 +99,7 @@ pub struct DiffLine {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffHunk {
     pub header: String,
     pub old_start: u32,
@@ -102,7 +107,7 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffFile {
     pub path: String,
     pub old_path: Option<String>,
@@ -113,7 +118,7 @@ pub struct DiffFile {
     pub hunks: Vec<DiffHunk>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GitDiffReport {
     pub is_git_repo: bool,
     pub repo_root: Option<String>,
@@ -135,6 +140,231 @@ pub async fn fetch_git_diff(
     let script = build_git_diff_script(cwd, scope, &sentinel);
     let raw = transport.exec_shell(&script).await?;
     parse_git_diff_output(&raw, &sentinel, scope)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeDirtyState {
+    pub cwd: String,
+    pub common_dir: String,
+    pub worktree_root: String,
+    pub modified_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeConflict {
+    pub host: String,
+    pub common_dir: String,
+    pub path: String,
+    pub panes: Vec<PaneKey>,
+}
+
+/// Builds a read-only POSIX shell script scanning `git --no-optional-locks status --porcelain`
+/// across a batch of directories on a single host.
+pub fn build_worktree_dirty_scan_script(cwds: &[String], sentinel: &str) -> String {
+    let mut script = format!("printf '%s\\n' '{sentinel}_START'\n");
+    for cwd in cwds {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            continue;
+        }
+        let q = shell_quote(trimmed);
+        script.push_str(&format!(
+            "if cd {q} 2>/dev/null; then\n\
+  _top=$(git --no-optional-locks rev-parse --show-toplevel 2>/dev/null || true)\n\
+  _com=$(git --no-optional-locks rev-parse --git-common-dir 2>/dev/null || true)\n\
+  if [ -n \"$_top\" ] && [ -n \"$_com\" ]; then\n\
+    _top_abs=$(cd \"$_top\" 2>/dev/null && pwd -P || printf '%s' \"$_top\")\n\
+    _com_abs=$(cd \"$_com\" 2>/dev/null && pwd -P || printf '%s' \"$_com\")\n\
+    printf 'CWD\\t%s\\n' {q}\n\
+    printf 'COMMON\\t%s\\n' \"$_com_abs\"\n\
+    printf 'TOP\\t%s\\n' \"$_top_abs\"\n\
+    git --no-optional-locks status --porcelain -uall 2>/dev/null | head -n 400 | while IFS= read -r _st; do\n\
+      [ -n \"$_st\" ] && printf 'PORCELAIN\\t%s\\n' \"$_st\"\n\
+    done\n\
+    printf 'END_CWD\\n'\n\
+  fi\n\
+fi\n"
+        ));
+    }
+    script.push_str(&format!("printf '%s\\n' '{sentinel}_END'\n"));
+    script
+}
+
+pub fn parse_worktree_dirty_scan_output(
+    stdout: &str,
+    sentinel: &str,
+) -> Result<Vec<WorktreeDirtyState>> {
+    let start_marker = format!("{sentinel}_START");
+    let end_marker = format!("{sentinel}_END");
+
+    let mut in_block = false;
+    let mut saw_end = false;
+    let mut out = Vec::new();
+
+    let mut cur_cwd: Option<String> = None;
+    let mut cur_common: Option<String> = None;
+    let mut cur_top: Option<String> = None;
+    let mut cur_files: BTreeSet<String> = BTreeSet::new();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == start_marker {
+            in_block = true;
+            continue;
+        }
+        if line == end_marker {
+            saw_end = true;
+            break;
+        }
+        if !in_block {
+            continue;
+        }
+
+        if line == "END_CWD" {
+            if let (Some(cwd), Some(common_dir), Some(worktree_root)) =
+                (cur_cwd.take(), cur_common.take(), cur_top.take())
+            {
+                out.push(WorktreeDirtyState {
+                    cwd,
+                    common_dir,
+                    worktree_root,
+                    modified_files: std::mem::take(&mut cur_files).into_iter().collect(),
+                });
+            } else {
+                cur_files.clear();
+            }
+            continue;
+        }
+
+        let Some((tag, val)) = line.split_once('\t') else {
+            continue;
+        };
+        match tag {
+            "CWD" => {
+                cur_cwd = Some(val.trim().to_string());
+                cur_common = None;
+                cur_top = None;
+                cur_files.clear();
+            }
+            "COMMON" => cur_common = Some(val.trim().to_string()),
+            "TOP" => cur_top = Some(val.trim().to_string()),
+            "FILE" => {
+                let path = val.trim();
+                if !path.is_empty() {
+                    cur_files.insert(path.to_string());
+                }
+            }
+            "PORCELAIN" => {
+                if let Some(path) = parse_porcelain_path(val) {
+                    cur_files.insert(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !in_block || !saw_end {
+        bail!("worktree dirty scan did not return expected sentinel");
+    }
+
+    Ok(out)
+}
+
+fn parse_porcelain_path(porcelain_line: &str) -> Option<String> {
+    if porcelain_line.len() < 4 {
+        return None;
+    }
+    let rest = porcelain_line.get(3..)?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let target = match rest.rsplit_once(" -> ") {
+        Some((_, new_path)) => new_path.trim(),
+        None => rest,
+    };
+    let unquoted = target.trim_matches('"');
+    (!unquoted.is_empty()).then(|| unquoted.to_string())
+}
+
+pub async fn scan_host_worktree_dirty_files(
+    transport: &dyn HostTransport,
+    cwds: &[String],
+) -> Result<Vec<WorktreeDirtyState>> {
+    let unique: Vec<String> = cwds
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sentinel = generate_sentinel();
+    let script = build_worktree_dirty_scan_script(&unique, &sentinel);
+    let stdout = transport.exec_shell(&script).await?;
+    parse_worktree_dirty_scan_output(&stdout, &sentinel)
+}
+
+/// Computes overlapping modified files across active panes that live in distinct
+/// sibling worktrees sharing the same git common directory on the same host.
+pub fn compute_worktree_conflicts(
+    panes: &[TrackedPane],
+    host_dirty_states: &HashMap<String, Vec<WorktreeDirtyState>>,
+) -> Vec<WorktreeConflict> {
+    type ConflictKey = (String, String, String);
+    type ConflictEntry = (BTreeSet<String>, Vec<PaneKey>);
+
+    // Map: (host, common_dir, file_path) -> (distinct worktree_roots, panes)
+    let mut index: BTreeMap<ConflictKey, ConflictEntry> = BTreeMap::new();
+
+    for pane in panes {
+        let Some(states) = host_dirty_states.get(&pane.key.host) else {
+            continue;
+        };
+        let cwd = pane.raw.pane_current_path.trim();
+        if cwd.is_empty() {
+            continue;
+        }
+        let Some(state) = states.iter().find(|s| s.cwd == cwd) else {
+            continue;
+        };
+        for file in &state.modified_files {
+            let entry = index
+                .entry((
+                    pane.key.host.clone(),
+                    state.common_dir.clone(),
+                    file.clone(),
+                ))
+                .or_default();
+            entry.0.insert(state.worktree_root.clone());
+            if !entry.1.contains(&pane.key) {
+                entry.1.push(pane.key.clone());
+            }
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    for ((host, common_dir, path), (roots, mut conflict_panes)) in index {
+        if roots.len() >= 2 && conflict_panes.len() >= 2 {
+            conflict_panes
+                .sort_by(|a, b| a.host.cmp(&b.host).then_with(|| a.pane_id.cmp(&b.pane_id)));
+            conflicts.push(WorktreeConflict {
+                host,
+                common_dir,
+                path,
+                panes: conflict_panes,
+            });
+        }
+    }
+    conflicts
+}
+
+pub fn conflicts_for_pane<'a>(
+    conflicts: &'a [WorktreeConflict],
+    key: &PaneKey,
+) -> Vec<&'a WorktreeConflict> {
+    conflicts.iter().filter(|c| c.panes.contains(key)).collect()
 }
 
 /// Builds a strictly read-only POSIX shell script that collects git metadata,

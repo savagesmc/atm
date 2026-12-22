@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 pub const DEFAULT_RELEASE_REPO: &str = "savagesmc/atm";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = env!("ATM_VERSION");
 pub const UPDATE_CHECK_TTL_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,9 +303,15 @@ pub async fn run_update_command(opts: &UpdateOptions) -> Result<()> {
     let release = fetch_release(&repo, opts.target_version.as_deref()).await?;
 
     let current_ver = SemVer::parse(CURRENT_VERSION)?;
-    let latest_ver = SemVer::parse(&release.tag_name)
-        .with_context(|| format!("release tag '{}' is not valid semver", release.tag_name))?;
-    let update_available = latest_ver > current_ver;
+    let (latest_version_str, update_available) = match SemVer::parse(&release.tag_name) {
+        Ok(latest_ver) => (latest_ver.to_string(), latest_ver > current_ver),
+        Err(_) if opts.target_version.is_some() => (release.tag_name.clone(), true),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("release tag '{}' is not valid semver", release.tag_name)
+            });
+        }
+    };
 
     let expected_asset = release_asset_name_for_platform(
         &release.tag_name,
@@ -320,7 +326,7 @@ pub async fn run_update_command(opts: &UpdateOptions) -> Result<()> {
     let report = UpdateCheckReport {
         current_version: current_ver.to_string(),
         latest_tag: release.tag_name.clone(),
-        latest_version: latest_ver.to_string(),
+        latest_version: latest_version_str,
         update_available,
         release_url: release.html_url.clone(),
         asset_name: expected_asset.clone(),
@@ -461,22 +467,30 @@ pub async fn run_update_command(opts: &UpdateOptions) -> Result<()> {
     Ok(())
 }
 
+/// Validates and normalizes a user-supplied release tag.
+///
+/// Numeric semver inputs (for example `0.2.0`) gain a `v` prefix (`v0.2.0`),
+/// while named prerelease tags (for example `staging`) are preserved verbatim.
+pub fn normalize_release_tag(raw: &str) -> Result<String> {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+    {
+        bail!("invalid release version tag: '{raw}'");
+    }
+    if clean.starts_with(|c: char| c.is_ascii_digit()) {
+        Ok(format!("v{clean}"))
+    } else {
+        Ok(clean.to_string())
+    }
+}
+
 async fn fetch_release(repo: &str, tag: Option<&str>) -> Result<ReleaseInfo> {
     let url = match tag {
         Some(raw) => {
-            let clean = raw.trim();
-            if clean.is_empty()
-                || clean
-                    .chars()
-                    .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
-            {
-                bail!("invalid release version tag: '{raw}'");
-            }
-            let normalized = if clean.starts_with('v') {
-                clean.to_string()
-            } else {
-                format!("v{clean}")
-            };
+            let normalized = normalize_release_tag(raw)?;
             format!("https://api.github.com/repos/{repo}/releases/tags/{normalized}")
         }
         None => format!("https://api.github.com/repos/{repo}/releases/latest"),

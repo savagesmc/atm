@@ -3,7 +3,7 @@
 FROM rust:1.88-bookworm AS builder
 WORKDIR /build
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 RUN mkdir -p src && \
     printf 'pub fn _stub() {}\n' > src/lib.rs && \
     printf 'fn main() {}\n' > src/main.rs && \

@@ -1180,3 +1180,308 @@ fn osc94_accepts_tmux_3_8_named_progress_bar_states() {
     assert_eq!(det.source, DetectionSource::Heuristic);
     assert!(det.state.is_idle());
 }
+
+#[test]
+fn done_outcome_summary_extracts_tests_files_and_final_line() {
+    use atm::detector::extract_done_outcome_summary;
+
+    // 1. Both diff stat and cargo test summary combine cleanly.
+    let lines: Vec<String> = [
+        "Updated authentication middleware.",
+        " 4 files changed, 120 insertions(+), 15 deletions(-)",
+        "test result: ok. 57 passed; 0 failed; 0 ignored",
+        "────────────────────────────────────────",
+        "❯ ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        extract_done_outcome_summary(&lines).as_deref(),
+        Some("4 files (+120/-15), 57 passed")
+    );
+
+    // 2. Pytest failure summary.
+    let pytest_lines: Vec<String> = [
+        "=== short test summary info ===",
+        "======== 13 passed, 2 failed in 4.12s ========",
+        "❯ ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        extract_done_outcome_summary(&pytest_lines).as_deref(),
+        Some("13 passed, 2 failed")
+    );
+
+    // 3. Jest / Vitest summary.
+    let jest_lines: Vec<String> = [
+        "Test Files  3 passed (3)",
+        "Tests       14 passed (14)",
+        "› ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        extract_done_outcome_summary(&jest_lines).as_deref(),
+        Some("14 passed")
+    );
+
+    // 4. Final response sentence fallback ignoring chrome/footer/prompt lines.
+    let prose_lines: Vec<String> = [
+        "Checking configuration...",
+        "Added rate limiting to the login endpoint and updated API docs.",
+        "────────────────────────────────────────",
+        "? for shortcuts   ctx 42%   $0.14",
+        "❯ ",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        extract_done_outcome_summary(&prose_lines).as_deref(),
+        Some("Added rate limiting to the login endpoint and updated API docs.")
+    );
+
+    // 5. Pure chrome returns None.
+    let chrome_only: Vec<String> = ["────────────────────", "? for shortcuts", "❯ "]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(extract_done_outcome_summary(&chrome_only), None);
+}
+
+#[test]
+fn done_detection_and_hysteresis_enrich_generic_detail_with_outcome_summary() {
+    let cfg = Config::default();
+    let t0 = Utc.with_ymd_and_hms(2026, 2, 1, 10, 0, 0).unwrap();
+
+    // 1. Hook DONE with generic detail gets enriched from captured ANSI.
+    let mut hooked = base_pane("claude");
+    hooked.hook_state = Some("done".to_string());
+    hooked.hook_detail = Some("turn complete".to_string());
+    hooked.hook_ts = Some(t0.timestamp());
+    hooked.captured_ansi = Some(
+        " 2 files changed, 34 insertions(+), 4 deletions(-)\ntest result: ok. 12 passed; 0 failed\n❯ "
+            .to_string(),
+    );
+    let det = detect_pane(&hooked, &cfg, t0).expect("hooked done");
+    assert!(det.state.is_done());
+    assert_eq!(det.state.detail(), Some("2 files (+34/-4), 12 passed"));
+
+    // 2. Explicit non-generic hook detail is preserved untouched.
+    let mut explicit = base_pane("claude");
+    explicit.hook_state = Some("done".to_string());
+    explicit.hook_detail = Some("Deployed release v2.4".to_string());
+    explicit.hook_ts = Some(t0.timestamp());
+    explicit.captured_ansi = Some("test result: ok. 5 passed; 0 failed\n❯ ".to_string());
+    let det2 = detect_pane(&explicit, &cfg, t0).expect("explicit done");
+    assert_eq!(det2.state.detail(), Some("Deployed release v2.4"));
+
+    // 3. Heuristic Working -> Idle hysteresis settles into Done with extracted summary.
+    let mut tracker = StateTracker::new(2000);
+    let mut working = base_pane("claude");
+    working.captured_ansi = Some("⠋ Running cargo test...\nEsc to interrupt".to_string());
+    let d_work = detect_pane(&working, &cfg, t0).expect("working");
+    let p0 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![working.clone()],
+        unmanaged_agents: vec![],
+        probed_at: t0,
+    };
+    tracker.update_host(&p0, vec![(working, d_work)]);
+
+    let mut settled = base_pane("claude");
+    settled.captured_ansi =
+        Some("Refactored parser cleanly.\ntest result: ok. 28 passed; 0 failed\n❯ ".to_string());
+    let t1 = t0 + Duration::milliseconds(500);
+    let d_idle1 = detect_pane(&settled, &cfg, t1).expect("idle 1");
+    let p1 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![settled.clone()],
+        unmanaged_agents: vec![],
+        probed_at: t1,
+    };
+    tracker.update_host(&p1, vec![(settled.clone(), d_idle1)]);
+
+    let t2 = t1 + Duration::milliseconds(2500);
+    let d_idle2 = detect_pane(&settled, &cfg, t2).expect("idle 2");
+    let p2 = HostProbeResult {
+        host: "local".into(),
+        tmux_version: None,
+        panes: vec![settled.clone()],
+        unmanaged_agents: vec![],
+        probed_at: t2,
+    };
+    let events = tracker.update_host(&p2, vec![(settled, d_idle2)]);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StateEvent::BecameDone {
+            detail: Some(d),
+            ..
+        } if d == "28 passed"
+    )));
+    let tracked = tracker.get(&PaneKey::new("local", "%1")).expect("tracked");
+    assert!(tracked.state.is_done());
+    assert_eq!(tracked.state.detail(), Some("28 passed"));
+}
+
+#[test]
+fn detects_gemini_aider_and_amazonq_across_all_states_and_tokens() {
+    let cfg = Config::default();
+    let t0 = Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap();
+
+    // 1. Gemini CLI (node wrapper + direct binary)
+    let mut gemini = base_pane("node");
+    gemini.child_commands =
+        vec!["node /usr/local/lib/node_modules/@google/gemini-cli/dist/index.js".into()];
+    gemini.captured_ansi = Some("⠋ Thinking...\nEsc to cancel".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini working");
+    assert_eq!(d.agent, AgentKind::Gemini);
+    assert!(d.state.is_working());
+
+    gemini.captured_ansi =
+        Some("Allow execution of: run_shell_command?\n1. Yes, allow once".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini waiting permission");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Permission,
+            ..
+        }
+    ));
+
+    gemini.captured_ansi = Some("Set GEMINI_API_KEY or Login with Google".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini waiting auth");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Auth,
+            ..
+        }
+    ));
+
+    gemini.captured_ansi = Some("Gemini API error: RESOURCE_EXHAUSTED (429)".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini error");
+    assert!(d.state.is_error());
+
+    gemini.captured_ansi = Some("Updated README.\n✦ Type your message or @path/to/file\n> ".into());
+    let d = detect_pane(&gemini, &cfg, t0).expect("gemini idle");
+    assert!(d.state.is_idle());
+
+    // 2. Aider (python wrapper + token footer)
+    let mut aider = base_pane("python3");
+    aider.child_commands = vec!["python3 -m aider --model sonnet".into()];
+    aider.captured_ansi = Some("⠙ Waiting for claude-3-7-sonnet...\nCtrl-C to interrupt".into());
+    let d = detect_pane(&aider, &cfg, t0).expect("aider working");
+    assert_eq!(d.agent, AgentKind::Aider);
+    assert!(d.state.is_working());
+
+    aider.captured_ansi = Some("Run shell command? (Y)es/(N)o [Yes]:".into());
+    let d = detect_pane(&aider, &cfg, t0).expect("aider waiting");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Permission,
+            ..
+        }
+    ));
+
+    aider.captured_ansi = Some("litellm.RateLimitError: quota exceeded".into());
+    let d = detect_pane(&aider, &cfg, t0).expect("aider error");
+    assert!(d.state.is_error());
+
+    aider.captured_ansi =
+        Some("Tokens: 4.2k sent, 1.1k received. Cost: $0.03 message\ncode> ".into());
+    let d = detect_pane(&aider, &cfg, t0).expect("aider idle");
+    assert!(d.state.is_idle());
+    let tokens = d.tokens.expect("aider footer tokens parsed");
+    assert_eq!(tokens.input_tokens, Some(4_200));
+    assert_eq!(tokens.output_tokens, Some(1_100));
+
+    // 3. Amazon Q Developer CLI (`q chat`)
+    let mut amazonq = base_pane("q");
+    amazonq.child_commands = vec!["q chat".into()];
+    amazonq.captured_ansi = Some("⠹ Thinking...\nCtrl+C to cancel".into());
+    let d = detect_pane(&amazonq, &cfg, t0).expect("amazonq working");
+    assert_eq!(d.agent, AgentKind::AmazonQ);
+    assert!(d.state.is_working());
+
+    amazonq.captured_ansi = Some("Allow this action? [y/n/t]:".into());
+    let d = detect_pane(&amazonq, &cfg, t0).expect("amazonq waiting");
+    assert!(matches!(
+        d.state,
+        AgentState::Waiting {
+            kind: WaitKind::Permission,
+            ..
+        }
+    ));
+
+    amazonq.captured_ansi = Some("ThrottlingException: rate limit exceeded".into());
+    let d = detect_pane(&amazonq, &cfg, t0).expect("amazonq error");
+    assert!(d.state.is_error());
+
+    amazonq.captured_ansi = Some("Done updating stack.\n> ".into());
+    let d = detect_pane(&amazonq, &cfg, t0).expect("amazonq idle");
+    assert!(d.state.is_idle());
+
+    // 4. Verify Done transition via StateTracker hysteresis for Gemini CLI.
+    let mut tracker = StateTracker::new(1000);
+    let mut g_work = base_pane("gemini");
+    g_work.captured_ansi = Some("⠋ Thinking...\nEsc to cancel".into());
+    let dw = detect_pane(&g_work, &cfg, t0).expect("g_work");
+    tracker.update_host(
+        &HostProbeResult {
+            host: "local".into(),
+            tmux_version: None,
+            panes: vec![g_work.clone()],
+            unmanaged_agents: vec![],
+            probed_at: t0,
+        },
+        vec![(g_work, dw)],
+    );
+
+    let mut g_idle = base_pane("gemini");
+    g_idle.captured_ansi = Some("test result: ok. 9 passed; 0 failed\n> ".into());
+    let t1 = t0 + Duration::milliseconds(200);
+    let di1 = detect_pane(&g_idle, &cfg, t1).expect("g_idle 1");
+    tracker.update_host(
+        &HostProbeResult {
+            host: "local".into(),
+            tmux_version: None,
+            panes: vec![g_idle.clone()],
+            unmanaged_agents: vec![],
+            probed_at: t1,
+        },
+        vec![(g_idle.clone(), di1)],
+    );
+    let t2 = t1 + Duration::milliseconds(1500);
+    let di2 = detect_pane(&g_idle, &cfg, t2).expect("g_idle 2");
+    let events = tracker.update_host(
+        &HostProbeResult {
+            host: "local".into(),
+            tmux_version: None,
+            panes: vec![g_idle.clone()],
+            unmanaged_agents: vec![],
+            probed_at: t2,
+        },
+        vec![(g_idle, di2)],
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StateEvent::BecameDone {
+            agent: AgentKind::Gemini,
+            ..
+        }
+    )));
+
+    // 5. Launch specs register all 3 new built-in plugins.
+    let specs = atm::agents::registered_launch_specs();
+    assert!(specs.iter().any(|(k, _)| *k == AgentKind::Gemini));
+    assert!(specs.iter().any(|(k, _)| *k == AgentKind::Aider));
+    assert!(specs.iter().any(|(k, _)| *k == AgentKind::AmazonQ));
+}

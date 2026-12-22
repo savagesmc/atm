@@ -2,12 +2,14 @@ use std::time::Instant;
 
 use atm::config::CustomAgentConfig;
 use atm::launch::{
-    branch_to_slug, build_host_inspect_script, build_resize_detached_pane_script,
-    compute_sibling_worktree_path, extract_launch_binary, is_protected_branch,
-    parse_dir_inspect_output, parse_host_inspect_output, parse_launch_output,
-    parse_list_subdirs_output, parse_resize_detached_pane_output, sanitize_tmux_session_name,
-    unique_session_name, validate_branch_name, DetachedResizeOutcome, DirGitInfo, DirListing,
-    GitLaunchAction, HostLaunchInfo, InstalledAgent, LaunchRequest, TmuxPlacement,
+    branch_to_slug, build_agent_launch_command, build_dir_inspect_script_for_agent,
+    build_host_inspect_script, build_resize_detached_pane_script, compute_sibling_worktree_path,
+    extract_launch_binary, is_protected_branch, parse_dir_inspect_output,
+    parse_host_inspect_output, parse_launch_output, parse_list_subdirs_output,
+    parse_resize_detached_pane_output, sanitize_tmux_session_name, unique_session_name,
+    validate_branch_name, DetachedResizeOutcome, DirGitInfo, DirListing, GitLaunchAction,
+    HostLaunchInfo, InstalledAgent, LaunchRequest, ResumableSession, SessionStartMode,
+    TmuxPlacement,
 };
 use atm::model::{AgentKind, PaneKey};
 use atm::ui::app::{AppState, InputMode};
@@ -41,6 +43,7 @@ fn launch_validation_slug_and_naming_helpers() {
         is_protected_branch: true,
         is_dirty: true,
         existing_sessions: vec![],
+        recent_sessions: vec![],
     };
     assert!(GitChoice::CreateBranch
         .label(&dirty_info)
@@ -166,6 +169,7 @@ fn launch_parsers_frame_sentinels_and_ignore_motd_noise() {
         tmux_placement: TmuxPlacement::NewSession {
             session_name: "myrepo-feat-demo".to_string(),
         },
+        session_mode: SessionStartMode::New,
         initial_size: Some((118, 40)),
     };
     let script =
@@ -319,6 +323,7 @@ fn launch_wizard_walks_git_worktree_and_existing_tmux_session_choices() {
             is_protected_branch: true,
             is_dirty: false,
             existing_sessions: vec!["myrepo".to_string()],
+            recent_sessions: vec![],
         }),
     );
     assert_eq!(modal.step, LaunchStep::GitOptions);
@@ -598,6 +603,7 @@ fn launch_wizard_allows_custom_tmux_session_name_editing() {
             is_protected_branch: false,
             is_dirty: false,
             existing_sessions: vec!["demo".to_string()],
+            recent_sessions: vec![],
         }),
     );
     assert_eq!(modal.step, LaunchStep::TmuxTarget);
@@ -743,6 +749,7 @@ async fn end_to_end_local_git_worktree_and_isolated_tmux_launch() {
         tmux_placement: TmuxPlacement::NewSession {
             session_name: "demo_repo".to_string(),
         },
+        session_mode: SessionStartMode::New,
         initial_size: Some((116, 38)),
     };
     let res1 = execute_launch(&transport, &req1)
@@ -841,6 +848,7 @@ async fn end_to_end_local_git_worktree_and_isolated_tmux_launch() {
         tmux_placement: TmuxPlacement::NewWindowInSession {
             session_name: "demo_repo".to_string(),
         },
+        session_mode: SessionStartMode::New,
         initial_size: None,
     };
     let res2 = execute_launch(&transport, &req2)
@@ -848,4 +856,357 @@ async fn end_to_end_local_git_worktree_and_isolated_tmux_launch() {
         .expect("launch second window");
     assert_eq!(res2.session_name, "demo_repo");
     assert_ne!(res2.pane_id, res1.pane_id);
+}
+
+#[test]
+fn build_agent_launch_command_formats_resume_and_fork_safely() {
+    assert_eq!(
+        build_agent_launch_command(
+            &AgentKind::Claude,
+            "claude",
+            &SessionStartMode::Resume {
+                session_id: "ses_123".to_string()
+            }
+        )
+        .expect("claude resume"),
+        "claude --resume 'ses_123'"
+    );
+    assert_eq!(
+        build_agent_launch_command(
+            &AgentKind::Claude,
+            "claude",
+            &SessionStartMode::Fork {
+                session_id: "ses_123".to_string()
+            }
+        )
+        .expect("claude fork"),
+        "claude --resume 'ses_123' --fork-session"
+    );
+    assert_eq!(
+        build_agent_launch_command(
+            &AgentKind::Codex,
+            "codex",
+            &SessionStartMode::Resume {
+                session_id: "c_42".to_string()
+            }
+        )
+        .expect("codex resume"),
+        "codex resume 'c_42'"
+    );
+    assert_eq!(
+        build_agent_launch_command(
+            &AgentKind::Codex,
+            "codex",
+            &SessionStartMode::Fork {
+                session_id: "c_42".to_string()
+            }
+        )
+        .expect("codex fork"),
+        "codex fork 'c_42'"
+    );
+    assert_eq!(
+        build_agent_launch_command(
+            &AgentKind::OpenCode,
+            "opencode",
+            &SessionStartMode::Resume {
+                session_id: "oc-9".to_string()
+            }
+        )
+        .expect("opencode resume"),
+        "opencode -s 'oc-9'"
+    );
+    assert_eq!(
+        build_agent_launch_command(
+            &AgentKind::Pi,
+            "pi",
+            &SessionStartMode::Resume {
+                session_id: "/tmp/s1.jsonl".to_string()
+            }
+        )
+        .expect("pi resume"),
+        "pi --session '/tmp/s1.jsonl'"
+    );
+    assert_eq!(
+        build_agent_launch_command(
+            &AgentKind::Hermes,
+            "hermes",
+            &SessionStartMode::Resume {
+                session_id: "h-7".to_string()
+            }
+        )
+        .expect("hermes resume"),
+        "hermes --resume 'h-7'"
+    );
+    assert_eq!(
+        build_agent_launch_command(
+            &AgentKind::Agy,
+            "agy",
+            &SessionStartMode::Fork {
+                session_id: "a-5".to_string()
+            }
+        )
+        .expect("agy fork"),
+        "agy --fork 'a-5'"
+    );
+
+    // Rejects empty or control-character session IDs.
+    assert!(build_agent_launch_command(
+        &AgentKind::Claude,
+        "claude",
+        &SessionStartMode::Resume {
+            session_id: "bad\nid".to_string()
+        }
+    )
+    .is_err());
+    // Safely quotes metacharacters in session IDs.
+    let quoted = build_agent_launch_command(
+        &AgentKind::Claude,
+        "claude",
+        &SessionStartMode::Resume {
+            session_id: "id'$(whoami)".to_string(),
+        },
+    )
+    .expect("quoted");
+    assert_eq!(quoted, "claude --resume 'id'\\''$(whoami)'");
+}
+
+#[cfg(unix)]
+#[test]
+fn recent_sessions_probe_discovers_claude_and_pi_sessions_readonly() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_home = tmp.path().join("home");
+    let proj_dir = tmp.path().join("myproj");
+    std::fs::create_dir_all(&proj_dir).expect("proj dir");
+    let proj_canon = std::fs::canonicalize(&proj_dir).expect("canon");
+    let proj_str = proj_canon.to_str().expect("utf8");
+
+    // Seed Claude JSONL session file.
+    let enc_claude: String = proj_str
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let claude_dir = fake_home.join(".claude").join("projects").join(enc_claude);
+    std::fs::create_dir_all(&claude_dir).expect("claude dir");
+    std::fs::write(
+        claude_dir.join("uuid-claude-1.jsonl"),
+        r#"{"type":"user","message":{"role":"user","content":"Implement OAuth refresh flow"}}"#,
+    )
+    .expect("write claude jsonl");
+
+    let sentinel = "__ATM_RECENT_TEST__";
+    let script = build_dir_inspect_script_for_agent(
+        sentinel,
+        proj_str,
+        Some(&AgentKind::Claude),
+        None,
+        None,
+    );
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env("HOME", &fake_home)
+        .output()
+        .expect("run inspect script");
+    assert!(out.status.success(), "inspect script failed");
+    let parsed = parse_dir_inspect_output(sentinel, &String::from_utf8_lossy(&out.stdout))
+        .expect("parse dir inspect");
+    assert_eq!(parsed.recent_sessions.len(), 1);
+    assert_eq!(parsed.recent_sessions[0].session_id, "uuid-claude-1");
+    assert!(parsed.recent_sessions[0]
+        .title
+        .contains("Implement OAuth refresh flow"));
+}
+
+#[test]
+fn launch_wizard_session_resume_and_fork_flow_with_worktree_and_render() {
+    let mut modal = LaunchModalState::new(vec!["local".to_string()], Some("local"));
+    assert!(matches!(
+        modal.confirm(),
+        LaunchTransition::InspectHost { .. }
+    ));
+    let g = modal.generation;
+    modal.apply_host_info(
+        g,
+        Ok(HostLaunchInfo {
+            host: "local".to_string(),
+            home_dir: "/home/dev".to_string(),
+            installed_agents: vec![InstalledAgent {
+                kind: AgentKind::Claude,
+                display_name: "Claude Code".to_string(),
+                binary: "claude".to_string(),
+                launch_command: "claude".to_string(),
+            }],
+            existing_sessions: vec![],
+            suggested_dirs: vec!["/home/dev/repos/app".to_string()],
+        }),
+    );
+
+    // Select Claude -> Directory -> confirm dir.
+    assert_eq!(modal.step, LaunchStep::Agent);
+    modal.confirm();
+    assert_eq!(modal.step, LaunchStep::Directory);
+    let tr = modal.confirm();
+    assert!(matches!(tr, LaunchTransition::InspectDir { .. }));
+    let g2 = modal.generation;
+
+    modal.apply_dir_info(
+        g2,
+        Ok(DirGitInfo {
+            abs_path: "/home/dev/repos/app".to_string(),
+            project_name: "app".to_string(),
+            is_git_repo: true,
+            repo_root: Some("/home/dev/repos/app".to_string()),
+            repo_name: Some("app".to_string()),
+            repo_parent: Some("/home/dev/repos".to_string()),
+            current_branch: Some("main".to_string()),
+            is_protected_branch: true,
+            is_dirty: false,
+            existing_sessions: vec![],
+            recent_sessions: vec![ResumableSession {
+                session_id: "ses_abc123".to_string(),
+                title: "Refactor billing service".to_string(),
+                updated_at: Some(1_700_000_000),
+            }],
+        }),
+    );
+
+    // Recent sessions present -> enters SessionMode step!
+    assert_eq!(modal.step, LaunchStep::SessionMode);
+
+    // Move down to the recent session and toggle Fork mode with `f` (or `Tab`).
+    modal.move_down();
+    modal.handle_char('f');
+
+    // Render modal in SessionMode step.
+    let mut app = AppState::new();
+    app.mode = InputMode::Launch;
+    app.launch_modal = Some(modal.clone());
+    let backend = TestBackend::new(110, 28);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render launch session mode");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains("Refactor billing service"));
+    assert!(rendered.contains("FORK"));
+
+    // Confirm SessionMode -> GitOptions (CreateWorktree) -> BranchName -> TmuxTarget -> Execute.
+    modal.confirm();
+    assert_eq!(modal.step, LaunchStep::GitOptions);
+    modal.confirm();
+    assert_eq!(modal.step, LaunchStep::BranchName);
+    for ch in "billing-fork".chars() {
+        modal.handle_char(ch);
+    }
+    modal.confirm();
+    assert_eq!(modal.step, LaunchStep::TmuxTarget);
+    let exec = modal.confirm();
+    let LaunchTransition::Execute { req, .. } = exec else {
+        panic!("expected Execute transition, got {exec:?}");
+    };
+    assert_eq!(
+        req.session_mode,
+        SessionStartMode::Fork {
+            session_id: "ses_abc123".to_string()
+        }
+    );
+    let script = atm::launch::build_launch_script("__S__", &req, None, None).expect("script");
+    assert!(
+        script.contains("claude --resume '\\''ses_abc123'\\'' --fork-session"),
+        "expected safely quoted resume/fork launch command in script: {script}"
+    );
+}
+
+fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn host_inspect_discovers_agents_in_nvm_and_interactive_bashrc_path() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_home = tmp.path();
+
+    // 1. Codex installed under nvm (not on minimal SSH PATH).
+    let nvm_bin = fake_home.join(".nvm/versions/node/v22.22.3/bin");
+    std::fs::create_dir_all(&nvm_bin).expect("mkdir nvm bin");
+    let codex_bin = nvm_bin.join("codex");
+    std::fs::write(&codex_bin, "#!/bin/sh\necho codex\n").expect("write fake codex");
+    std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod codex");
+
+    // 2. Gemini installed in a custom directory added only inside an interactive-guarded ~/.bashrc
+    //    (matching Ubuntu/Debian's default `case $- in *i*) ;; *) return;; esac`), plus noisy stdout!
+    let custom_bin = fake_home.join("custom-tools/bin");
+    std::fs::create_dir_all(&custom_bin).expect("mkdir custom bin");
+    let gemini_bin = custom_bin.join("gemini");
+    std::fs::write(&gemini_bin, "#!/bin/sh\necho gemini\n").expect("write fake gemini");
+    std::fs::set_permissions(&gemini_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod gemini");
+
+    std::fs::write(
+        fake_home.join(".bashrc"),
+        "case $- in\n  *i*) ;;\n  *) return;;\nesac\necho 'noisy interactive banner'\nexport PATH=\"$HOME/custom-tools/bin:$PATH\"\n",
+    )
+    .expect("write .bashrc");
+
+    let bash_path = if std::path::Path::new("/bin/bash").exists() {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
+
+    let sentinel = "__ATM_NVM_PATH_TEST__";
+    let script = build_host_inspect_script(sentinel, None, None, &[]);
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env_clear()
+        .env("HOME", fake_home)
+        .env("SHELL", bash_path)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run host inspect script");
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let info = parse_host_inspect_output("remote-box", sentinel, &stdout, &[], &[])
+        .expect("parse host inspect output");
+
+    assert!(
+        info.installed_agents
+            .iter()
+            .any(|a| a.kind == AgentKind::Codex),
+        "expected Codex discovered from ~/.nvm, got: {:?}",
+        info.installed_agents
+    );
+    assert!(
+        info.installed_agents
+            .iter()
+            .any(|a| a.kind == AgentKind::Gemini),
+        "expected Gemini discovered from interactive ~/.bashrc, got: {:?}",
+        info.installed_agents
+    );
 }

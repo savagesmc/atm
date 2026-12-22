@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="workspace-light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ATM — Agentic Tmux Workspace</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="brand-cluster">
+        <button id="mobile-nav-btn" class="icon-btn mobile-only" type="button" aria-expanded="false" aria-controls="nav-drawer" title="Toggle Workspace Navigation">
+          <span class="nav-toggle-label">Workspace</span>
+          <span id="mobile-attn-dot" class="mobile-attn-badge hidden">0</span>
+        </button>
+        <div class="brand-identity">
+          <span class="brand-mark" aria-hidden="true">ATM</span>
+          <span class="brand-title">ATM Workspace</span>
+        </div>
+        <span id="conn-pill" class="conn-pill connecting">Connecting</span>
+        <span id="readonly-pill" class="badge-pill hidden">Read-Only</span>
+      </div>
+
+      <div class="search-cluster">
+        <div id="search-box" class="search-box">
+          <span class="search-icon" aria-hidden="true">/</span>
+          <input id="search-input" class="search-input" type="search" placeholder="Search sessions, paths, targets..." autocomplete="off" aria-label="Search sessions">
+          <button id="scope-pill" class="scope-pill" type="button" title="Toggle target scope">All targets</button>
+        </div>
+
+        <div id="search-popover" class="search-popover hidden" role="region" aria-label="Session search results">
+          <div class="search-popover-controls">
+            <label class="popover-field">
+              <span>Targets</span>
+              <select id="search-target-filter" class="select-ctrl compact"></select>
+            </label>
+            <label class="popover-field">
+              <span>State</span>
+              <select id="search-state-filter" class="select-ctrl compact">
+                <option value="all">All states</option>
+                <option value="attention">Needs attention</option>
+                <option value="working">Working</option>
+                <option value="idle">Idle</option>
+              </select>
+            </label>
+          </div>
+          <div id="search-results" class="search-results"></div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <select id="theme-select" class="select-ctrl" aria-label="Theme" title="Theme (t)"></select>
+        <button id="notify-btn" class="tool-btn" type="button" title="Browser Desktop Notifications">Notify: Off</button>
+        <button id="launch-btn" class="tool-btn primary" type="button" title="Launch Agent (N)">+ Launch</button>
+        <button id="refresh-btn" class="icon-btn" type="button" title="Refresh (r)" aria-label="Refresh">Refresh</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <div id="mobile-backdrop" class="mobile-backdrop hidden"></div>
+
+      <div id="nav-drawer" class="nav-drawer">
+        <aside id="workspace-rail" class="workspace-rail" aria-label="Attention and Targets">
+          <section class="rail-section attention-section">
+            <div class="rail-section-head">
+              <div>
+                <div class="rail-eyebrow">Priority Channel</div>
+                <h2 class="rail-heading">Needs attention</h2>
+              </div>
+              <span id="attention-count" class="count-pill attention zero">0</span>
+            </div>
+            <div id="attention-list" class="attention-list"></div>
+          </section>
+
+          <section class="rail-section targets-section">
+            <div class="rail-section-head">
+              <h2 class="rail-heading">Targets</h2>
+              <span id="target-count" class="count-pill neutral">0</span>
+            </div>
+            <div id="target-list" class="target-list"></div>
+          </section>
+
+          <section id="context-footer" class="context-footer">
+            <div class="rail-eyebrow">Active Session Context</div>
+            <div id="context-metric" class="context-metric muted">No session</div>
+            <div id="context-bar-track" class="context-bar-track hidden">
+              <div id="context-bar-fill" class="context-bar-fill"></div>
+            </div>
+            <div id="context-detail" class="context-detail">Select a session to inspect telemetry.</div>
+          </section>
+        </aside>
+
+        <aside id="session-rail" class="session-rail" aria-label="Sessions">
+          <div class="session-rail-header">
+            <div class="session-scope-meta">
+              <h2 id="session-scope-title" class="session-scope-title">All targets</h2>
+              <div id="session-scope-subtitle" class="session-scope-subtitle">0 sessions</div>
+            </div>
+            <button id="mobile-drawer-close" class="icon-btn mobile-only" type="button" aria-label="Close navigation">Close</button>
+          </div>
+
+          <div class="session-rail-actions">
+            <button id="new-session-btn" class="new-session-btn" type="button">+ New session</button>
+            <div class="session-filters" role="tablist" aria-label="Filter sessions">
+              <button id="filter-all" class="chip active" type="button" data-filter="all">All</button>
+              <button id="filter-working" class="chip" type="button" data-filter="working">Working</button>
+              <button id="filter-attn" class="chip" type="button" data-filter="attention">Attention</button>
+            </div>
+          </div>
+
+          <div id="session-list" class="session-list"></div>
+        </aside>
+      </div>
+
+      <main class="stage">
+        <div id="preview-grid" class="preview-grid">
+          <section id="pinned-stage" class="pane-card pinned-card hidden">
+            <div class="pane-header">
+              <div class="pane-header-main">
+                <div class="pane-title-wrap">
+                  <span class="pin-badge">PIN</span>
+                  <span id="pinned-title" class="pane-title">Pinned session</span>
+                </div>
+                <div class="pane-actions">
+                  <button id="focus-pinned-btn" class="mini-btn" type="button">Focus</button>
+                  <button id="unpin-btn" class="mini-btn" type="button">Unpin</button>
+                </div>
+              </div>
+            </div>
+            <div id="pinned-terminal" class="terminal-view"></div>
+          </section>
+
+          <section id="active-stage" class="pane-card active-card">
+            <div class="pane-header">
+              <div class="pane-header-main">
+                <div class="pane-title-wrap">
+                  <span id="active-state-badge" class="state-badge idle">IDLE</span>
+                  <span id="active-title" class="pane-title">Select a session</span>
+                  <span id="active-pr-badge" class="pr-badge hidden"></span>
+                </div>
+                <div class="pane-actions">
+                  <button id="copy-path-btn" class="mini-btn hidden" type="button" title="Copy session working path">Copy path</button>
+                  <button id="diff-btn" class="mini-btn" type="button" title="Toggle Git Diff (D)">Diff</button>
+                  <button id="pin-btn" class="mini-btn" type="button" title="Pin/Unpin Split View (p)">Pin</button>
+                  <button id="wrap-btn" class="mini-btn" type="button" title="Toggle line wrap (w)">Wrap: On</button>
+                  <button id="rename-btn" class="mini-btn" type="button" title="Rename session (,)">Rename</button>
+                  <button id="qa-toggle-btn" class="mini-btn" type="button" title="Quick Actions (a)">Actions</button>
+                  <button id="compose-toggle-btn" class="mini-btn accent" type="button" title="Prompt Composer (i)">Prompt</button>
+                </div>
+              </div>
+              <div id="active-meta" class="pane-submeta">Choose a target or attention item from the workspace rail.</div>
+            </div>
+
+            <div id="conflict-banner" class="conflict-banner hidden"></div>
+
+            <div id="terminal-container" class="terminal-view"></div>
+
+            <div id="diff-container" class="diff-view hidden">
+              <div class="diff-toolbar">
+                <div class="diff-meta">
+                  <span id="diff-branch" class="diff-branch"></span>
+                  <span id="diff-stats" class="diff-stats"></span>
+                </div>
+                <div class="diff-controls">
+                  <button id="diff-scope-btn" class="mini-btn" type="button">Scope: Working Tree</button>
+                  <button id="diff-layout-btn" class="mini-btn" type="button">Layout: Unified</button>
+                  <button id="diff-refresh-btn" class="mini-btn" type="button">Reload Diff</button>
+                  <button id="diff-close-btn" class="mini-btn" type="button">Close (D)</button>
+                </div>
+              </div>
+              <div class="diff-body">
+                <nav id="diff-files" class="diff-files"></nav>
+                <div id="diff-content" class="diff-content"></div>
+              </div>
+            </div>
+
+            <div id="qa-bar" class="qa-bar hidden">
+              <div class="qa-group">
+                <button class="qa-key approve" type="button" data-key="yes">y Yes</button>
+                <button class="qa-key reject" type="button" data-key="no">n No</button>
+                <button class="qa-key" type="button" data-key="enter">Enter</button>
+                <button class="qa-key" type="button" data-key="1">1</button>
+                <button class="qa-key" type="button" data-key="2">2</button>
+                <button class="qa-key" type="button" data-key="3">3</button>
+                <button class="qa-key" type="button" data-key="4">4</button>
+                <button class="qa-key" type="button" data-key="up">Up</button>
+                <button class="qa-key" type="button" data-key="down">Down</button>
+                <button class="qa-key" type="button" data-key="tab">Tab</button>
+                <button class="qa-key" type="button" data-key="space">Space</button>
+                <button class="qa-key" type="button" data-key="escape">Esc</button>
+                <button class="qa-key danger" type="button" data-key="interrupt">Ctrl+C</button>
+              </div>
+            </div>
+
+            <div id="composer-bar" class="composer-bar hidden">
+              <div class="composer-card">
+                <div id="attachment-strip" class="attachment-strip hidden"></div>
+                <textarea id="composer-input" rows="2" placeholder="Send a prompt to the active session... Paste or drop images here. Ctrl+Enter to send."></textarea>
+                <div class="composer-footer">
+                  <div class="composer-footer-left">
+                    <label class="mini-btn file-btn">
+                      + Image
+                      <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+                    </label>
+                    <span class="composer-hint">Ctrl+Enter to send</span>
+                  </div>
+                  <button id="composer-send-btn" class="tool-btn primary" type="button">Send</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <footer class="statusbar">
+      <span id="status-message">Ready. Shortcuts: j/k session · Tab attention · / search · a actions · i prompt · D diff · p pin · N launch · , rename · t theme</span>
+      <span id="version-label" class="muted"></span>
+    </footer>
+  </div>
+
+  <!-- Auth Modal -->
+  <div id="auth-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2>Authenticate Session</h2>
+      <p class="muted">Enter the bearer token printed by <code>atm serve</code> or <code>atm web</code>.</p>
+      <input id="auth-token-input" class="text-input" type="password" placeholder="Paste session token...">
+      <p id="auth-error" class="error-text hidden"></p>
+      <div class="modal-actions">
+        <button id="auth-submit-btn" class="tool-btn primary" type="button">Unlock Workspace</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename Modal -->
+  <div id="rename-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2>Rename Session</h2>
+      <p class="muted">Sets <code>@atm_name</code> and the tmux window title. Submit empty to reset.</p>
+      <input id="rename-input" class="text-input" type="text" maxlength="48" placeholder="Session name...">
+      <div class="modal-actions">
+        <button id="rename-cancel-btn" class="tool-btn" type="button">Cancel</button>
+        <button id="rename-save-btn" class="tool-btn primary" type="button">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Launch Wizard Modal -->
+  <div id="launch-modal" class="modal-backdrop hidden">
+    <div class="modal-card wide">
+      <h2>Launch New Session</h2>
+      <div class="form-grid">
+        <label>Target
+          <select id="launch-host" class="select-ctrl full"></select>
+        </label>
+        <label>Agent
+          <select id="launch-agent" class="select-ctrl full"></select>
+        </label>
+        <label class="span-2">Directory
+          <div class="inline-field">
+            <input id="launch-dir" class="text-input" type="text" placeholder="/path/to/repo" list="launch-dir-list">
+            <datalist id="launch-dir-list"></datalist>
+            <button id="launch-inspect-dir-btn" class="tool-btn" type="button">Inspect</button>
+          </div>
+        </label>
+        <label>Git Action
+          <select id="launch-git-mode" class="select-ctrl full">
+            <option value="use_as_is">Use current checkout as-is</option>
+            <option value="create_worktree">Create sibling git worktree + new branch</option>
+            <option value="create_branch">Create &amp; switch to new branch here</option>
+          </select>
+        </label>
+        <label>Branch Name
+          <input id="launch-branch" class="text-input" type="text" placeholder="feat/my-task">
+        </label>
+        <label class="span-2 hidden" id="launch-issues-wrap">GitHub Issue (optional)
+          <select id="launch-issue-select" class="select-ctrl full"></select>
+        </label>
+        <label>Tmux Placement
+          <select id="launch-tmux-mode" class="select-ctrl full">
+            <option value="new_session">Create new detached tmux session</option>
+            <option value="new_window">Add new window to existing session</option>
+          </select>
+        </label>
+        <label>Tmux Session Name
+          <input id="launch-session" class="text-input" type="text" placeholder="project-agent">
+        </label>
+      </div>
+      <p id="launch-status" class="muted"></p>
+      <p id="launch-error" class="error-text hidden"></p>
+      <div class="modal-actions">
+        <button id="launch-cancel-btn" class="tool-btn" type="button">Cancel</button>
+        <button id="launch-submit-btn" class="tool-btn primary" type="button">Launch Session</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

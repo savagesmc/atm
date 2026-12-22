@@ -67,11 +67,17 @@ Install Vagrant and the plugin for your hypervisor first:
 brew install --cask vagrant
 vagrant plugin install vagrant-parallels
 
+# Linux x86_64 with KVM / libvirt:
+# Install qemu-system-x86, libvirt-daemon-system, libvirt-clients, and vagrant.
+vagrant plugin install vagrant-libvirt winrm winrm-fs winrm-elevated
+
 # x86_64 hosts with VirtualBox:
 brew install --cask vagrant virtualbox
 ```
 
-Set `ATM_WIN_BOX` to your Windows Vagrant box name if different from the default (`parallels/windows-11-arm64` on arm64, `gusztavvargadr/windows-11` on x86_64).
+The default Windows box is `parallels/windows-11-arm64` on arm64 and `gusztavvargadr/windows-11` on x86_64.
+Set `ATM_WIN_BOX` to override the box name.
+`ATM_WIN_BOX_SERVER_URL` defaults to `https://registry.vagrant.gusztavvargadr.me` for `gusztavvargadr/*` boxes and can be overridden for other registries.
 
 To package an existing stopped Parallels Windows 11 VM into `parallels/windows-11-arm64`:
 
@@ -87,9 +93,11 @@ ATM_WIN_BOX=<your-windows-box> ./scripts/e2e.sh windows
 
 Override defaults with environment variables when needed:
 
-- `ATM_VAGRANT_PROVIDER`: Hypervisor override (`parallels`, `virtualbox`, `vmware_desktop`, `libvirt`).
-- `ATM_SSH_BRIDGE_HOST`: Host IP reachable from the Windows guest (`10.211.55.2` for Parallels, `10.0.2.2` for VirtualBox).
+- `ATM_VAGRANT_PROVIDER`: Hypervisor override (`parallels`, `libvirt`, `virtualbox`, `vmware_desktop`).
+- `ATM_SSH_BRIDGE_HOST`: Host IP reachable from the Windows guest (`10.211.55.2` for Parallels, `192.168.121.1` or the active `vagrant-libvirt` gateway for libvirt, `10.0.2.2` for VirtualBox).
 - `ATM_VAGRANT_COMM`: Vagrant communicator (`winrm` default, or `ssh`).
+- `ATM_LIBVIRT_STORAGE_POOL`: Libvirt storage pool name for VM disk volumes (uses libvirt `default` when unset).
+- `ATM_LIBVIRT_NET`: Libvirt management subnet CIDR (uses `192.168.121.0/24` when unset).
 - `ATM_WIN_UBUNTU_PORT` / `ATM_WIN_FEDORA_PORT` / `ATM_WIN_FEDORA_CTRL_PORT`: Host bridge ports (defaults `2221`, `2222`, `2223`).
 
 ### Full Unix + Docker Matrix
@@ -107,12 +115,14 @@ Run local, Docker multi-host, and Linux package suites sequentially:
 - `ssh`: Tests OpenSSH transport, remote uploads, remote launch, and remote hooks.
 - `fault`: Stops and restarts remote `sshd` to verify `[offline]` state detection and recovery.
 - `windows`: Runs natively on Windows (Vagrant Windows VM or `windows-latest` CI).
+- `web`: Runs Playwright desktop and mobile UI tests against the embedded `atm serve` workspace.
 
 ## CI Automation
 
-The GitHub Actions workflow `.github/workflows/e2e.yml` executes four jobs:
+The GitHub Actions workflow `.github/workflows/e2e.yml` executes five jobs:
 
 1. `docker-e2e` on `ubuntu-latest` (`./scripts/e2e.sh docker`).
 2. `package-smoke` on `ubuntu-latest` (`./scripts/e2e.sh packages`).
 3. `macos-local-e2e` on `macos-latest` (`./scripts/e2e.sh local`).
 4. `windows-e2e` on `windows-latest` (`.\e2e\vagrant\run-windows-e2e.ps1` for ConPTY TUI, CLI, hooks, and WiX MSI smoke tests).
+5. `web-ui-e2e` on `ubuntu-latest` (`pytest e2e/tests/test_web_ui.py` for desktop and mobile web workspace checks).

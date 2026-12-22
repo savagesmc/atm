@@ -5,22 +5,32 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 use tokio::task::JoinSet;
 use tracing::debug;
 
 use crate::config::Config;
 use crate::detector::detect_pane;
+use crate::git_diff::{
+    compute_worktree_conflicts, scan_host_worktree_dirty_files, WorktreeConflict,
+    WorktreeDirtyState,
+};
+use crate::github::{match_pane_pr_badges, scan_host_pr_statuses, HostPrScan, PanePrStatus};
 use crate::model::{
     HostHealth, HostProbeResult, PaneKey, TmuxVersion, TrackedPane, UnmanagedAgent,
 };
 use crate::state::{StateEvent, StateTracker};
 use crate::transport::local::LocalTransport;
 use crate::transport::ssh::SshTransport;
-use crate::transport::ssh_detect::{detect_active_ssh_hosts, DetectedSshHost};
+use crate::transport::ssh_detect::{
+    detect_active_ssh_hosts_with_cache, resolve_ssh_endpoint, CanonicalSshEndpoint, DetectedSshHost,
+};
 use crate::transport::HostTransport;
 
 const SSH_DETECT_INTERVAL: Duration = Duration::from_secs(5);
+const WORKTREE_CONFLICT_SCAN_INTERVAL: Duration = Duration::from_secs(10);
+const PR_STATUS_INITIAL_DELAY: Duration = Duration::from_secs(6);
+const PR_STATUS_SCAN_INTERVAL: Duration = Duration::from_secs(60);
 const MIN_POLL_INTERVAL_MS: u64 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +51,10 @@ pub struct DashboardSnapshot {
     pub panes: Vec<TrackedPane>,
     #[serde(default)]
     pub unmanaged_agents: Vec<UnmanagedAgent>,
+    #[serde(default)]
+    pub worktree_conflicts: Vec<WorktreeConflict>,
+    #[serde(default)]
+    pub pr_statuses: Vec<PanePrStatus>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -50,12 +64,15 @@ impl Default for DashboardSnapshot {
             hosts: Vec::new(),
             panes: Vec::new(),
             unmanaged_agents: Vec::new(),
+            worktree_conflicts: Vec::new(),
+            pr_statuses: Vec::new(),
             updated_at: Utc::now(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SupervisorEvent {
     State(StateEvent),
     HostOffline { host: String, error: String },
@@ -71,10 +88,11 @@ pub struct InitialHost {
 
 pub struct SupervisorHandle {
     pub snapshot_rx: watch::Receiver<DashboardSnapshot>,
-    pub events_rx: mpsc::UnboundedReceiver<SupervisorEvent>,
+    pub events_rx: broadcast::Receiver<SupervisorEvent>,
+    events_tx: broadcast::Sender<SupervisorEvent>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
-    selected_pane_tx: watch::Sender<Option<PaneKey>>,
+    watched_panes_tx: watch::Sender<HashSet<PaneKey>>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     shutdown_tx: watch::Sender<bool>,
     transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
@@ -86,12 +104,28 @@ impl SupervisorHandle {
         self.refresh_notify.notify_waiters();
     }
 
+    pub fn snapshot(&self) -> DashboardSnapshot {
+        self.snapshot_rx.borrow().clone()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SupervisorEvent> {
+        self.events_tx.subscribe()
+    }
+
     pub fn set_selected_pane(&self, key: Option<PaneKey>) {
-        let _ = self.selected_pane_tx.send_if_modified(|current| {
-            if *current == key {
+        let mut set = HashSet::new();
+        if let Some(k) = key {
+            set.insert(k);
+        }
+        self.set_watched_panes(set);
+    }
+
+    pub fn set_watched_panes(&self, keys: HashSet<PaneKey>) {
+        let _ = self.watched_panes_tx.send_if_modified(|current| {
+            if *current == keys {
                 false
             } else {
-                *current = key;
+                *current = keys;
                 true
             }
         });
@@ -127,10 +161,11 @@ impl Supervisor {
     ) -> SupervisorHandle {
         let refresh_notify = Arc::new(Notify::new());
         let refresh_epoch = Arc::new(AtomicU64::new(0));
-        let (selected_pane_tx, selected_pane_rx) = watch::channel::<Option<PaneKey>>(None);
+        let (watched_panes_tx, watched_panes_rx) =
+            watch::channel::<HashSet<PaneKey>>(HashSet::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<CoordinatorMsg>();
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
+        let (events_tx, events_rx) = broadcast::channel::<SupervisorEvent>(256);
         let transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>> =
             Arc::new(RwLock::new(HashMap::new()));
 
@@ -152,7 +187,7 @@ impl Supervisor {
                 host.poll_interval,
                 config.preview_scrollback_lines,
                 known_panes_rx,
-                selected_pane_rx.clone(),
+                watched_panes_rx.clone(),
                 cmd_tx.clone(),
                 Arc::clone(&refresh_notify),
                 Arc::clone(&refresh_epoch),
@@ -176,6 +211,9 @@ impl Supervisor {
                     known_panes_tx,
                     ssh_present: true,
                     unmanaged_agents: Vec::new(),
+                    dirty_worktrees: Vec::new(),
+                    pr_scan: HostPrScan::default(),
+                    canonical_endpoint: None,
                 },
             );
         }
@@ -184,19 +222,63 @@ impl Supervisor {
             hosts: sorted_host_infos(&managed_hosts),
             panes: Vec::new(),
             unmanaged_agents: Vec::new(),
+            worktree_conflicts: Vec::new(),
+            pr_statuses: Vec::new(),
             updated_at: Utc::now(),
         };
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
 
+        {
+            let scan_snapshot_rx = snapshot_rx.clone();
+            let scan_transports = Arc::clone(&transports);
+            let scan_cmd_tx = cmd_tx.clone();
+            let scan_shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                run_worktree_conflict_scanner(
+                    scan_snapshot_rx,
+                    scan_transports,
+                    scan_cmd_tx,
+                    scan_shutdown_rx,
+                )
+                .await;
+            });
+        }
+
+        {
+            let pr_snapshot_rx = snapshot_rx.clone();
+            let pr_transports = Arc::clone(&transports);
+            let pr_cmd_tx = cmd_tx.clone();
+            let pr_shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                run_pr_status_scanner(pr_snapshot_rx, pr_transports, pr_cmd_tx, pr_shutdown_rx)
+                    .await;
+            });
+        }
+
         if config.auto_detect_ssh {
             let ignore_hosts = config.ssh_ignore_hosts.clone();
             let control_dir = SshTransport::default_control_dir();
+            let initial_targets: Vec<(String, String)> = managed_hosts
+                .iter()
+                .filter_map(|(name, m)| {
+                    m.info
+                        .ssh_target
+                        .as_ref()
+                        .map(|t| (name.clone(), t.clone()))
+                })
+                .collect();
             let detect_cmd_tx = cmd_tx.clone();
             let detect_shutdown_rx = shutdown_rx.clone();
 
             tokio::spawn(async move {
-                run_ssh_detector(ignore_hosts, control_dir, detect_cmd_tx, detect_shutdown_rx)
-                    .await;
+                run_ssh_detector(
+                    ignore_hosts,
+                    control_dir,
+                    initial_targets,
+                    detect_cmd_tx,
+                    detect_shutdown_rx,
+                )
+                .await;
             });
         }
 
@@ -204,6 +286,7 @@ impl Supervisor {
         let coordinator_refresh = Arc::clone(&refresh_notify);
         let coordinator_epoch = Arc::clone(&refresh_epoch);
         let coordinator_cmd_tx = cmd_tx.clone();
+        let coordinator_events_tx = events_tx.clone();
 
         tokio::spawn(async move {
             run_coordinator(
@@ -212,11 +295,11 @@ impl Supervisor {
                 cmd_rx,
                 coordinator_cmd_tx,
                 snapshot_tx,
-                events_tx,
+                coordinator_events_tx,
                 coordinator_transports,
                 coordinator_refresh,
                 coordinator_epoch,
-                selected_pane_rx,
+                watched_panes_rx,
                 shutdown_rx,
             )
             .await;
@@ -225,9 +308,10 @@ impl Supervisor {
         SupervisorHandle {
             snapshot_rx,
             events_rx,
+            events_tx,
             refresh_notify,
             refresh_epoch,
-            selected_pane_tx,
+            watched_panes_tx,
             cmd_tx,
             shutdown_tx,
             transports,
@@ -275,12 +359,28 @@ pub async fn probe_hosts_once_with_deep(
     let mut candidates = build_initial_hosts(config, extra_hosts);
 
     if config.auto_detect_ssh {
-        let detected = detect_active_ssh_hosts(
+        let mut endpoint_cache = HashMap::new();
+        let mut existing_endpoints: HashSet<CanonicalSshEndpoint> = HashSet::new();
+        for item in &candidates {
+            if let Some(target) = item.ssh_target.as_deref() {
+                if let Some(ep) = resolve_ssh_endpoint(target).await {
+                    endpoint_cache.insert(target.to_ascii_lowercase(), Some(ep.clone()));
+                    existing_endpoints.insert(ep);
+                }
+            }
+        }
+        let detected = detect_active_ssh_hosts_with_cache(
             &config.ssh_ignore_hosts,
             &SshTransport::default_control_dir(),
+            &mut endpoint_cache,
         )
         .await;
-        append_detected_candidates(&mut candidates, detected, remote_poll_interval(config));
+        append_detected_candidates(
+            &mut candidates,
+            detected,
+            &existing_endpoints,
+            remote_poll_interval(config),
+        );
     }
 
     let selected = select_candidates(candidates, host_filters, remote_poll_interval(config));
@@ -366,6 +466,15 @@ enum CoordinatorMsg {
         error: String,
     },
     SshDetected(Vec<DetectedSshHost>),
+    HostCanonicalEndpoints(HashMap<String, CanonicalSshEndpoint>),
+    WorktreeDirtyStates {
+        host: String,
+        states: Vec<WorktreeDirtyState>,
+    },
+    PrScanUpdated {
+        host: String,
+        scan: HostPrScan,
+    },
     Acknowledge(PaneKey),
     Shutdown,
 }
@@ -376,6 +485,9 @@ struct ManagedHost {
     known_panes_tx: watch::Sender<Vec<String>>,
     ssh_present: bool,
     unmanaged_agents: Vec<UnmanagedAgent>,
+    dirty_worktrees: Vec<WorktreeDirtyState>,
+    pr_scan: HostPrScan,
+    canonical_endpoint: Option<CanonicalSshEndpoint>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -385,11 +497,11 @@ async fn run_coordinator(
     mut cmd_rx: mpsc::UnboundedReceiver<CoordinatorMsg>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     snapshot_tx: watch::Sender<DashboardSnapshot>,
-    events_tx: mpsc::UnboundedSender<SupervisorEvent>,
+    events_tx: broadcast::Sender<SupervisorEvent>,
     transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
-    selected_pane_rx: watch::Receiver<Option<PaneKey>>,
+    watched_panes_rx: watch::Receiver<HashSet<PaneKey>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut tracker = StateTracker::new(config.working_hysteresis_ms);
@@ -416,6 +528,22 @@ async fn run_coordinator(
             CoordinatorMsg::Acknowledge(key) => {
                 tracker.acknowledge(&key);
                 publish_snapshot(&snapshot_tx, &hosts, &tracker);
+            }
+            CoordinatorMsg::WorktreeDirtyStates { host, states } => {
+                if let Some(managed) = hosts.get_mut(&host) {
+                    if managed.dirty_worktrees != states {
+                        managed.dirty_worktrees = states;
+                        publish_snapshot(&snapshot_tx, &hosts, &tracker);
+                    }
+                }
+            }
+            CoordinatorMsg::PrScanUpdated { host, scan } => {
+                if let Some(managed) = hosts.get_mut(&host) {
+                    if managed.pr_scan != scan {
+                        managed.pr_scan = scan;
+                        publish_snapshot(&snapshot_tx, &hosts, &tracker);
+                    }
+                }
             }
             CoordinatorMsg::ProbeSucceeded { host, result } => {
                 if !hosts.contains_key(&host) {
@@ -472,6 +600,8 @@ async fn run_coordinator(
                     let was_offline = matches!(managed.info.health, HostHealth::Offline(_));
                     managed.info.health = HostHealth::Offline(error.clone());
                     managed.unmanaged_agents.clear();
+                    managed.dirty_worktrees.clear();
+                    managed.pr_scan = HostPrScan::default();
                     if !was_offline {
                         let _ = events_tx.send(SupervisorEvent::HostOffline {
                             host: host.clone(),
@@ -490,15 +620,30 @@ async fn run_coordinator(
 
                 publish_snapshot(&snapshot_tx, &hosts, &tracker);
             }
+            CoordinatorMsg::HostCanonicalEndpoints(map) => {
+                for (host_name, endpoint) in map {
+                    if let Some(managed) = hosts.get_mut(&host_name) {
+                        managed.canonical_endpoint = Some(endpoint);
+                    }
+                }
+            }
             CoordinatorMsg::SshDetected(detected_list) => {
                 let mut changed = false;
                 let detected_targets: HashSet<String> = detected_list
                     .iter()
                     .map(|d| d.target.to_ascii_lowercase())
                     .collect();
+                let detected_endpoints: HashSet<CanonicalSshEndpoint> = detected_list
+                    .iter()
+                    .filter_map(|d| d.canonical_endpoint.clone())
+                    .collect();
 
                 for detected in detected_list {
-                    if host_already_managed(&hosts, &detected.target) {
+                    if host_already_managed(
+                        &hosts,
+                        &detected.target,
+                        detected.canonical_endpoint.as_ref(),
+                    ) {
                         continue;
                     }
 
@@ -522,7 +667,7 @@ async fn run_coordinator(
                         remote_poll_interval(&config),
                         config.preview_scrollback_lines,
                         known_panes_rx,
-                        selected_pane_rx.clone(),
+                        watched_panes_rx.clone(),
                         cmd_tx.clone(),
                         Arc::clone(&refresh_notify),
                         Arc::clone(&refresh_epoch),
@@ -546,6 +691,9 @@ async fn run_coordinator(
                             known_panes_tx,
                             ssh_present: true,
                             unmanaged_agents: Vec::new(),
+                            dirty_worktrees: Vec::new(),
+                            pr_scan: HostPrScan::default(),
+                            canonical_endpoint: detected.canonical_endpoint,
                         },
                     );
                     changed = true;
@@ -556,12 +704,16 @@ async fn run_coordinator(
                     if !managed.info.auto_detected {
                         continue;
                     }
-                    let present = managed
+                    let present_by_target = managed
                         .info
                         .ssh_target
                         .as_deref()
-                        .map(|t| detected_targets.contains(&t.to_ascii_lowercase()))
-                        .unwrap_or(false);
+                        .is_some_and(|t| detected_targets.contains(&t.to_ascii_lowercase()));
+                    let present_by_endpoint = managed
+                        .canonical_endpoint
+                        .as_ref()
+                        .is_some_and(|ep| detected_endpoints.contains(ep));
+                    let present = present_by_target || present_by_endpoint;
                     managed.ssh_present = present;
                     if !present
                         && (managed.info.agent_count == 0
@@ -594,7 +746,7 @@ fn spawn_host_worker(
     poll_interval: Duration,
     deep_scrollback_lines: u32,
     known_panes_rx: watch::Receiver<Vec<String>>,
-    mut selected_pane_rx: watch::Receiver<Option<PaneKey>>,
+    mut watched_panes_rx: watch::Receiver<HashSet<PaneKey>>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     refresh_notify: Arc<Notify>,
     refresh_epoch: Arc<AtomicU64>,
@@ -611,14 +763,8 @@ fn spawn_host_worker(
 
             let epoch_before = refresh_epoch.load(Ordering::SeqCst);
             let known_panes = known_panes_rx.borrow().clone();
-            let deep_pane_for_host: Option<String> = selected_pane_rx
-                .borrow_and_update()
-                .as_ref()
-                .filter(|key| key.host == host)
-                .map(|key| key.pane_id.clone());
-            let deep_capture = deep_pane_for_host
-                .as_deref()
-                .map(|pane_id| (pane_id, deep_scrollback_lines));
+            let deep_panes_for_host =
+                watched_panes_for_host(&watched_panes_rx.borrow_and_update(), &host);
 
             let probe_result = tokio::select! {
                 biased;
@@ -628,7 +774,7 @@ fn spawn_host_worker(
                     }
                     continue;
                 }
-                res = transport.probe(&known_panes, deep_capture) => res,
+                res = transport.probe_multi(&known_panes, &deep_panes_for_host, deep_scrollback_lines) => res,
             };
 
             let wait = match probe_result {
@@ -674,12 +820,12 @@ fn spawn_host_worker(
             let mut should_stop = false;
 
             loop {
-                let next_deep_pane = selected_pane_rx
-                    .borrow_and_update()
-                    .as_ref()
-                    .filter(|key| key.host == host)
-                    .map(|key| key.pane_id.clone());
-                if next_deep_pane.is_some() && next_deep_pane != deep_pane_for_host {
+                let next_deep_panes =
+                    watched_panes_for_host(&watched_panes_rx.borrow_and_update(), &host);
+                if next_deep_panes
+                    .iter()
+                    .any(|id| !deep_panes_for_host.contains(id))
+                {
                     consecutive_failures = 0;
                     break;
                 }
@@ -696,7 +842,7 @@ fn spawn_host_worker(
                         consecutive_failures = 0;
                         break;
                     }
-                    changed = selected_pane_rx.changed() => {
+                    changed = watched_panes_rx.changed() => {
                         if changed.is_err() {
                             break;
                         }
@@ -716,18 +862,54 @@ fn spawn_host_worker(
     });
 }
 
+fn watched_panes_for_host(watched: &HashSet<PaneKey>, host: &str) -> Vec<String> {
+    let mut ids: Vec<String> = watched
+        .iter()
+        .filter(|key| key.host == host)
+        .map(|key| key.pane_id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
 async fn run_ssh_detector(
     ignore_hosts: Vec<String>,
     control_dir: std::path::PathBuf,
+    initial_targets: Vec<(String, String)>,
     cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut endpoint_cache: HashMap<String, Option<CanonicalSshEndpoint>> = HashMap::new();
+
+    if !initial_targets.is_empty() {
+        let mut resolved_initial = HashMap::new();
+        for (host_name, target) in initial_targets {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            let ep = resolve_ssh_endpoint(&target).await;
+            endpoint_cache.insert(target.to_ascii_lowercase(), ep.clone());
+            if let Some(canonical) = ep {
+                resolved_initial.insert(host_name, canonical);
+            }
+        }
+        if !resolved_initial.is_empty()
+            && cmd_tx
+                .send(CoordinatorMsg::HostCanonicalEndpoints(resolved_initial))
+                .is_err()
+        {
+            return;
+        }
+    }
+
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
 
-        let detected = detect_active_ssh_hosts(&ignore_hosts, &control_dir).await;
+        let detected =
+            detect_active_ssh_hosts_with_cache(&ignore_hosts, &control_dir, &mut endpoint_cache)
+                .await;
         if cmd_tx.send(CoordinatorMsg::SshDetected(detected)).is_err() {
             break;
         }
@@ -814,10 +996,18 @@ fn build_initial_hosts(config: &Config, extra_hosts: &[String]) -> Vec<InitialHo
 fn append_detected_candidates(
     candidates: &mut Vec<InitialHost>,
     detected: Vec<DetectedSshHost>,
+    existing_endpoints: &HashSet<CanonicalSshEndpoint>,
     poll_interval: Duration,
 ) {
     for item in detected {
         if candidate_exists(candidates, &item.target) {
+            continue;
+        }
+        if item
+            .canonical_endpoint
+            .as_ref()
+            .is_some_and(|ep| existing_endpoints.contains(ep))
+        {
             continue;
         }
         let name = unique_candidate_name(candidates, &item.display_name, &item.target);
@@ -931,13 +1121,20 @@ fn unique_candidate_name(items: &[InitialHost], preferred: &str, fallback: &str)
     }
 }
 
-fn host_already_managed(hosts: &HashMap<String, ManagedHost>, target: &str) -> bool {
+fn host_already_managed(
+    hosts: &HashMap<String, ManagedHost>,
+    target: &str,
+    canonical_endpoint: Option<&CanonicalSshEndpoint>,
+) -> bool {
     hosts.values().any(|managed| {
-        managed
+        let same_target = managed
             .info
             .ssh_target
             .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case(target))
+            .is_some_and(|t| t.eq_ignore_ascii_case(target));
+        let same_endpoint = canonical_endpoint.is_some()
+            && managed.canonical_endpoint.as_ref() == canonical_endpoint;
+        same_target || same_endpoint
     })
 }
 
@@ -972,7 +1169,7 @@ fn prune_host(
     hosts: &mut HashMap<String, ManagedHost>,
     transports: &Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
     tracker: &mut StateTracker,
-    events_tx: &mpsc::UnboundedSender<SupervisorEvent>,
+    events_tx: &broadcast::Sender<SupervisorEvent>,
 ) {
     if let Some(removed) = hosts.remove(name) {
         let _ = removed.stop_tx.send(true);
@@ -990,13 +1187,154 @@ fn publish_snapshot(
     hosts: &HashMap<String, ManagedHost>,
     tracker: &StateTracker,
 ) {
+    let panes: Vec<TrackedPane> = tracker.panes().into_iter().cloned().collect();
+    let host_dirty: HashMap<String, Vec<WorktreeDirtyState>> = hosts
+        .iter()
+        .filter(|(_, m)| !m.dirty_worktrees.is_empty())
+        .map(|(name, m)| (name.clone(), m.dirty_worktrees.clone()))
+        .collect();
+    let worktree_conflicts = compute_worktree_conflicts(&panes, &host_dirty);
+    let host_pr_scans: HashMap<String, HostPrScan> = hosts
+        .iter()
+        .filter(|(_, m)| !m.pr_scan.repo_prs.is_empty())
+        .map(|(name, m)| (name.clone(), m.pr_scan.clone()))
+        .collect();
+    let pr_statuses = match_pane_pr_badges(&panes, &host_pr_scans);
     let snapshot = DashboardSnapshot {
         hosts: sorted_host_infos(hosts),
-        panes: tracker.panes().into_iter().cloned().collect(),
+        panes,
         unmanaged_agents: sorted_unmanaged_agents(hosts),
+        worktree_conflicts,
+        pr_statuses,
         updated_at: Utc::now(),
     };
     let _ = snapshot_tx.send(snapshot);
+}
+
+async fn run_worktree_conflict_scanner(
+    snapshot_rx: watch::Receiver<DashboardSnapshot>,
+    transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
+    cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(WORKTREE_CONFLICT_SCAN_INTERVAL) => {}
+        }
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let mut cwds_by_host: HashMap<String, HashSet<String>> = HashMap::new();
+        {
+            let snap = snapshot_rx.borrow();
+            for pane in &snap.panes {
+                let cwd = pane.raw.pane_current_path.trim();
+                if !cwd.is_empty() {
+                    cwds_by_host
+                        .entry(pane.key.host.clone())
+                        .or_default()
+                        .insert(cwd.to_string());
+                }
+            }
+        }
+
+        let host_list: Vec<(String, Arc<dyn HostTransport>)> = match transports.read() {
+            Ok(guard) => guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect(),
+            Err(_) => continue,
+        };
+
+        for (host, transport) in host_list {
+            let cwds: Vec<String> = cwds_by_host
+                .remove(&host)
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default();
+            if cwds.len() < 2 {
+                let _ = cmd_tx.send(CoordinatorMsg::WorktreeDirtyStates {
+                    host,
+                    states: Vec::new(),
+                });
+                continue;
+            }
+            if let Ok(states) = scan_host_worktree_dirty_files(transport.as_ref(), &cwds).await {
+                let _ = cmd_tx.send(CoordinatorMsg::WorktreeDirtyStates { host, states });
+            }
+        }
+    }
+}
+
+async fn run_pr_status_scanner(
+    snapshot_rx: watch::Receiver<DashboardSnapshot>,
+    transports: Arc<RwLock<HashMap<String, Arc<dyn HostTransport>>>>,
+    cmd_tx: mpsc::UnboundedSender<CoordinatorMsg>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut delay = PR_STATUS_INITIAL_DELAY;
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+        delay = PR_STATUS_SCAN_INTERVAL;
+
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let mut cwds_by_host: HashMap<String, HashSet<String>> = HashMap::new();
+        {
+            let snap = snapshot_rx.borrow();
+            for pane in &snap.panes {
+                let cwd = pane.raw.pane_current_path.trim();
+                if !cwd.is_empty() {
+                    cwds_by_host
+                        .entry(pane.key.host.clone())
+                        .or_default()
+                        .insert(cwd.to_string());
+                }
+            }
+        }
+
+        let host_list: Vec<(String, Arc<dyn HostTransport>)> = match transports.read() {
+            Ok(guard) => guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect(),
+            Err(_) => continue,
+        };
+
+        for (host, transport) in host_list {
+            let cwds: Vec<String> = cwds_by_host
+                .remove(&host)
+                .map(|set| set.into_iter().collect())
+                .unwrap_or_default();
+            if cwds.is_empty() {
+                let _ = cmd_tx.send(CoordinatorMsg::PrScanUpdated {
+                    host,
+                    scan: HostPrScan::default(),
+                });
+                continue;
+            }
+            if let Ok(scan) = scan_host_pr_statuses(transport.as_ref(), &cwds).await {
+                let _ = cmd_tx.send(CoordinatorMsg::PrScanUpdated { host, scan });
+            }
+        }
+    }
 }
 
 fn sorted_unmanaged_agents(hosts: &HashMap<String, ManagedHost>) -> Vec<UnmanagedAgent> {
@@ -1281,12 +1619,15 @@ mod tests {
                 DetectedSshHost {
                     target: "alice@devbox".to_string(),
                     display_name: "devbox".to_string(),
+                    canonical_endpoint: None,
                 },
                 DetectedSshHost {
                     target: "bob@devbox".to_string(),
                     display_name: "devbox".to_string(),
+                    canonical_endpoint: None,
                 },
             ],
+            &HashSet::new(),
             Duration::from_secs(2),
         );
         let targets_after: Vec<(&str, &str)> = candidates
@@ -1301,6 +1642,17 @@ mod tests {
             targets_after,
             vec![("devbox", "alice@devbox"), ("bob@devbox", "bob@devbox")]
         );
+
+        let alice_ep = CanonicalSshEndpoint {
+            user: "alice".to_string(),
+            hostname: "198.51.100.72".to_string(),
+            port: 22,
+        };
+        let bob_ep = CanonicalSshEndpoint {
+            user: "bob".to_string(),
+            hostname: "198.51.100.72".to_string(),
+            port: 22,
+        };
 
         let (stop_tx, _) = watch::channel(false);
         let (known_tx, _) = watch::channel(Vec::new());
@@ -1322,11 +1674,21 @@ mod tests {
                 known_panes_tx: known_tx,
                 ssh_present: true,
                 unmanaged_agents: Vec::new(),
+                dirty_worktrees: Vec::new(),
+                pr_scan: HostPrScan::default(),
+                canonical_endpoint: Some(alice_ep.clone()),
             },
         );
-        assert!(host_already_managed(&managed, "alice@devbox"));
-        assert!(host_already_managed(&managed, "ALICE@DEVBOX"));
-        assert!(!host_already_managed(&managed, "bob@devbox"));
+        assert!(host_already_managed(&managed, "alice@devbox", None));
+        assert!(host_already_managed(&managed, "ALICE@DEVBOX", None));
+        // Raw IP pointing to the same canonical (user, hostname, port) is recognized as already managed.
+        assert!(host_already_managed(
+            &managed,
+            "198.51.100.72",
+            Some(&alice_ep)
+        ));
+        // Different user on the same IP remains distinct.
+        assert!(!host_already_managed(&managed, "bob@devbox", Some(&bob_ep)));
         assert_eq!(
             unique_host_name(&managed, "devbox", "bob@devbox"),
             "bob@devbox"

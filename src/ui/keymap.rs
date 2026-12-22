@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::actions::QuickKey;
+use crate::actions::{QuickKey, SessionLifecycleAction};
 use crate::ui::app::{FocusedPane, InputMode, SelectionMode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +43,50 @@ pub enum UiCommand {
     RenameClear,
     RenameDeleteWord,
     RenameSubmit,
+    EnterLifecycle,
+    LifecycleNext,
+    LifecyclePrev,
+    LifecycleSelect(SessionLifecycleAction),
+    LifecycleToggleWorktree,
+    LifecycleToggleForceDirty,
+    LifecycleConfirm,
+    EnterHandoff,
+    HandoffNext,
+    HandoffPrev,
+    HandoffTogglePrompt,
+    HandoffTogglePlacement,
+    HandoffConfirm,
+    ToggleFavorite,
+    TogglePinPane,
+    TogglePinnedFocus,
+    EnterSessionMeta,
+    ToggleGroupCollapse,
+    ExpandAllGroups,
+    SessionMetaSwitchField,
+    SessionMetaChar(char),
+    SessionMetaBackspace,
+    SessionMetaDelete,
+    SessionMetaLeft,
+    SessionMetaRight,
+    SessionMetaHome,
+    SessionMetaEnd,
+    SessionMetaClear,
+    SessionMetaDeleteWord,
+    SessionMetaSubmit,
+    EnterSearch,
+    SearchChar(char),
+    SearchBackspace,
+    SearchDelete,
+    SearchLeft,
+    SearchRight,
+    SearchHome,
+    SearchEnd,
+    SearchClear,
+    SearchDeleteWord,
+    SearchLock,
+    SearchCancel,
+    PreviewSearchNext,
+    PreviewSearchPrev,
     EnterQuickAction,
     EnterLaunch,
     CancelModal,
@@ -131,6 +175,10 @@ pub fn map_key_event_for_context(mode: InputMode, focus: FocusedPane, key: KeyEv
         InputMode::QuickAction => map_quick_action_key(key),
         InputMode::Compose => map_compose_key(key),
         InputMode::Rename => map_rename_key(key),
+        InputMode::Lifecycle => map_lifecycle_key(key),
+        InputMode::Handoff => map_handoff_key(key),
+        InputMode::SessionMeta => map_session_meta_key(key),
+        InputMode::Search => map_search_key(key),
         InputMode::Launch => map_launch_key(key),
         InputMode::Help => map_help_key(key),
     }
@@ -167,14 +215,19 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('l') | KeyCode::Right => UiCommand::FocusPreview,
         KeyCode::Char('j') | KeyCode::Down => match focus {
             FocusedPane::Roster => UiCommand::SelectNext,
-            FocusedPane::Preview => UiCommand::ScrollPreviewDown(1),
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::ScrollPreviewDown(1),
         },
         KeyCode::Char('k') | KeyCode::Up => match focus {
             FocusedPane::Roster => UiCommand::SelectPrev,
-            FocusedPane::Preview => UiCommand::ScrollPreviewUp(1),
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::ScrollPreviewUp(1),
         },
         KeyCode::Enter if focus == FocusedPane::Roster => UiCommand::FocusPreview,
-        KeyCode::Tab | KeyCode::Char('n') => UiCommand::SelectNextAttention,
+        KeyCode::Tab => UiCommand::SelectNextAttention,
+        KeyCode::Char('n') => match focus {
+            FocusedPane::Roster => UiCommand::SelectNextAttention,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::PreviewSearchNext,
+        },
+        KeyCode::Char('/') => UiCommand::EnterSearch,
         KeyCode::Char('J') => UiCommand::ScrollPreviewDown(PREVIEW_LINE_STEP),
         KeyCode::PageDown => UiCommand::ScrollPreviewPageDown,
         KeyCode::Char('K') => UiCommand::ScrollPreviewUp(PREVIEW_LINE_STEP),
@@ -183,6 +236,14 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('G') | KeyCode::End => UiCommand::SnapPreviewBottom,
         KeyCode::Char('i') => UiCommand::EnterCompose,
         KeyCode::Char(',') | KeyCode::Char('R') => UiCommand::EnterRename,
+        KeyCode::Char('x') | KeyCode::Char('X') => UiCommand::EnterLifecycle,
+        KeyCode::Char('H') => UiCommand::EnterHandoff,
+        KeyCode::Char('p') => UiCommand::TogglePinPane,
+        KeyCode::Char('P') => UiCommand::TogglePinnedFocus,
+        KeyCode::Char('*') => UiCommand::ToggleFavorite,
+        KeyCode::Char('M') => UiCommand::EnterSessionMeta,
+        KeyCode::Char('z') => UiCommand::ToggleGroupCollapse,
+        KeyCode::Char('Z') => UiCommand::ExpandAllGroups,
         KeyCode::Char('D') => UiCommand::ToggleDiffView,
         KeyCode::Char('b') => UiCommand::ToggleDiffScope,
         KeyCode::Char('S') => UiCommand::ToggleDiffLayout,
@@ -192,7 +253,11 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('}') => UiCommand::DiffNextHunk,
         KeyCode::Char('{') => UiCommand::DiffPrevHunk,
         KeyCode::Char('a') => UiCommand::EnterQuickAction,
-        KeyCode::Char('N') | KeyCode::Char('+') => UiCommand::EnterLaunch,
+        KeyCode::Char('N') => match focus {
+            FocusedPane::Roster => UiCommand::EnterLaunch,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::PreviewSearchPrev,
+        },
+        KeyCode::Char('+') => UiCommand::EnterLaunch,
         KeyCode::Char('f') => UiCommand::CycleFilter,
         KeyCode::Char('s') => UiCommand::ToggleSort,
         KeyCode::Char('t') => UiCommand::CycleTheme,
@@ -200,7 +265,7 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('r') => UiCommand::ForceRefresh,
         KeyCode::Char('g') => match focus {
             FocusedPane::Roster => UiCommand::JumpLocal,
-            FocusedPane::Preview => UiCommand::PreviewChordG,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::PreviewChordG,
         },
         KeyCode::Char('v') if focus == FocusedPane::Preview => {
             UiCommand::EnterVisual(SelectionMode::Char)
@@ -215,7 +280,7 @@ fn map_browse_key(focus: FocusedPane, key: KeyEvent) -> UiCommand {
         KeyCode::Char('y') => UiCommand::CopyPreviewSelection,
         KeyCode::Esc => match focus {
             FocusedPane::Roster => UiCommand::ClearPreviewSelection,
-            FocusedPane::Preview => UiCommand::PreviewEscape,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => UiCommand::PreviewEscape,
         },
         KeyCode::Char('?') => UiCommand::ToggleHelp,
         _ => UiCommand::None,
@@ -349,6 +414,87 @@ fn map_rename_key(key: KeyEvent) -> UiCommand {
     }
 }
 
+fn map_lifecycle_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => UiCommand::CancelModal,
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => UiCommand::LifecycleNext,
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => UiCommand::LifecyclePrev,
+        KeyCode::Char('1') => UiCommand::LifecycleSelect(SessionLifecycleAction::GracefulStop),
+        KeyCode::Char('2') => UiCommand::LifecycleSelect(SessionLifecycleAction::KillPane),
+        KeyCode::Char('3') => UiCommand::LifecycleSelect(SessionLifecycleAction::KillSession),
+        KeyCode::Char(' ') | KeyCode::Char('w') => UiCommand::LifecycleToggleWorktree,
+        KeyCode::Char('f') => UiCommand::LifecycleToggleForceDirty,
+        KeyCode::Enter => UiCommand::LifecycleConfirm,
+        _ => UiCommand::None,
+    }
+}
+
+fn map_session_meta_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::SessionMetaClear,
+            KeyCode::Char('w') | KeyCode::Char('W') => UiCommand::SessionMetaDeleteWord,
+            KeyCode::Char('a') | KeyCode::Char('A') => UiCommand::SessionMetaHome,
+            KeyCode::Char('e') | KeyCode::Char('E') => UiCommand::SessionMetaEnd,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc => UiCommand::CancelModal,
+        KeyCode::Enter => UiCommand::SessionMetaSubmit,
+        KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+            UiCommand::SessionMetaSwitchField
+        }
+        KeyCode::Backspace => UiCommand::SessionMetaBackspace,
+        KeyCode::Delete => UiCommand::SessionMetaDelete,
+        KeyCode::Left => UiCommand::SessionMetaLeft,
+        KeyCode::Right => UiCommand::SessionMetaRight,
+        KeyCode::Home => UiCommand::SessionMetaHome,
+        KeyCode::End => UiCommand::SessionMetaEnd,
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+            UiCommand::SessionMetaChar(ch)
+        }
+        _ => UiCommand::None,
+    }
+}
+
+fn map_search_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::SearchCancel,
+            KeyCode::Char('u') | KeyCode::Char('U') => UiCommand::SearchClear,
+            KeyCode::Char('w') | KeyCode::Char('W') => UiCommand::SearchDeleteWord,
+            KeyCode::Char('a') | KeyCode::Char('A') => UiCommand::SearchHome,
+            KeyCode::Char('e') | KeyCode::Char('E') => UiCommand::SearchEnd,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc => UiCommand::SearchCancel,
+        KeyCode::Enter => UiCommand::SearchLock,
+        KeyCode::Backspace => UiCommand::SearchBackspace,
+        KeyCode::Delete => UiCommand::SearchDelete,
+        KeyCode::Left => UiCommand::SearchLeft,
+        KeyCode::Right => UiCommand::SearchRight,
+        KeyCode::Home => UiCommand::SearchHome,
+        KeyCode::End => UiCommand::SearchEnd,
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+            UiCommand::SearchChar(ch)
+        }
+        _ => UiCommand::None,
+    }
+}
+
 fn map_launch_key(key: KeyEvent) -> UiCommand {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
@@ -369,6 +515,27 @@ fn map_launch_key(key: KeyEvent) -> UiCommand {
         KeyCode::BackTab => UiCommand::LaunchBack,
         KeyCode::Backspace => UiCommand::LaunchBackspace,
         KeyCode::Char(ch) => UiCommand::LaunchChar(ch),
+        _ => UiCommand::None,
+    }
+}
+
+fn map_handoff_key(key: KeyEvent) -> UiCommand {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('c') | KeyCode::Char('C') => UiCommand::CancelModal,
+            _ => UiCommand::None,
+        };
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => UiCommand::CancelModal,
+        KeyCode::Down | KeyCode::Char('j') => UiCommand::HandoffNext,
+        KeyCode::Up | KeyCode::Char('k') => UiCommand::HandoffPrev,
+        KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char(' ') => {
+            UiCommand::HandoffTogglePrompt
+        }
+        KeyCode::Char('w') | KeyCode::Char('W') | KeyCode::Tab => UiCommand::HandoffTogglePlacement,
+        KeyCode::Enter => UiCommand::HandoffConfirm,
         _ => UiCommand::None,
     }
 }

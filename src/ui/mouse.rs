@@ -1,7 +1,7 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use crate::model::PaneKey;
-use crate::ui::app::{rect_contains, AppState, DragState, InputMode};
+use crate::ui::app::{rect_contains, AppState, DragState, FocusedPane, InputMode};
 
 const MOUSE_PREVIEW_SCROLL_STEP: u16 = 3;
 
@@ -19,7 +19,12 @@ pub enum MouseAction {
 pub fn map_mouse_event(app: &mut AppState, mouse: MouseEvent) -> MouseAction {
     match app.mode {
         InputMode::Help => map_help_mouse(app, mouse),
-        InputMode::Launch | InputMode::Rename => MouseAction::None,
+        InputMode::Launch
+        | InputMode::Rename
+        | InputMode::Lifecycle
+        | InputMode::Handoff
+        | InputMode::SessionMeta => MouseAction::None,
+        InputMode::Search => map_browse_mouse(app, mouse),
         InputMode::QuickAction => map_quick_action_mouse(app, mouse),
         InputMode::Compose => map_compose_mouse(app, mouse),
         InputMode::Visual => map_browse_mouse(app, mouse),
@@ -100,6 +105,15 @@ fn map_browse_mouse(app: &mut AppState, mouse: MouseEvent) -> MouseAction {
         MouseEventKind::Drag(MouseButton::Left) => handle_browse_left_drag(app, col, row),
         MouseEventKind::Up(MouseButton::Left) => handle_browse_left_up(app),
         MouseEventKind::Down(MouseButton::Right) => {
+            if let Some(pinned_area) = app.layout.pinned_preview_area {
+                if rect_contains(pinned_area, col, row) {
+                    app.focus = FocusedPane::PinnedPreview;
+                    app.pending_g_chord = false;
+                    app.clear_preview_selection();
+                    return MouseAction::Redraw;
+                }
+            }
+
             if rect_contains(app.layout.preview_inner, col, row) {
                 if let Some(text) = app.selected_preview_text() {
                     return MouseAction::CopyText(text);
@@ -148,6 +162,15 @@ fn handle_browse_left_down(app: &mut AppState, col: u16, row: u16) -> MouseActio
                 let file_idx = app.diff_view.summary_scroll_offset + (rel_row - 1);
                 app.diff_jump_to_file_index(file_idx);
             }
+            return MouseAction::Redraw;
+        }
+    }
+
+    if let Some(pinned_area) = app.layout.pinned_preview_area {
+        if rect_contains(pinned_area, col, row) {
+            app.focus = FocusedPane::PinnedPreview;
+            app.pending_g_chord = false;
+            app.clear_preview_selection();
             return MouseAction::Redraw;
         }
     }
@@ -205,6 +228,17 @@ fn handle_browse_left_up(app: &mut AppState) -> MouseAction {
 }
 
 fn handle_browse_scroll(app: &mut AppState, col: u16, row: u16, up: bool) -> MouseAction {
+    if let Some(pinned_area) = app.layout.pinned_preview_area {
+        if rect_contains(pinned_area, col, row) {
+            if up {
+                app.scroll_pinned_preview_up(MOUSE_PREVIEW_SCROLL_STEP);
+            } else {
+                app.scroll_pinned_preview_down(MOUSE_PREVIEW_SCROLL_STEP);
+            }
+            return MouseAction::Redraw;
+        }
+    }
+
     if rect_contains(app.layout.preview_area, col, row) {
         if up {
             app.scroll_preview_up(MOUSE_PREVIEW_SCROLL_STEP);

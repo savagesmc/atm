@@ -29,22 +29,25 @@ use tracing::{debug, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::actions::{
-    copy_to_clipboard, format_pane_locator, jump_to_local_pane, osc52_clipboard_sequence,
-    read_clipboard_content, rename_agent_pane, sanitize_agent_name, send_prompt_with_attachments,
-    send_quick_key, try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
-    MAX_COMPOSER_ATTACHMENTS,
+    copy_to_clipboard, execute_session_lifecycle, format_pane_locator, inspect_pane_worktree,
+    jump_to_local_pane, osc52_clipboard_sequence, read_clipboard_content, rename_agent_pane,
+    sanitize_agent_name, send_prompt_with_attachments, send_quick_key,
+    try_load_image_from_pasted_path, ClipboardContent, ImageAttachment, QuickKey,
+    SessionLifecycleAction, WorktreeInspection, WorktreeRemovalRequest, MAX_COMPOSER_ATTACHMENTS,
 };
-use crate::config::{log_path, Config, CustomAgentConfig};
+use crate::config::{log_path, session_meta_path, Config, CustomAgentConfig};
 use crate::git_diff::{fetch_git_diff, DiffLayout, GitDiffReport};
+use crate::github::{fetch_github_issues, GithubIssue};
+use crate::handoff::{inspect_handoff_source, HandoffInspection};
 use crate::launch::{
-    execute_launch, inspect_dir_for_launch, inspect_host_for_launch, list_subdirs_for_launch,
-    resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo, DirListing, HostLaunchInfo,
-    LaunchRequest, LaunchResult,
+    execute_launch, inspect_dir_for_launch_for_agent, inspect_host_for_launch,
+    list_subdirs_for_launch, resize_detached_launched_pane, DetachedResizeOutcome, DirGitInfo,
+    DirListing, HostLaunchInfo, LaunchRequest, LaunchResult,
 };
 use crate::model::{PaneKey, TrackedPane};
-use crate::state::{Notifier, TerminalAlert};
+use crate::state::{Notifier, SessionMetaStore, TerminalAlert};
 use crate::supervisor::{Supervisor, SupervisorHandle};
-use crate::ui::app::{AppState, DragState, InputMode};
+use crate::ui::app::{AppState, DragState, InputMode, LifecycleConfirmGuard};
 use crate::ui::keymap::{map_key_event_for_context, UiCommand};
 use crate::ui::launch_modal::LaunchTransition;
 use crate::ui::mouse::{map_mouse_event, MouseAction};
@@ -71,6 +74,11 @@ struct DiffAsyncOutcome {
     result: Result<GitDiffReport, String>,
 }
 
+struct LifecycleWorktreeOutcome {
+    generation: u64,
+    result: Result<WorktreeInspection, String>,
+}
+
 enum LaunchAsyncOutcome {
     HostInspected {
         generation: u64,
@@ -84,8 +92,21 @@ enum LaunchAsyncOutcome {
         generation: u64,
         result: Result<DirGitInfo, String>,
     },
+    GithubIssuesLoaded {
+        generation: u64,
+        issues: Vec<GithubIssue>,
+    },
     Launched {
         generation: u64,
+        result: Result<LaunchResult, String>,
+    },
+    HandoffInspected {
+        generation: u64,
+        result: Result<HandoffInspection, String>,
+    },
+    HandoffLaunched {
+        generation: u64,
+        staged_prompt: Option<String>,
         result: Result<LaunchResult, String>,
     },
     DetachedPaneResized,
@@ -222,8 +243,9 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     app.theme_name = config.theme;
     app.preview_colors = config.preview_colors;
     app.warn_unmanaged_agents = config.warn_unmanaged_agents;
+    app.session_meta = SessionMetaStore::load_from(&session_meta_path());
     app.update_snapshot(supervisor.snapshot_rx.borrow().clone());
-    supervisor.set_selected_pane(app.selected_key.clone());
+    supervisor.set_watched_panes(app.watched_pane_keys());
 
     let stop_input = Arc::new(AtomicBool::new(false));
     let (mut input_rx, input_thread) = spawn_input_reader(Arc::clone(&stop_input));
@@ -231,6 +253,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<ClipboardReadOutcome>();
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<LaunchAsyncOutcome>();
     let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<DiffAsyncOutcome>();
+    let (lifecycle_tx, mut lifecycle_rx) = mpsc::unbounded_channel::<LifecycleWorktreeOutcome>();
     let (update_tx, mut update_rx) = mpsc::unbounded_channel::<String>();
     if config.check_for_updates {
         let tx = update_tx.clone();
@@ -289,10 +312,11 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                             &paste_tx,
                             &launch_tx,
                             &diff_tx,
+                            &lifecycle_tx,
                         ) {
                             break;
                         }
-                        supervisor.set_selected_pane(app.selected_key.clone());
+                        supervisor.set_watched_panes(app.watched_pane_keys());
                         maybe_refresh_diff_for_selected(&mut app, &supervisor, &diff_tx);
                         needs_redraw = true;
                     }
@@ -314,7 +338,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 spawn_clipboard_paste(paste_tx.clone(), false);
                             }
                         }
-                        supervisor.set_selected_pane(app.selected_key.clone());
+                        supervisor.set_watched_panes(app.watched_pane_keys());
                         if maybe_refresh_diff_for_selected(&mut app, &supervisor, &diff_tx) {
                             needs_redraw = true;
                         }
@@ -353,7 +377,23 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 needs_redraw = true;
                             }
                         }
-                        InputMode::Visual | InputMode::QuickAction | InputMode::Help => {}
+                        InputMode::SessionMeta => {
+                            if !text.is_empty() {
+                                app.session_meta_insert_str(&text);
+                                needs_redraw = true;
+                            }
+                        }
+                        InputMode::Search => {
+                            if !text.is_empty() {
+                                app.search_insert_str(&text);
+                                needs_redraw = true;
+                            }
+                        }
+                        InputMode::Visual
+                        | InputMode::QuickAction
+                        | InputMode::Lifecycle
+                        | InputMode::Handoff
+                        | InputMode::Help => {}
                     },
                     Event::Resize(_, _) => {
                         app.resize_sync_not_before =
@@ -369,11 +409,11 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                 }
                 let snapshot = supervisor.snapshot_rx.borrow_and_update().clone();
                 app.update_snapshot(snapshot);
-                supervisor.set_selected_pane(app.selected_key.clone());
+                supervisor.set_watched_panes(app.watched_pane_keys());
                 needs_redraw = true;
             }
             maybe_sup_event = supervisor.events_rx.recv() => {
-                if let Some(sup_event) = maybe_sup_event {
+                if let Ok(sup_event) = maybe_sup_event {
                     if let Some(alert) = notifier.notify_event(&sup_event, &app.snapshot) {
                         write_terminal_alert(&mut terminal, &alert);
                     }
@@ -447,6 +487,13 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                         LaunchAsyncOutcome::DirInspected { generation, result } => {
                             if let Some(modal) = app.launch_modal.as_mut() {
                                 modal.apply_dir_info(generation, result);
+                                maybe_spawn_github_issues(modal, &supervisor, &launch_tx);
+                                needs_redraw = true;
+                            }
+                        }
+                        LaunchAsyncOutcome::GithubIssuesLoaded { generation, issues } => {
+                            if let Some(modal) = app.launch_modal.as_mut() {
+                                modal.apply_github_issues(generation, issues);
                                 needs_redraw = true;
                             }
                         }
@@ -489,6 +536,55 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                                 }
                             }
                         }
+                        LaunchAsyncOutcome::HandoffInspected { generation, result } => {
+                            app.apply_handoff_inspection(generation, result);
+                            needs_redraw = true;
+                        }
+                        LaunchAsyncOutcome::HandoffLaunched {
+                            generation,
+                            staged_prompt,
+                            result,
+                        } => {
+                            let active_gen = app.handoff_modal.as_ref().map(|m| m.generation);
+                            if active_gen == Some(generation) {
+                                match result {
+                                    Ok(launched) => {
+                                        let key = PaneKey {
+                                            host: launched.host.clone(),
+                                            pane_id: launched.pane_id.clone(),
+                                        };
+                                        app.cancel_modal();
+                                        app.pending_select_key = Some(key.clone());
+                                        let suffix = if let Some(prompt) = staged_prompt {
+                                            app.stage_composer_draft(key, &prompt);
+                                            " — press i to review/send handoff prompt"
+                                        } else {
+                                            ""
+                                        };
+                                        app.set_toast(
+                                            format!(
+                                                "Handed off to {} on {} ({}, {}){suffix}",
+                                                launched.agent,
+                                                launched.host,
+                                                launched.session_name,
+                                                launched.pane_id
+                                            ),
+                                            false,
+                                            Instant::now(),
+                                        );
+                                        supervisor.refresh_now();
+                                        needs_redraw = true;
+                                    }
+                                    Err(err) => {
+                                        if let Some(modal) = app.handoff_modal.as_mut() {
+                                            modal.launching = false;
+                                            modal.error = Some(err);
+                                            needs_redraw = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         LaunchAsyncOutcome::DetachedPaneResized => {
                             supervisor.refresh_now();
                         }
@@ -504,6 +600,12 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                     ) {
                         needs_redraw = true;
                     }
+                }
+            }
+            maybe_lifecycle = lifecycle_rx.recv() => {
+                if let Some(outcome) = maybe_lifecycle {
+                    app.apply_lifecycle_worktree_info(outcome.generation, outcome.result);
+                    needs_redraw = true;
                 }
             }
             maybe_update = update_rx.recv() => {
@@ -536,6 +638,7 @@ fn handle_command(
     paste_tx: &mpsc::UnboundedSender<ClipboardReadOutcome>,
     launch_tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
     diff_tx: &mpsc::UnboundedSender<DiffAsyncOutcome>,
+    lifecycle_tx: &mpsc::UnboundedSender<LifecycleWorktreeOutcome>,
 ) -> bool {
     if !matches!(cmd, UiCommand::PreviewChordG | UiCommand::VisualChordG) {
         app.pending_g_chord = false;
@@ -579,45 +682,45 @@ fn handle_command(
             false
         }
         UiCommand::ScrollPreviewUp(n) => {
-            app.scroll_preview_up(n);
+            app.scroll_active_preview_up(n);
             false
         }
         UiCommand::ScrollPreviewDown(n) => {
-            app.scroll_preview_down(n);
+            app.scroll_active_preview_down(n);
             false
         }
         UiCommand::ScrollPreviewPageUp => {
             let step = app.preview_page_step();
-            app.scroll_preview_up(step);
+            app.scroll_active_preview_up(step);
             false
         }
         UiCommand::ScrollPreviewPageDown => {
             let step = app.preview_page_step();
-            app.scroll_preview_down(step);
+            app.scroll_active_preview_down(step);
             false
         }
         UiCommand::ScrollPreviewHalfPageUp => {
             let step = app.preview_half_page_step();
-            app.scroll_preview_up(step);
+            app.scroll_active_preview_up(step);
             false
         }
         UiCommand::ScrollPreviewHalfPageDown => {
             let step = app.preview_half_page_step();
-            app.scroll_preview_down(step);
+            app.scroll_active_preview_down(step);
             false
         }
         UiCommand::SnapPreviewTop => {
-            app.snap_preview_top();
+            app.snap_active_preview_top();
             false
         }
         UiCommand::SnapPreviewBottom => {
-            app.snap_preview_bottom();
+            app.snap_active_preview_bottom();
             false
         }
         UiCommand::PreviewChordG => {
             if app.pending_g_chord {
                 app.pending_g_chord = false;
-                app.snap_preview_top();
+                app.snap_active_preview_top();
             } else {
                 app.pending_g_chord = true;
             }
@@ -626,6 +729,8 @@ fn handle_command(
         UiCommand::PreviewEscape => {
             if app.preview_selection.is_some() {
                 app.clear_preview_selection();
+            } else if app.clear_preview_search() {
+                // Cleared active scrollback search highlights.
             } else if app.diff_view.open {
                 app.close_diff_view();
             } else {
@@ -776,6 +881,341 @@ fn handle_command(
             spawn_rename_agent(pane, sanitized, supervisor, action_tx.clone());
             false
         }
+        UiCommand::EnterLifecycle => {
+            if !app.enter_lifecycle() {
+                app.set_toast("No pane selected", true, Instant::now());
+                return false;
+            }
+            if let (Some(pane), Some(modal)) = (
+                app.modal_target_pane().cloned(),
+                app.lifecycle_modal.as_ref(),
+            ) {
+                spawn_inspect_worktree(pane, modal.generation, supervisor, lifecycle_tx.clone());
+            }
+            false
+        }
+        UiCommand::EnterHandoff => {
+            let Some(generation) = app.enter_handoff() else {
+                app.set_toast("No pane selected", true, Instant::now());
+                return false;
+            };
+            if let Some(pane) = app.modal_target_pane().cloned() {
+                spawn_inspect_handoff(
+                    pane,
+                    config.custom_agents.clone(),
+                    generation,
+                    supervisor,
+                    launch_tx.clone(),
+                );
+            }
+            false
+        }
+        UiCommand::HandoffNext => {
+            app.handoff_next();
+            false
+        }
+        UiCommand::HandoffPrev => {
+            app.handoff_prev();
+            false
+        }
+        UiCommand::HandoffTogglePrompt => {
+            app.handoff_toggle_prompt();
+            false
+        }
+        UiCommand::HandoffTogglePlacement => {
+            app.handoff_toggle_placement();
+            false
+        }
+        UiCommand::HandoffConfirm => {
+            let Some((mut req, staged_prompt)) = app.build_handoff_submission() else {
+                return false;
+            };
+            let generation = match app.handoff_modal.as_mut() {
+                Some(modal) => {
+                    modal.launching = true;
+                    modal.error = None;
+                    modal.generation
+                }
+                None => return false,
+            };
+            if app.layout.preview_inner.width >= 40 && app.layout.preview_inner.height >= 12 {
+                req.initial_size = Some((
+                    app.layout.preview_inner.width,
+                    app.layout.preview_inner.height,
+                ));
+            }
+            spawn_execute_handoff(
+                req,
+                staged_prompt,
+                generation,
+                supervisor,
+                launch_tx.clone(),
+            );
+            false
+        }
+        UiCommand::LifecycleNext => {
+            app.lifecycle_next_action();
+            false
+        }
+        UiCommand::LifecyclePrev => {
+            app.lifecycle_prev_action();
+            false
+        }
+        UiCommand::LifecycleSelect(action) => {
+            app.lifecycle_select_action(action);
+            false
+        }
+        UiCommand::LifecycleToggleWorktree => {
+            app.lifecycle_toggle_worktree();
+            false
+        }
+        UiCommand::LifecycleToggleForceDirty => {
+            app.lifecycle_toggle_force_dirty();
+            false
+        }
+        UiCommand::LifecycleConfirm => {
+            let Some(pane) = app.modal_target_pane().cloned() else {
+                app.cancel_modal();
+                app.set_toast("Target pane closed; action cancelled", true, Instant::now());
+                return false;
+            };
+            let Some(action) = app.lifecycle_modal.as_ref().map(|m| m.action) else {
+                app.cancel_modal();
+                return false;
+            };
+            match app.lifecycle_confirm_guard() {
+                LifecycleConfirmGuard::NoTarget => {
+                    app.cancel_modal();
+                    app.set_toast("Target pane closed; action cancelled", true, Instant::now());
+                }
+                LifecycleConfirmGuard::NeedsDirtyWorktreeForce(count) => {
+                    app.set_toast(
+                        format!(
+                            "Worktree has {count} uncommitted change(s); press [f] to force-remove or [Space] to uncheck"
+                        ),
+                        true,
+                        Instant::now(),
+                    );
+                }
+                LifecycleConfirmGuard::Ready(worktree_req) => {
+                    app.cancel_modal();
+                    spawn_session_lifecycle(
+                        pane,
+                        action,
+                        worktree_req,
+                        supervisor,
+                        Arc::clone(config),
+                        action_tx.clone(),
+                    );
+                }
+            }
+            false
+        }
+        UiCommand::TogglePinPane => {
+            let pinned_label = app
+                .selected_pane()
+                .map(|p| format!("{} ({})", p.agent, p.key.pane_id));
+            if app.selected_key.is_none() {
+                app.set_toast("No pane selected", true, Instant::now());
+            } else if app.toggle_pin_selected() {
+                let target = pinned_label.unwrap_or_else(|| "pane".to_string());
+                app.set_toast(
+                    format!("Pinned {target} — select another agent for split view"),
+                    false,
+                    Instant::now(),
+                );
+            } else {
+                app.set_toast("Unpinned split preview pane", false, Instant::now());
+            }
+            false
+        }
+        UiCommand::TogglePinnedFocus => {
+            if !app.toggle_pinned_focus() {
+                app.set_toast(
+                    "Pin a pane with [p] and select another pane to toggle split focus",
+                    false,
+                    Instant::now(),
+                );
+            }
+            false
+        }
+        UiCommand::ToggleFavorite => {
+            match app.toggle_selected_favorite() {
+                Some(true) => {
+                    persist_session_meta(app);
+                    app.set_toast("Pinned session as favorite (*)", false, Instant::now());
+                }
+                Some(false) => {
+                    persist_session_meta(app);
+                    app.set_toast("Removed favorite from session", false, Instant::now());
+                }
+                None => {
+                    app.set_toast("No pane selected", true, Instant::now());
+                }
+            }
+            false
+        }
+        UiCommand::EnterSessionMeta => {
+            if !app.enter_session_meta() {
+                app.set_toast("No pane selected", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::ToggleGroupCollapse => {
+            match app.toggle_selected_group_collapse() {
+                Some((group, true)) => {
+                    persist_session_meta(app);
+                    app.set_toast(
+                        format!("Collapsed group '{group}' (press Z to expand)"),
+                        false,
+                        Instant::now(),
+                    );
+                }
+                Some((group, false)) => {
+                    persist_session_meta(app);
+                    app.set_toast(format!("Expanded group '{group}'"), false, Instant::now());
+                }
+                None => {
+                    app.set_toast("Assign a group with [M] first", false, Instant::now());
+                }
+            }
+            false
+        }
+        UiCommand::ExpandAllGroups => {
+            let count = app.expand_all_groups();
+            if count > 0 {
+                persist_session_meta(app);
+                app.set_toast(
+                    format!("Expanded {count} collapsed group(s)"),
+                    false,
+                    Instant::now(),
+                );
+            } else {
+                app.set_toast("No groups are collapsed", false, Instant::now());
+            }
+            false
+        }
+        UiCommand::SessionMetaSwitchField => {
+            app.session_meta_switch_field();
+            false
+        }
+        UiCommand::SessionMetaChar(ch) => {
+            app.session_meta_insert_char(ch);
+            false
+        }
+        UiCommand::SessionMetaBackspace => {
+            app.session_meta_backspace();
+            false
+        }
+        UiCommand::SessionMetaDelete => {
+            app.session_meta_delete();
+            false
+        }
+        UiCommand::SessionMetaLeft => {
+            app.session_meta_move_left();
+            false
+        }
+        UiCommand::SessionMetaRight => {
+            app.session_meta_move_right();
+            false
+        }
+        UiCommand::SessionMetaHome => {
+            app.session_meta_move_home();
+            false
+        }
+        UiCommand::SessionMetaEnd => {
+            app.session_meta_move_end();
+            false
+        }
+        UiCommand::SessionMetaClear => {
+            app.session_meta_clear_field();
+            false
+        }
+        UiCommand::SessionMetaDeleteWord => {
+            app.session_meta_delete_word();
+            false
+        }
+        UiCommand::SessionMetaSubmit => {
+            if app.commit_session_meta() {
+                persist_session_meta(app);
+                app.set_toast("Saved session group and note", false, Instant::now());
+            } else {
+                app.set_toast("Target pane closed; save cancelled", true, Instant::now());
+            }
+            false
+        }
+        UiCommand::EnterSearch => {
+            app.enter_search();
+            false
+        }
+        UiCommand::SearchChar(ch) => {
+            app.search_insert_char(ch);
+            false
+        }
+        UiCommand::SearchBackspace => {
+            app.search_backspace();
+            false
+        }
+        UiCommand::SearchDelete => {
+            app.search_delete();
+            false
+        }
+        UiCommand::SearchLeft => {
+            app.search_move_left();
+            false
+        }
+        UiCommand::SearchRight => {
+            app.search_move_right();
+            false
+        }
+        UiCommand::SearchHome => {
+            app.search_move_home();
+            false
+        }
+        UiCommand::SearchEnd => {
+            app.search_move_end();
+            false
+        }
+        UiCommand::SearchClear => {
+            app.search_clear_input();
+            false
+        }
+        UiCommand::SearchDeleteWord => {
+            app.search_delete_word();
+            false
+        }
+        UiCommand::SearchLock => {
+            app.lock_search();
+            false
+        }
+        UiCommand::SearchCancel => {
+            app.clear_active_search();
+            false
+        }
+        UiCommand::PreviewSearchNext => {
+            if app.has_active_preview_search() {
+                if app.preview_search_next().is_none() {
+                    app.set_toast("No matching lines in preview", false, Instant::now());
+                }
+            } else if let Some(key) = app.select_next_attention() {
+                if let Some(ack_key) = app.unacked_done_key(&key) {
+                    supervisor.acknowledge(&ack_key);
+                }
+            } else {
+                app.set_toast("No panes currently need attention", false, Instant::now());
+            }
+            false
+        }
+        UiCommand::PreviewSearchPrev => {
+            if app.has_active_preview_search() {
+                if app.preview_search_prev().is_none() {
+                    app.set_toast("No matching lines in preview", false, Instant::now());
+                }
+            } else {
+                app.enter_launch();
+            }
+            false
+        }
         UiCommand::EnterQuickAction => {
             if !app.enter_quick_action() {
                 app.set_toast("No pane selected", true, Instant::now());
@@ -902,7 +1342,11 @@ fn handle_command(
             false
         }
         UiCommand::ClearPreviewSelection => {
-            app.clear_preview_selection();
+            if app.preview_selection.is_some() {
+                app.clear_preview_selection();
+            } else {
+                app.clear_roster_search();
+            }
             false
         }
         UiCommand::EnterVisual(sel_mode) => {
@@ -1173,7 +1617,19 @@ fn handle_command(
                     raw_dir,
                     generation,
                 } => {
-                    spawn_inspect_dir(host, raw_dir, generation, supervisor, launch_tx.clone());
+                    let selected_agent = app
+                        .launch_modal
+                        .as_ref()
+                        .and_then(|m| m.selected_agent())
+                        .map(|a| a.kind.clone());
+                    spawn_inspect_dir(
+                        host,
+                        raw_dir,
+                        selected_agent,
+                        generation,
+                        supervisor,
+                        launch_tx.clone(),
+                    );
                 }
                 LaunchTransition::Execute {
                     mut req,
@@ -1206,6 +1662,80 @@ fn maybe_spawn_dir_listing(
             .await
             .map_err(|err| err.to_string());
         let _ = tx.send(LaunchAsyncOutcome::DirListed { generation, result });
+    });
+}
+
+fn maybe_spawn_github_issues(
+    modal: &mut crate::ui::launch_modal::LaunchModalState,
+    supervisor: &SupervisorHandle,
+    tx: &mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some((host, repo_dir, generation)) = modal.take_needed_github_issues() else {
+        return;
+    };
+    let Some(transport) = supervisor.transport_for(&host) else {
+        modal.github_issues_loading = false;
+        return;
+    };
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let issues = tokio::time::timeout(
+            Duration::from_secs(8),
+            fetch_github_issues(transport.as_ref(), &repo_dir, 20),
+        )
+        .await
+        .unwrap_or_default();
+        let _ = tx.send(LaunchAsyncOutcome::GithubIssuesLoaded { generation, issues });
+    });
+}
+
+fn spawn_inspect_handoff(
+    pane: TrackedPane,
+    custom_agents: Vec<CustomAgentConfig>,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = tx.send(LaunchAsyncOutcome::HandoffInspected {
+            generation,
+            result: Err(format!("Host '{}' is unavailable", pane.key.host)),
+        });
+        return;
+    };
+    let cwd = pane.raw.pane_current_path.clone();
+    tokio::spawn(async move {
+        let result = inspect_handoff_source(transport.as_ref(), &cwd, &custom_agents)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LaunchAsyncOutcome::HandoffInspected { generation, result });
+    });
+}
+
+fn spawn_execute_handoff(
+    req: LaunchRequest,
+    staged_prompt: Option<String>,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&req.host) else {
+        let _ = tx.send(LaunchAsyncOutcome::HandoffLaunched {
+            generation,
+            staged_prompt,
+            result: Err(format!("Host '{}' is unavailable", req.host)),
+        });
+        return;
+    };
+    tokio::spawn(async move {
+        let result = execute_launch(transport.as_ref(), &req)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LaunchAsyncOutcome::HandoffLaunched {
+            generation,
+            staged_prompt,
+            result,
+        });
     });
 }
 
@@ -1294,6 +1824,7 @@ fn maybe_sync_detached_launched_pane(
 fn spawn_inspect_dir(
     host: String,
     raw_dir: String,
+    agent: Option<crate::model::AgentKind>,
     generation: u64,
     supervisor: &SupervisorHandle,
     tx: mpsc::UnboundedSender<LaunchAsyncOutcome>,
@@ -1306,7 +1837,7 @@ fn spawn_inspect_dir(
         return;
     };
     tokio::spawn(async move {
-        let result = inspect_dir_for_launch(transport.as_ref(), &raw_dir)
+        let result = inspect_dir_for_launch_for_agent(transport.as_ref(), &raw_dir, agent.as_ref())
             .await
             .map_err(|err| err.to_string());
         let _ = tx.send(LaunchAsyncOutcome::DirInspected { generation, result });
@@ -1345,6 +1876,101 @@ fn spawn_execute_launch(
             .await
             .map_err(|err| err.to_string());
         let _ = tx.send(LaunchAsyncOutcome::Launched { generation, result });
+    });
+}
+
+fn persist_session_meta(app: &mut AppState) {
+    if let Err(err) = app.session_meta.save_to(&session_meta_path()) {
+        warn!(error = %err, "failed to persist session metadata");
+        app.set_toast(
+            format!("Failed to save session metadata: {err}"),
+            true,
+            Instant::now(),
+        );
+    }
+}
+
+fn spawn_inspect_worktree(
+    pane: TrackedPane,
+    generation: u64,
+    supervisor: &SupervisorHandle,
+    tx: mpsc::UnboundedSender<LifecycleWorktreeOutcome>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = tx.send(LifecycleWorktreeOutcome {
+            generation,
+            result: Err(format!("Host '{}' is unavailable", pane.key.host)),
+        });
+        return;
+    };
+    let pane_path = pane.raw.pane_current_path.clone();
+    tokio::spawn(async move {
+        let result = inspect_pane_worktree(transport.as_ref(), &pane_path)
+            .await
+            .map_err(|err| err.to_string());
+        let _ = tx.send(LifecycleWorktreeOutcome { generation, result });
+    });
+}
+
+fn spawn_session_lifecycle(
+    pane: TrackedPane,
+    action: SessionLifecycleAction,
+    remove_worktree: Option<WorktreeRemovalRequest>,
+    supervisor: &SupervisorHandle,
+    config: Arc<Config>,
+    action_tx: mpsc::UnboundedSender<ActionFeedback>,
+) {
+    let Some(transport) = supervisor.transport_for(&pane.key.host) else {
+        let _ = action_tx.send(ActionFeedback {
+            message: format!("Host '{}' is unavailable", pane.key.host),
+            is_error: true,
+            trigger_refresh: false,
+            terminal_alert: None,
+        });
+        return;
+    };
+
+    tokio::spawn(async move {
+        let target = pane.key.to_string();
+        let session = pane.raw.session_name.clone();
+        match execute_session_lifecycle(
+            transport.as_ref(),
+            &pane.key.pane_id,
+            &session,
+            action,
+            remove_worktree,
+            &config,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                debug!(target = %target, action = ?outcome.action, "session lifecycle action completed");
+                let wt_note = match outcome.removed_worktree {
+                    Some(wt) => format!(" and removed worktree {wt}"),
+                    None => String::new(),
+                };
+                let verb = match outcome.action {
+                    SessionLifecycleAction::GracefulStop => "Stopped",
+                    SessionLifecycleAction::KillPane => "Killed pane",
+                    SessionLifecycleAction::KillSession => "Killed session",
+                };
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("{verb} {target} ({}){wt_note}", outcome.agent),
+                    is_error: false,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+            Err(err) => {
+                warn!(target = %target, action = ?action, error = %err, "session lifecycle action failed");
+                let _ = action_tx.send(ActionFeedback {
+                    message: format!("Close failed ({target}): {err}"),
+                    is_error: true,
+                    trigger_refresh: true,
+                    terminal_alert: None,
+                });
+            }
+        }
     });
 }
 

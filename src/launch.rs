@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::agents::registered_launch_specs;
 use crate::config::CustomAgentConfig;
@@ -9,8 +10,99 @@ use crate::transport::probe_script::{generate_sentinel, shell_quote};
 use crate::transport::HostTransport;
 
 const PROTECTED_BRANCHES: &[&str] = &["main", "master", "develop", "dev", "staging", "trunk"];
+const RECENT_SESSIONS_PROBE_PY: &str = include_str!("agents/probes/recent_sessions.py");
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumableSession {
+    pub session_id: String,
+    pub title: String,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SessionStartMode {
+    #[default]
+    New,
+    Resume {
+        session_id: String,
+    },
+    Fork {
+        session_id: String,
+    },
+}
+
+pub fn agent_supports_resume(agent: &AgentKind) -> bool {
+    matches!(
+        agent,
+        AgentKind::Claude
+            | AgentKind::Codex
+            | AgentKind::OpenCode
+            | AgentKind::Pi
+            | AgentKind::Hermes
+            | AgentKind::Agy
+            | AgentKind::Gemini
+    )
+}
+
+pub fn agent_supports_fork(agent: &AgentKind) -> bool {
+    matches!(agent, AgentKind::Claude | AgentKind::Codex | AgentKind::Agy)
+}
+
+/// Builds the full shell launch command for `agent` combining `base_cmd` with
+/// any requested session resume or fork flags.
+pub fn build_agent_launch_command(
+    agent: &AgentKind,
+    base_cmd: &str,
+    mode: &SessionStartMode,
+) -> Result<String> {
+    let cmd = base_cmd.trim();
+    if cmd.is_empty() || cmd.chars().any(char::is_control) {
+        bail!("launch command is invalid");
+    }
+    match mode {
+        SessionStartMode::New => Ok(cmd.to_string()),
+        SessionStartMode::Resume { session_id } => {
+            let sid = validate_session_id(session_id)?;
+            let q = shell_quote(sid);
+            match agent {
+                AgentKind::Claude => Ok(format!("{cmd} --resume {q}")),
+                AgentKind::Codex => Ok(format!("{cmd} resume {q}")),
+                AgentKind::OpenCode => Ok(format!("{cmd} -s {q}")),
+                AgentKind::Pi => Ok(format!("{cmd} --session {q}")),
+                AgentKind::Hermes => Ok(format!("{cmd} --resume {q}")),
+                AgentKind::Agy => Ok(format!("{cmd} --resume {q}")),
+                AgentKind::Gemini => Ok(format!("{cmd} --resume {q}")),
+                other => {
+                    bail!("agent '{other}' does not support session resume")
+                }
+            }
+        }
+        SessionStartMode::Fork { session_id } => {
+            let sid = validate_session_id(session_id)?;
+            let q = shell_quote(sid);
+            match agent {
+                AgentKind::Claude => Ok(format!("{cmd} --resume {q} --fork-session")),
+                AgentKind::Codex => Ok(format!("{cmd} fork {q}")),
+                AgentKind::Agy => Ok(format!("{cmd} --fork {q}")),
+                other => bail!("agent '{other}' does not support session forking"),
+            }
+        }
+    }
+}
+
+fn validate_session_id(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("session ID must not be empty");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("session ID contains invalid control characters");
+    }
+    Ok(trimmed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledAgent {
     pub kind: AgentKind,
     pub display_name: String,
@@ -18,7 +110,7 @@ pub struct InstalledAgent {
     pub launch_command: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostLaunchInfo {
     pub host: String,
     pub home_dir: String,
@@ -27,14 +119,14 @@ pub struct HostLaunchInfo {
     pub suggested_dirs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirListing {
     pub query_parent: String,
     pub abs_parent: String,
     pub subdirs: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirGitInfo {
     pub abs_path: String,
     pub project_name: String,
@@ -46,9 +138,11 @@ pub struct DirGitInfo {
     pub is_protected_branch: bool,
     pub is_dirty: bool,
     pub existing_sessions: Vec<String>,
+    pub recent_sessions: Vec<ResumableSession>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
 pub enum GitLaunchAction {
     UseAsIs,
     CreateBranch {
@@ -60,7 +154,8 @@ pub enum GitLaunchAction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "placement", rename_all = "snake_case")]
 pub enum TmuxPlacement {
     NewSession { session_name: String },
     NewWindowInSession { session_name: String },
@@ -75,13 +170,14 @@ pub struct LaunchRequest {
     pub repo_root: Option<String>,
     pub git_action: GitLaunchAction,
     pub tmux_placement: TmuxPlacement,
+    pub session_mode: SessionStartMode,
     /// Optional initial `(cols, rows)` for newly created detached tmux sessions so TUI
     /// agents render cleanly for `atm`'s preview pane width instead of inheriting a
     /// wider attached client or falling back to 80x24.
     pub initial_size: Option<(u16, u16)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchResult {
     pub host: String,
     pub agent: AgentKind,
@@ -229,19 +325,89 @@ fn login_path_preamble() -> &'static str {
 if [ ! -x "$USER_SHELL" ]; then
   USER_SHELL="/bin/sh"
 fi
-for _d in "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.hermes/bin" "$HOME/.opencode/bin" "$HOME/.npm-global/bin" /opt/homebrew/bin /usr/local/bin; do
-  if [ -d "$_d" ]; then
+_atm_add_path() {
+  if [ -d "$1" ]; then
     case ":$PATH:" in
-      *":$_d:"*) ;;
-      *) PATH="$_d:$PATH" ;;
+      *":$1:"*) ;;
+      *) PATH="$1:$PATH" ;;
     esac
   fi
+}
+for _d in \
+  "$HOME/.local/bin" \
+  "$HOME/.cargo/bin" \
+  "$HOME/.hermes/bin" \
+  "$HOME/.opencode/bin" \
+  "$HOME/.npm-global/bin" \
+  "$HOME/.npm/bin" \
+  "$HOME/.volta/bin" \
+  "$HOME/.bun/bin" \
+  "$HOME/.yarn/bin" \
+  "$HOME/.local/share/pnpm" \
+  "$HOME/Library/pnpm" \
+  "$HOME/.local/share/mise/shims" \
+  "$HOME/.asdf/shims" \
+  "$HOME/.nodenv/shims" \
+  "$HOME/.fnm/current/bin" \
+  "$HOME/.local/share/fnm/aliases/default/bin" \
+  /opt/homebrew/bin \
+  /usr/local/bin; do
+  _atm_add_path "$_d"
 done
+for _nvm_bin in "$HOME/.nvm/versions/node/"*/bin; do
+  _atm_add_path "$_nvm_bin"
+done
+_atm_shell_probe() {
+  if command -v timeout >/dev/null 2>&1; then
+    if command -v setsid >/dev/null 2>&1; then
+      timeout -k 1 3 setsid "$@" </dev/null 2>/dev/null || true
+    else
+      timeout -k 1 3 "$@" </dev/null 2>/dev/null || true
+    fi
+  elif command -v setsid >/dev/null 2>&1; then
+    setsid "$@" </dev/null 2>/dev/null || true
+  else
+    "$@" </dev/null 2>/dev/null || true
+  fi
+}
+_atm_can_probe_interactive_bash() {
+  command -v setsid >/dev/null 2>&1 || ! (exec </dev/tty) 2>/dev/null
+}
+_atm_extract_path() {
+  printf '%s\n' "$1" | sed -n 's/.*__ATM_P__\(.*\)__ATM_P__.*/\1/p' | tail -n 1
+}
 case "$(basename "$USER_SHELL" 2>/dev/null || true)" in
-  zsh|bash)
-    _LP=$("$USER_SHELL" -lc 'printf "%s" "$PATH"' </dev/null 2>/dev/null || true)
+  zsh)
+    _RAW_LP=$(_atm_shell_probe "$USER_SHELL" -lc 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+    _LP=$(_atm_extract_path "$_RAW_LP")
     if [ -n "$_LP" ]; then
       PATH="$_LP:$PATH"
+    fi
+    _RAW_IP=$(_atm_shell_probe "$USER_SHELL" +m -ic 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+    _IP=$(_atm_extract_path "$_RAW_IP")
+    if [ -n "$_IP" ]; then
+      PATH="$_IP:$PATH"
+    fi
+    ;;
+  bash)
+    _RAW_LP=$(_atm_shell_probe "$USER_SHELL" -lc 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+    _LP=$(_atm_extract_path "$_RAW_LP")
+    if [ -n "$_LP" ]; then
+      PATH="$_LP:$PATH"
+    fi
+    if _atm_can_probe_interactive_bash; then
+      _RAW_IP=$(_atm_shell_probe "$USER_SHELL" -ic 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+      _IP=$(_atm_extract_path "$_RAW_IP")
+      if [ -n "$_IP" ]; then
+        PATH="$_IP:$PATH"
+      fi
+    fi
+    ;;
+  fish)
+    _RAW_IP=$(_atm_shell_probe "$USER_SHELL" -ic 'printf "__ATM_P__%s__ATM_P__\n" (string join : $PATH)')
+    _IP=$(_atm_extract_path "$_RAW_IP")
+    if [ -n "$_IP" ]; then
+      PATH="$_IP:$PATH"
     fi
     ;;
 esac
@@ -561,10 +727,34 @@ pub fn build_dir_inspect_script(
     tmux_bin: Option<&str>,
     tmux_socket: Option<&str>,
 ) -> String {
+    build_dir_inspect_script_for_agent(sentinel, raw_dir, None, tmux_bin, tmux_socket)
+}
+
+pub fn build_dir_inspect_script_for_agent(
+    sentinel: &str,
+    raw_dir: &str,
+    agent: Option<&AgentKind>,
+    tmux_bin: Option<&str>,
+    tmux_socket: Option<&str>,
+) -> String {
     let quoted_sentinel = shell_quote(sentinel);
     let quoted_raw = shell_quote(raw_dir.trim());
     let tmux_fn = tmux_helper_fn(tmux_bin, tmux_socket);
     let preamble = login_path_preamble();
+
+    let recent_sessions_block = match agent.filter(|a| agent_supports_resume(a)) {
+        Some(kind) => {
+            let q_agent = shell_quote(kind.as_str());
+            format!(
+                "if command -v python3 >/dev/null 2>&1; then\n\
+  python3 - {q_agent} \"$ABS_DIR\" <<'__ATM_RECENT_PY__' 2>/dev/null || true\n\
+{RECENT_SESSIONS_PROBE_PY}\n\
+__ATM_RECENT_PY__\n\
+fi\n"
+            )
+        }
+        None => String::new(),
+    };
 
     format!(
         r#"S={quoted_sentinel}
@@ -611,7 +801,7 @@ fi
 run_tmux list-sessions -F '#{{session_name}}' 2>/dev/null | while IFS= read -r _s; do
   [ -n "$_s" ] && printf 'SESSION\t%s\n' "$_s"
 done
-printf '%s END\n' "$S"
+{recent_sessions_block}printf '%s END\n' "$S"
 "#
     )
 }
@@ -630,6 +820,7 @@ pub fn parse_dir_inspect_output(sentinel: &str, stdout: &str) -> Result<DirGitIn
     let mut current_branch = None;
     let mut is_dirty = false;
     let mut existing_sessions = Vec::new();
+    let mut recent_sessions = Vec::new();
 
     for line in stdout.lines() {
         if line == begin {
@@ -661,6 +852,31 @@ pub fn parse_dir_inspect_output(sentinel: &str, stdout: &str) -> Result<DirGitIn
             "SESSION" if !val.is_empty() && !existing_sessions.iter().any(|s| s == val) => {
                 existing_sessions.push(val.to_string());
             }
+            "RECENT_SESSION" => {
+                let mut parts = val.splitn(3, '\t');
+                if let Some(sid) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+                    let updated_at = parts
+                        .next()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .filter(|&ts| ts > 0);
+                    let title = parts
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(sid)
+                        .to_string();
+                    if !recent_sessions
+                        .iter()
+                        .any(|r: &ResumableSession| r.session_id == sid)
+                    {
+                        recent_sessions.push(ResumableSession {
+                            session_id: sid.to_string(),
+                            title,
+                            updated_at,
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -685,6 +901,7 @@ pub fn parse_dir_inspect_output(sentinel: &str, stdout: &str) -> Result<DirGitIn
         is_protected_branch: protected,
         is_dirty,
         existing_sessions,
+        recent_sessions,
     })
 }
 
@@ -745,10 +962,9 @@ pub fn build_launch_script(
 
     // Launch the agent inside a login shell so user PATH/env loads properly, and drop into an
     // interactive shell when the agent exits so startup errors or final output remain visible.
-    let inner_cmd = format!(
-        "{}; exec \"${{SHELL:-/bin/sh}}\" -i",
-        req.launch_command.trim()
-    );
+    let effective_cmd =
+        build_agent_launch_command(&req.agent, &req.launch_command, &req.session_mode)?;
+    let inner_cmd = format!("{effective_cmd}; exec \"${{SHELL:-/bin/sh}}\" -i");
     let q_inner_cmd = shell_quote(&inner_cmd);
 
     let (init_cols, init_rows) = req
@@ -756,12 +972,14 @@ pub fn build_launch_script(
         .map(|(c, r)| (c.clamp(40, 500), r.clamp(12, 200)))
         .unwrap_or((118, 40));
 
+    let shell_flags_block = "case \"$(basename \"$USER_SHELL\" 2>/dev/null || true)\" in\n  zsh|bash|fish) _SHELL_FLAGS=\"-lic\" ;;\n  *) _SHELL_FLAGS=\"-lc\" ;;\nesac\n";
+
     let tmux_block = match &req.tmux_placement {
         TmuxPlacement::NewSession { session_name } => {
             let clean = sanitize_tmux_session_name(session_name);
             let q_sess = shell_quote(&clean);
             format!(
-                "SESS={q_sess}\n\
+                "{shell_flags_block}SESS={q_sess}\n\
                  if run_tmux has-session -t \"=$SESS\" 2>/dev/null; then\n\
                    _n=2\n\
                    while run_tmux has-session -t \"=${{SESS}}-${{_n}}\" 2>/dev/null; do\n\
@@ -769,7 +987,7 @@ pub fn build_launch_script(
                    done\n\
                    SESS=\"${{SESS}}-${{_n}}\"\n\
                  fi\n\
-                 CREATED=$(run_tmux new-session -d -P -F '#{{session_name}}	#{{pane_id}}' -x {init_cols} -y {init_rows} -s \"$SESS\" -n {quoted_window} -c \"$TARGET_DIR\" -- \"$USER_SHELL\" -lc {q_inner_cmd}) || exit 1\n\
+                 CREATED=$(run_tmux new-session -d -P -F '#{{session_name}}	#{{pane_id}}' -x {init_cols} -y {init_rows} -s \"$SESS\" -n {quoted_window} -c \"$TARGET_DIR\" -- env PATH=\"$PATH\" \"$USER_SHELL\" \"$_SHELL_FLAGS\" {q_inner_cmd}) || exit 1\n\
                  PANE_ID=$(printf '%s' \"$CREATED\" | cut -f2)\n\
                  run_tmux set-option -t \"$SESS\" @atm_launched 1 2>/dev/null || true\n\
                  if [ -n \"$PANE_ID\" ]; then\n\
@@ -783,8 +1001,8 @@ pub fn build_launch_script(
             let clean = sanitize_tmux_session_name(session_name);
             let q_sess = shell_quote(&clean);
             format!(
-                "SESS={q_sess}\n\
-                 CREATED=$(run_tmux new-window -d -P -F '#{{session_name}}	#{{pane_id}}' -t \"=$SESS:\" -n {quoted_window} -c \"$TARGET_DIR\" -- \"$USER_SHELL\" -lc {q_inner_cmd}) || exit 1\n"
+                "{shell_flags_block}SESS={q_sess}\n\
+                 CREATED=$(run_tmux new-window -d -P -F '#{{session_name}}	#{{pane_id}}' -t \"=$SESS:\" -n {quoted_window} -c \"$TARGET_DIR\" -- env PATH=\"$PATH\" \"$USER_SHELL\" \"$_SHELL_FLAGS\" {q_inner_cmd}) || exit 1\n"
             )
         }
     };
@@ -1013,10 +1231,19 @@ pub async fn inspect_dir_for_launch(
     transport: &dyn HostTransport,
     raw_dir: &str,
 ) -> Result<DirGitInfo> {
+    inspect_dir_for_launch_for_agent(transport, raw_dir, None).await
+}
+
+pub async fn inspect_dir_for_launch_for_agent(
+    transport: &dyn HostTransport,
+    raw_dir: &str,
+    agent: Option<&AgentKind>,
+) -> Result<DirGitInfo> {
     let sentinel = generate_sentinel();
-    let script = build_dir_inspect_script(
+    let script = build_dir_inspect_script_for_agent(
         &sentinel,
         raw_dir,
+        agent,
         transport.tmux_bin(),
         transport.tmux_socket(),
     );

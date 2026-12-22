@@ -9,23 +9,24 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use atm::actions::{
-    format_pane_locator, parse_png_dimensions, rename_agent_pane, sanitize_agent_name,
-    sanitize_prompt_for_paste, send_prompt, send_prompt_with_attachments, send_quick_key,
-    try_load_image_from_pasted_path, verify_pane_is_agent, ActionError, ImageAttachment, QuickKey,
-    MAX_IMAGE_ATTACHMENT_BYTES,
+    execute_session_lifecycle, format_pane_locator, inspect_pane_worktree, parse_png_dimensions,
+    remove_linked_worktree, rename_agent_pane, sanitize_agent_name, sanitize_prompt_for_paste,
+    send_prompt, send_prompt_with_attachments, send_quick_key, try_load_image_from_pasted_path,
+    verify_pane_is_agent, ActionError, ImageAttachment, QuickKey, SessionLifecycleAction,
+    WorktreeInspection, WorktreeRemovalRequest, MAX_IMAGE_ATTACHMENT_BYTES,
 };
 use atm::config::Config;
 use atm::model::{
     AgentKind, AgentState, DetectionSource, HostHealth, HostProbeResult, PaneKey, RawPane,
     TrackedPane, WaitKind,
 };
-use atm::state::sanitize_osc_text;
+use atm::state::{sanitize_osc_text, session_meta_key, SessionMetaStore};
 use atm::supervisor::{DashboardSnapshot, HostInfo};
 use atm::transport::HostTransport;
 use atm::ui::app::{
     extract_selected_text, extract_selected_text_with_mode, AppState, DragState, FilterMode,
-    FocusedPane, InputMode, PreviewSelection, SelectionMode, SortMode, TextPos, MAX_SPLIT_PERCENT,
-    MIN_SPLIT_PERCENT,
+    FocusedPane, InputMode, LifecycleConfirmGuard, PreviewSelection, SearchTarget, SelectionMode,
+    SortMode, TextPos, MAX_SPLIT_PERCENT, MIN_SPLIT_PERCENT,
 };
 use atm::ui::keymap::{map_key_event, map_key_event_for_context, UiCommand};
 use atm::ui::mouse::{map_mouse_event, MouseAction};
@@ -224,6 +225,8 @@ fn make_sample_snapshot() -> DashboardSnapshot {
             ),
         ],
         unmanaged_agents: Vec::new(),
+        worktree_conflicts: Vec::new(),
+        pr_statuses: Vec::new(),
         updated_at: Utc::now(),
     }
 }
@@ -613,8 +616,14 @@ fn app_tab_jumps_between_attention_panes_and_filter_cycles() {
 fn keymap_never_binds_ctrl_hjkl_in_any_mode() {
     let modes = [
         InputMode::Browse,
+        InputMode::Visual,
         InputMode::QuickAction,
         InputMode::Compose,
+        InputMode::Rename,
+        InputMode::Lifecycle,
+        InputMode::Handoff,
+        InputMode::SessionMeta,
+        InputMode::Search,
         InputMode::Launch,
         InputMode::Help,
     ];
@@ -3538,10 +3547,18 @@ fn vim_pane_focus_navigation_and_ctrl_hjkl_invariant() {
         InputMode::QuickAction,
         InputMode::Compose,
         InputMode::Rename,
+        InputMode::Lifecycle,
+        InputMode::Handoff,
+        InputMode::SessionMeta,
+        InputMode::Search,
         InputMode::Launch,
         InputMode::Help,
     ] {
-        for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        for focus in [
+            FocusedPane::Roster,
+            FocusedPane::Preview,
+            FocusedPane::PinnedPreview,
+        ] {
             for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
                 let cmd = map_key_event_for_context(
                     mode,
@@ -3998,4 +4015,827 @@ fn rename_modal_keybindings_editing_rendering_and_title_override() {
         .expect("render custom name");
     let renamed_out = buffer_to_string(terminal.backend().buffer());
     assert!(renamed_out.contains("Auth Service"));
+}
+
+#[test]
+fn search_keymap_bindings_and_ctrl_hjkl_invariant() {
+    for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('/'), KeyModifiers::NONE)
+            ),
+            UiCommand::EnterSearch
+        );
+        for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+            assert_eq!(
+                map_key_event_for_context(
+                    InputMode::Search,
+                    focus,
+                    key(KeyCode::Char(ch), KeyModifiers::CONTROL)
+                ),
+                UiCommand::None,
+                "Ctrl+{ch} must never bind in Search mode"
+            );
+        }
+    }
+
+    // n / N remain attention / launch in Roster, and map to preview search jumps in Preview.
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Roster,
+            key(KeyCode::Char('n'), KeyModifiers::NONE)
+        ),
+        UiCommand::SelectNextAttention
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Roster,
+            key(KeyCode::Char('N'), KeyModifiers::SHIFT)
+        ),
+        UiCommand::EnterLaunch
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('n'), KeyModifiers::NONE)
+        ),
+        UiCommand::PreviewSearchNext
+    );
+    assert_eq!(
+        map_key_event_for_context(
+            InputMode::Browse,
+            FocusedPane::Preview,
+            key(KeyCode::Char('N'), KeyModifiers::SHIFT)
+        ),
+        UiCommand::PreviewSearchPrev
+    );
+
+    assert_eq!(
+        map_key_event(
+            InputMode::Search,
+            key(KeyCode::Char('a'), KeyModifiers::NONE)
+        ),
+        UiCommand::SearchChar('a')
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Search,
+            key(KeyCode::Backspace, KeyModifiers::NONE)
+        ),
+        UiCommand::SearchBackspace
+    );
+    assert_eq!(
+        map_key_event(InputMode::Search, key(KeyCode::Enter, KeyModifiers::NONE)),
+        UiCommand::SearchLock
+    );
+    assert_eq!(
+        map_key_event(InputMode::Search, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::SearchCancel
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Search,
+            key(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::SearchClear
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Search,
+            key(KeyCode::Char('w'), KeyModifiers::CONTROL)
+        ),
+        UiCommand::SearchDeleteWord
+    );
+}
+
+#[test]
+fn roster_incremental_search_filters_across_fields_and_scrollback() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[0].raw.custom_name = Some("Auth Migration".to_string());
+    snap.panes[0].raw.pane_current_path = "/workspace/billing-service".to_string();
+    snap.panes[0].raw.history_text = Some("Completed OAuth token refresh migration".to_string());
+    snap.panes[1].raw.pane_current_path = "/srv/payments-api".to_string();
+    snap.panes[1].raw.captured_ansi = Some("\x1b[31mERROR: timeout on postgres\x1b[0m".to_string());
+    snap.panes[2].raw.pane_title = "Frontend Checkout Redesign".to_string();
+    snap.panes[2].raw.pane_current_path = "/workspace/web-app".to_string();
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    assert_eq!(app.visible_panes().len(), 3);
+
+    // Open incremental search in Roster pane.
+    app.focus_roster();
+    app.enter_search();
+    assert_eq!(app.mode, InputMode::Search);
+    assert_eq!(app.search_target, SearchTarget::Roster);
+
+    // Match by custom title.
+    app.search_insert_str("auth mig");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%1")));
+
+    // Match by directory.
+    app.search_clear_input();
+    app.search_insert_str("payments-api");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("devbox", "%12")));
+
+    // Match by host + agent type (multi-token).
+    app.search_clear_input();
+    app.search_insert_str("local opencode");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%2")));
+
+    // Match by tmux session name.
+    app.search_clear_input();
+    app.search_insert_str("api-server");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("devbox", "%12")));
+
+    // Match by pane title.
+    app.search_clear_input();
+    app.search_insert_str("checkout");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%2")));
+
+    // Cross-session scrollback/history search via `~` prefix.
+    app.search_clear_input();
+    app.search_insert_str("~postgres");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("devbox", "%12")));
+
+    app.search_clear_input();
+    app.search_insert_str("~oauth");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.selected_key, Some(PaneKey::new("local", "%1")));
+
+    // Lock filter with Enter: exits Search mode but preserves filtered roster.
+    app.lock_search();
+    assert_eq!(app.mode, InputMode::Browse);
+    assert!(app.has_active_roster_search());
+    assert_eq!(app.visible_panes().len(), 1);
+
+    // Clear locked filter.
+    assert!(app.clear_roster_search());
+    assert!(!app.has_active_roster_search());
+    assert_eq!(app.visible_panes().len(), 3);
+
+    // Esc while searching clears filter immediately.
+    app.enter_search();
+    app.search_insert_str("devbox");
+    assert_eq!(app.visible_panes().len(), 1);
+    app.clear_active_search();
+    assert_eq!(app.mode, InputMode::Browse);
+    assert!(!app.has_active_roster_search());
+    assert_eq!(app.visible_panes().len(), 3);
+}
+
+#[test]
+fn preview_history_search_finds_navigates_and_renders_matches() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[1].raw.captured_ansi = Some(
+        [
+            "line 0: starting build",
+            "line 1: warning: unused token in parser",
+            "line 2: running tests",
+            "line 3: error: TOKEN expired (token retry)",
+            "line 4: done",
+        ]
+        .join("\n"),
+    );
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+    app.focus_preview();
+
+    let backend = TestBackend::new(110, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let now = Instant::now();
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("initial draw");
+
+    app.enter_search();
+    assert_eq!(app.mode, InputMode::Search);
+    assert_eq!(app.search_target, SearchTarget::Preview);
+
+    app.search_insert_str("token");
+    assert_eq!(app.preview_search_matches.len(), 3);
+    assert_eq!(app.preview_search_matches[0].line, 1);
+    assert_eq!(app.preview_search_matches[1].line, 3);
+    assert_eq!(app.preview_search_matches[2].line, 3);
+    assert!(app.preview_search_index.is_some());
+
+    // Render while typing in Preview search mode.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render preview search input");
+    let typing_out = buffer_to_string(terminal.backend().buffer());
+    assert!(typing_out.contains(" SEARCH "));
+    assert!(typing_out.contains("/token"));
+    assert!(typing_out.contains("/3"));
+
+    // Lock search and cycle through matches with n / N.
+    app.lock_search();
+    assert_eq!(app.mode, InputMode::Browse);
+    let idx0 = app.preview_search_index.expect("active match");
+    let idx1 = app.preview_search_next().expect("next match");
+    assert_eq!(idx1, (idx0 + 1) % 3);
+    let idx2 = app.preview_search_next().expect("next match 2");
+    assert_eq!(idx2, (idx0 + 2) % 3);
+    let back = app.preview_search_prev().expect("prev match");
+    assert_eq!(back, idx1);
+
+    // Render locked preview search badge.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render locked preview search");
+    let locked_out = buffer_to_string(terminal.backend().buffer());
+    assert!(locked_out.contains("token"));
+
+    // Clear preview search.
+    assert!(app.clear_preview_search());
+    assert!(app.preview_search_matches.is_empty());
+    assert!(app.preview_search_index.is_none());
+
+    // Also render Roster search bar and verify layout renders cleanly.
+    app.focus_roster();
+    app.enter_search();
+    app.search_insert_str("devbox");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, now))
+        .expect("render roster search");
+    let roster_out = buffer_to_string(terminal.backend().buffer());
+    assert!(roster_out.contains("/devbox"));
+    assert!(roster_out.contains(" SEARCH "));
+}
+
+#[test]
+fn lifecycle_keymap_and_ctrl_hjkl_invariant() {
+    for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('x'), KeyModifiers::NONE)
+            ),
+            UiCommand::EnterLifecycle
+        );
+        for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+            assert_eq!(
+                map_key_event_for_context(
+                    InputMode::Lifecycle,
+                    focus,
+                    key(KeyCode::Char(ch), KeyModifiers::CONTROL)
+                ),
+                UiCommand::None,
+                "Ctrl+{ch} must never bind in Lifecycle mode"
+            );
+        }
+    }
+
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Char('j'), KeyModifiers::NONE)
+        ),
+        UiCommand::LifecycleNext
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Char('k'), KeyModifiers::NONE)
+        ),
+        UiCommand::LifecyclePrev
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Char(' '), KeyModifiers::NONE)
+        ),
+        UiCommand::LifecycleToggleWorktree
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Char('f'), KeyModifiers::NONE)
+        ),
+        UiCommand::LifecycleToggleForceDirty
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::Lifecycle,
+            key(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        UiCommand::LifecycleConfirm
+    );
+    assert_eq!(
+        map_key_event(InputMode::Lifecycle, key(KeyCode::Esc, KeyModifiers::NONE)),
+        UiCommand::CancelModal
+    );
+}
+
+#[tokio::test]
+async fn session_lifecycle_guards_non_agent_panes_and_mixed_sessions() {
+    let config = Config::default();
+
+    // 1. Bare shell pane is blocked for GracefulStop, KillPane, and KillSession.
+    let shell_transport =
+        MockTransport::new("local", vec![make_raw_pane("%5", "zsh", "dev", 0, 0)]);
+    for action in [
+        SessionLifecycleAction::GracefulStop,
+        SessionLifecycleAction::KillPane,
+        SessionLifecycleAction::KillSession,
+    ] {
+        let err = execute_session_lifecycle(&shell_transport, "%5", "dev", action, None, &config)
+            .await
+            .expect_err("must block terminating non-agent pane");
+        assert!(matches!(err, ActionError::AgentExitedToShell { .. }));
+    }
+    assert!(shell_transport.recorded_calls().is_empty());
+
+    // 2. KillSession is blocked when session contains another non-agent pane.
+    let mixed_transport = MockTransport::new(
+        "local",
+        vec![
+            make_raw_pane("%1", "claude", "mixed", 0, 0),
+            make_raw_pane("%2", "vim", "mixed", 1, 0),
+        ],
+    );
+    let err = execute_session_lifecycle(
+        &mixed_transport,
+        "%1",
+        "mixed",
+        SessionLifecycleAction::KillSession,
+        None,
+        &config,
+    )
+    .await
+    .expect_err("must block killing session with non-agent panes");
+    assert!(matches!(
+        err,
+        ActionError::SessionContainsNonAgentPanes {
+            non_agent_count: 1,
+            ..
+        }
+    ));
+    assert!(mixed_transport.recorded_calls().is_empty());
+
+    // 3. KillPane succeeds on verified agent pane even in mixed session.
+    execute_session_lifecycle(
+        &mixed_transport,
+        "%1",
+        "mixed",
+        SessionLifecycleAction::KillPane,
+        None,
+        &config,
+    )
+    .await
+    .expect("kill-pane succeeds on verified agent");
+    assert_eq!(
+        mixed_transport.recorded_calls()[0].args,
+        vec!["kill-pane", "-t", "%1"]
+    );
+
+    // 4. KillSession succeeds when all panes in the session are verified agents.
+    let agent_only_transport = MockTransport::new(
+        "devbox",
+        vec![
+            make_raw_pane("%10", "claude", "agents", 0, 0),
+            make_raw_pane("%11", "codex", "agents", 1, 0),
+        ],
+    );
+    execute_session_lifecycle(
+        &agent_only_transport,
+        "%10",
+        "agents",
+        SessionLifecycleAction::KillSession,
+        None,
+        &config,
+    )
+    .await
+    .expect("kill-session succeeds when all panes are agents");
+    assert_eq!(
+        agent_only_transport.recorded_calls()[0].args,
+        vec!["kill-session", "-t", "agents"]
+    );
+
+    // 5. GracefulStop sends C-c (and C-d while still running agent).
+    let stop_transport =
+        MockTransport::new("local", vec![make_raw_pane("%7", "codex", "run", 0, 0)]);
+    execute_session_lifecycle(
+        &stop_transport,
+        "%7",
+        "run",
+        SessionLifecycleAction::GracefulStop,
+        None,
+        &config,
+    )
+    .await
+    .expect("graceful stop succeeds");
+    let calls = stop_transport.recorded_calls();
+    assert_eq!(calls[0].args, vec!["send-keys", "-t", "%7", "C-c"]);
+    assert_eq!(calls[1].args, vec!["send-keys", "-t", "%7", "C-d"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_inspection_and_safe_removal_enforce_dirty_and_main_repo_guards() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let main_repo = tmp.path().join("repo");
+    let wt_dir = tmp.path().join("repo-feat-clean");
+    std::fs::create_dir_all(&main_repo).expect("create repo dir");
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git cmd");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    std::fs::write(main_repo.join("README.md"), "hello\n").expect("write readme");
+    run_git(&main_repo, &["add", "README.md"]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/test-wt",
+            wt_dir.to_str().expect("wt path"),
+        ],
+    );
+
+    let transport = atm::transport::local::LocalTransport::new();
+
+    // Main repo is NOT a linked worktree and must never be removed.
+    let main_info = inspect_pane_worktree(&transport, main_repo.to_str().expect("main"))
+        .await
+        .expect("inspect main repo");
+    assert!(!main_info.is_linked_worktree);
+    let main_err = remove_linked_worktree(&transport, &main_info, true)
+        .await
+        .expect_err("must block removing main repo");
+    assert!(matches!(main_err, ActionError::WorktreeCleanupBlocked(_)));
+
+    // Sibling linked worktree is detected cleanly.
+    let wt_info = inspect_pane_worktree(&transport, wt_dir.to_str().expect("wt"))
+        .await
+        .expect("inspect linked worktree");
+    assert!(wt_info.is_linked_worktree);
+    assert!(!wt_info.is_dirty);
+    assert_eq!(wt_info.branch.as_deref(), Some("feat/test-wt"));
+
+    // Dirtying the worktree blocks non-forced removal.
+    std::fs::write(wt_dir.join("dirty.txt"), "uncommitted\n").expect("write dirty");
+    let dirty_info = inspect_pane_worktree(&transport, wt_dir.to_str().expect("wt"))
+        .await
+        .expect("inspect dirty worktree");
+    assert!(dirty_info.is_dirty);
+    assert!(dirty_info.dirty_count >= 1);
+
+    let dirty_err = remove_linked_worktree(&transport, &dirty_info, false)
+        .await
+        .expect_err("must block non-forced removal of dirty worktree");
+    assert!(matches!(dirty_err, ActionError::WorktreeDirty { .. }));
+    assert!(wt_dir.exists(), "dirty worktree must remain on disk");
+
+    // Explicit force=true removes the linked worktree cleanly.
+    remove_linked_worktree(&transport, &dirty_info, true)
+        .await
+        .expect("forced removal of linked worktree succeeds");
+    assert!(!wt_dir.exists(), "linked worktree must be removed");
+    assert!(main_repo.exists(), "main repo must remain untouched");
+}
+
+#[test]
+fn lifecycle_modal_requires_explicit_force_for_dirty_worktree_and_renders() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+    assert!(app.enter_lifecycle());
+    assert_eq!(app.mode, InputMode::Lifecycle);
+
+    let generation = app.lifecycle_modal.as_ref().expect("modal").generation;
+    app.apply_lifecycle_worktree_info(
+        generation,
+        Ok(WorktreeInspection {
+            is_linked_worktree: true,
+            worktree_path: Some("/tmp/repo-feat-x".to_string()),
+            main_repo_root: Some("/tmp/repo".to_string()),
+            branch: Some("feat/x".to_string()),
+            is_dirty: true,
+            dirty_count: 2,
+        }),
+    );
+
+    // Move to KillPane, toggle worktree removal ON.
+    app.lifecycle_select_action(SessionLifecycleAction::KillPane);
+    app.lifecycle_toggle_worktree();
+    assert_eq!(
+        app.lifecycle_confirm_guard(),
+        LifecycleConfirmGuard::NeedsDirtyWorktreeForce(2)
+    );
+
+    // Render modal showing dirty warning.
+    let backend = TestBackend::new(110, 28);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render lifecycle modal");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(rendered.contains("Session Lifecycle"));
+    assert!(rendered.contains("Kill Pane"));
+    assert!(rendered.contains("uncommitted"));
+    assert!(rendered.contains(" CLOSE "));
+
+    // Enabling force_dirty_worktree allows confirmation.
+    app.lifecycle_toggle_force_dirty();
+    assert_eq!(
+        app.lifecycle_confirm_guard(),
+        LifecycleConfirmGuard::Ready(Some(WorktreeRemovalRequest {
+            inspection: WorktreeInspection {
+                is_linked_worktree: true,
+                worktree_path: Some("/tmp/repo-feat-x".to_string()),
+                main_repo_root: Some("/tmp/repo".to_string()),
+                branch: Some("feat/x".to_string()),
+                is_dirty: true,
+                dirty_count: 2,
+            },
+            force: true,
+        }))
+    );
+
+    // Disappearing target pane auto-cancels modal safely.
+    let mut empty_snap = make_sample_snapshot();
+    empty_snap.panes.clear();
+    app.update_snapshot(empty_snap);
+    assert_eq!(app.mode, InputMode::Browse);
+    assert!(app.lifecycle_modal.is_none());
+}
+
+#[test]
+fn roster_displays_done_outcome_summary_while_preserving_wait_priority() {
+    let mut snap = make_sample_snapshot();
+    snap.panes[2].raw.custom_name = Some("Checkout API".to_string());
+    snap.panes[2].state = AgentState::Done {
+        detail: Some("3 files (+42/-8), 19 passed".to_string()),
+    };
+    snap.panes[1].raw.custom_name = Some("Payments".to_string());
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(160, 24);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render done summary");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(
+        rendered.contains("Checkout API") && rendered.contains("3 files (+42/-8), 19 passed"),
+        "DONE row should show title and outcome summary: {rendered}"
+    );
+    assert!(
+        rendered.contains("Payments") && rendered.contains("needs permission"),
+        "WAIT row must preserve alert detail priority: {rendered}"
+    );
+}
+
+#[test]
+fn session_meta_store_persists_favorites_groups_notes_and_collapsed_groups() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("atm").join("session_meta.json");
+
+    let snap = make_sample_snapshot();
+    let p1 = &snap.panes[0];
+
+    let mut store = SessionMetaStore::default();
+    assert!(!store.is_favorite(p1));
+    assert!(store.toggle_favorite(p1));
+    assert!(store.is_favorite(p1));
+
+    store.set_group(p1, Some("  backend \t api \n".to_string()));
+    store.set_note(p1, Some("Check\x1b[31m migration PR #9".to_string()));
+    assert_eq!(store.group_for(p1), Some("backend api"));
+    assert_eq!(store.note_for(p1), Some("Check[31m migration PR #9"));
+
+    assert!(store.toggle_group_collapsed("backend api"));
+    assert!(store.is_group_collapsed("backend api"));
+
+    store.save_to(&path).expect("save store");
+    let loaded = SessionMetaStore::load_from(&path);
+    assert_eq!(loaded, store);
+    assert!(loaded.entries.contains_key(&session_meta_key(p1)));
+
+    // Clearing all fields prunes the empty entry cleanly.
+    let mut cleared = loaded;
+    assert!(!cleared.toggle_favorite(p1));
+    cleared.set_group(p1, Some("   ".to_string()));
+    cleared.set_note(p1, None);
+    assert!(!cleared.entries.contains_key(&session_meta_key(p1)));
+}
+
+#[test]
+fn session_organization_keymap_and_ctrl_hjkl_invariant() {
+    for focus in [FocusedPane::Roster, FocusedPane::Preview] {
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('*'), KeyModifiers::NONE)
+            ),
+            UiCommand::ToggleFavorite
+        );
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('M'), KeyModifiers::SHIFT)
+            ),
+            UiCommand::EnterSessionMeta
+        );
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('z'), KeyModifiers::NONE)
+            ),
+            UiCommand::ToggleGroupCollapse
+        );
+        assert_eq!(
+            map_key_event_for_context(
+                InputMode::Browse,
+                focus,
+                key(KeyCode::Char('Z'), KeyModifiers::SHIFT)
+            ),
+            UiCommand::ExpandAllGroups
+        );
+        for ch in ['h', 'j', 'k', 'l', 'H', 'J', 'K', 'L'] {
+            assert_eq!(
+                map_key_event_for_context(
+                    InputMode::SessionMeta,
+                    focus,
+                    key(KeyCode::Char(ch), KeyModifiers::CONTROL)
+                ),
+                UiCommand::None,
+                "Ctrl+{ch} must never bind in SessionMeta mode"
+            );
+        }
+    }
+
+    assert_eq!(
+        map_key_event(
+            InputMode::SessionMeta,
+            key(KeyCode::Tab, KeyModifiers::NONE)
+        ),
+        UiCommand::SessionMetaSwitchField
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::SessionMeta,
+            key(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        UiCommand::SessionMetaSubmit
+    );
+    assert_eq!(
+        map_key_event(
+            InputMode::SessionMeta,
+            key(KeyCode::Esc, KeyModifiers::NONE)
+        ),
+        UiCommand::CancelModal
+    );
+}
+
+#[test]
+fn favorites_pin_near_top_groups_collapse_and_notes_render_and_search() {
+    let mut app = AppState::new();
+    app.update_snapshot(make_sample_snapshot());
+
+    // Initially Urgency order: devbox:%12 (Waiting), local:%2 (Done), local:%1 (Working).
+    let initial: Vec<PaneKey> = app.visible_panes().iter().map(|p| p.key.clone()).collect();
+    assert_eq!(
+        initial,
+        vec![
+            PaneKey::new("devbox", "%12"),
+            PaneKey::new("local", "%2"),
+            PaneKey::new("local", "%1"),
+        ]
+    );
+
+    // Select local:%1 and toggle favorite: pins ahead of non-favorite Done pane while Waiting stays on top.
+    app.select_visible_index(2);
+    assert_eq!(app.toggle_selected_favorite(), Some(true));
+    let after_fav: Vec<PaneKey> = app.visible_panes().iter().map(|p| p.key.clone()).collect();
+    assert_eq!(
+        after_fav,
+        vec![
+            PaneKey::new("devbox", "%12"),
+            PaneKey::new("local", "%1"),
+            PaneKey::new("local", "%2"),
+        ]
+    );
+
+    // Open SessionMeta modal on local:%1, set group "infra" and note "canary rollout".
+    assert!(app.enter_session_meta());
+    assert_eq!(app.mode, InputMode::SessionMeta);
+    app.session_meta_insert_str("infra");
+    app.session_meta_switch_field();
+    app.session_meta_insert_str("canary rollout");
+
+    let backend = TestBackend::new(130, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render session meta modal");
+    let modal_out = buffer_to_string(terminal.backend().buffer());
+    assert!(modal_out.contains("Session Group & Note"));
+    assert!(modal_out.contains("infra"));
+    assert!(modal_out.contains("canary rollout"));
+
+    app.commit_session_meta();
+    assert_eq!(app.mode, InputMode::Browse);
+
+    // Browse view renders favorite marker, group badge, and note.
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render browse with metadata");
+    let browse_out = buffer_to_string(terminal.backend().buffer());
+    assert!(browse_out.contains("* "));
+    assert!(browse_out.contains("[infra]"));
+    assert!(browse_out.contains("canary rollout"));
+
+    // Incremental search matches both group and note.
+    app.focus_roster();
+    app.enter_search();
+    app.search_insert_str("canary");
+    assert_eq!(app.visible_panes().len(), 1);
+    assert_eq!(app.visible_panes()[0].key, PaneKey::new("local", "%1"));
+    app.clear_active_search();
+
+    // Collapsing group hides its panes and renders collapsed indicator; expanding restores them.
+    app.select_visible_index(1); // local:%1 in group "infra"
+    assert_eq!(
+        app.toggle_selected_group_collapse(),
+        Some(("infra".to_string(), true))
+    );
+    assert_eq!(app.visible_panes().len(), 2);
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render collapsed group bar");
+    let collapsed_out = buffer_to_string(terminal.backend().buffer());
+    assert!(collapsed_out.contains("infra"));
+
+    assert_eq!(app.expand_all_groups(), 1);
+    assert_eq!(app.visible_panes().len(), 3);
+}
+
+#[test]
+fn worktree_conflict_indicator_renders_in_roster_and_preview_banner() {
+    use atm::git_diff::WorktreeConflict;
+
+    let mut snap = make_sample_snapshot();
+    snap.worktree_conflicts.push(WorktreeConflict {
+        host: "devbox".to_string(),
+        common_dir: "/srv/repo/.git".to_string(),
+        path: "src/auth.rs".to_string(),
+        panes: vec![PaneKey::new("devbox", "%12"), PaneKey::new("devbox", "%13")],
+    });
+
+    let mut app = AppState::new();
+    app.update_snapshot(snap);
+
+    let backend = TestBackend::new(140, 26);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| render::draw(frame, &mut app, Instant::now()))
+        .expect("render worktree conflicts");
+    let rendered = buffer_to_string(terminal.backend().buffer());
+    assert!(
+        rendered.contains("[!1 conflict]") || rendered.contains("conflict"),
+        "roster should show worktree conflict badge: {rendered}"
+    );
+    assert!(
+        rendered.contains("Worktree conflict: src/auth.rs"),
+        "preview should show worktree conflict banner: {rendered}"
+    );
 }

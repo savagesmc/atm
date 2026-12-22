@@ -10,9 +10,9 @@ use atm::cli::{Cli, Command};
 use atm::ui::app::AppState;
 use atm::ui::render;
 use atm::update::{
-    is_homebrew_managed_path, is_newer_tag, parse_release_json, parse_sha256sums,
-    read_cached_update, release_asset_name_for_platform, sha256_hex, write_cached_update,
-    CachedUpdateCheck, SemVer,
+    is_homebrew_managed_path, is_newer_tag, normalize_release_tag, parse_release_json,
+    parse_sha256sums, read_cached_update, release_asset_name_for_platform, sha256_hex,
+    write_cached_update, CachedUpdateCheck, SemVer, CURRENT_VERSION,
 };
 
 #[test]
@@ -261,4 +261,75 @@ fn install_sh_and_homebrew_formula_generator_syntax_and_output() {
     assert!(formula.contains("atm-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"));
     assert!(formula.contains("4444444444444444444444444444444444444444444444444444444444444444"));
     assert!(formula.contains("bin.install \"atm\""));
+}
+
+#[test]
+fn staging_prerelease_tag_normalization_and_semver_ordering() {
+    assert_eq!(normalize_release_tag("dev").expect("dev"), "dev");
+    assert_eq!(
+        normalize_release_tag("staging").expect("staging"),
+        "staging"
+    );
+    assert_eq!(normalize_release_tag("0.2.0").expect("0.2.0"), "v0.2.0");
+    assert_eq!(normalize_release_tag("v0.2.0").expect("v0.2.0"), "v0.2.0");
+    assert_eq!(
+        normalize_release_tag("0.1.1-staging.12").expect("0.1.1-staging.12"),
+        "v0.1.1-staging.12"
+    );
+    assert!(normalize_release_tag("").is_err());
+    assert!(normalize_release_tag("../bad").is_err());
+
+    let formal_prev = SemVer::parse("0.1.0").expect("0.1.0");
+    let dev_1 = SemVer::parse("0.1.1-dev.1+abc1234").expect("dev.1");
+    let dev_25 = SemVer::parse("0.1.1-dev.25+def5678").expect("dev.25");
+    let formal_next_patch = SemVer::parse("0.1.1").expect("0.1.1");
+    let formal_next_minor = SemVer::parse("0.2.0").expect("0.2.0");
+
+    assert!(formal_prev < dev_1);
+    assert!(dev_1 < dev_25);
+    assert!(dev_25 < formal_next_patch);
+    assert!(formal_next_patch < formal_next_minor);
+    assert!(!is_newer_tag("v0.1.0", "0.1.1-dev.25+def5678"));
+    assert!(is_newer_tag("v0.1.1", "0.1.1-dev.25+def5678"));
+    assert!(is_newer_tag("v0.2.0", "0.1.1-dev.25+def5678"));
+
+    assert!(SemVer::parse(CURRENT_VERSION).is_ok());
+
+    assert_eq!(
+        release_asset_name_for_platform("dev", "linux", "x86_64").as_deref(),
+        Some("atm-dev-x86_64-unknown-linux-gnu.tar.gz")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_resolves_named_and_numeric_version_tags() {
+    use std::process::Command as StdCommand;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let install_sh = root.join("install.sh");
+    let script = std::fs::read_to_string(&install_sh).expect("read install.sh");
+
+    // Extract resolve_tag() and test it directly in POSIX sh.
+    let probe = format!(
+        "{}\n\
+         VERSION=dev; printf 'dev=%s\\n' \"$(resolve_tag)\"\n\
+         VERSION=0.2.0; printf 'numeric=%s\\n' \"$(resolve_tag)\"\n\
+         VERSION=v0.2.0; printf 'prefixed=%s\\n' \"$(resolve_tag)\"\n",
+        script.replace("\nmain \"$@\"", "\n# main skipped")
+    );
+    let out = StdCommand::new("sh")
+        .arg("-c")
+        .arg(&probe)
+        .output()
+        .expect("run resolve_tag probe");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("dev=dev\n"), "got: {stdout}");
+    assert!(stdout.contains("numeric=v0.2.0\n"), "got: {stdout}");
+    assert!(stdout.contains("prefixed=v0.2.0\n"), "got: {stdout}");
 }

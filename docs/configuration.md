@@ -30,6 +30,10 @@ on_done = true
 on_waiting = true
 on_error = true
 cooldown_secs = 15
+click_to_focus = true
+done_urgency = "low"
+waiting_urgency = "normal"
+error_urgency = "critical"
 
 [[hosts]]
 name = "devbox"
@@ -85,9 +89,14 @@ Auto-detected hosts display an `[auto]` label in the TUI header. `atm` removes a
 | `on_done` | `true` | Notify when an agent transitions to `Done`. |
 | `on_waiting` | `true` | Notify when an agent transitions to `Waiting`. |
 | `on_error` | `true` | Notify when an agent transitions to `Error`. |
-| `cooldown_secs` | `15` | Minimum seconds between notifications for the same pane. |
+| `cooldown_secs` | `15` | Default minimum seconds between notifications for the same pane. |
+| `click_to_focus` | `true` | Attach terminal bundle/desktop-entry activation hints where supported (`terminal-notifier` on macOS, `notify-send` on Linux). |
+| `terminal_app` | None | Explicit terminal name or bundle ID for click-to-focus (for example `"Ghostty"`, `"iTerm2"`, `"WezTerm"`, or `"com.mitchellh.ghostty"`). Auto-detected from `$__CFBundleIdentifier` or `$TERM_PROGRAM` when omitted. |
+| `done_urgency` / `waiting_urgency` / `error_urgency` | `"low"` / `"normal"` / `"critical"` | Per-state urgency level passed to desktop notifiers (`"low"`, `"normal"`, `"critical"`). |
+| `done_sound` / `waiting_sound` / `error_sound` | None | Optional macOS notification sound name per state (for example `"Ping"`, `"Basso"`). |
+| `done_cooldown_secs` / `waiting_cooldown_secs` / `error_cooldown_secs` | None | Optional per-state cooldown overrides in seconds (falls back to `cooldown_secs`). |
 
-With `backend = "auto"`, `atm` uses `osascript` on macOS, `notify-send` on Linux when present in `PATH`, and falls back to the terminal bell (`\x07`).
+With `backend = "auto"`, `atm` uses `terminal-notifier` (when installed and `click_to_focus = true`) or `osascript` on macOS, `notify-send` on Linux when present in `PATH`, and falls back to the terminal bell (`\x07`).
 
 ## Remote Hosts (`[[hosts]]`)
 

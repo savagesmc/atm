@@ -4,13 +4,17 @@ use std::hash::{Hash, Hasher};
 use std::mem;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 
+use crate::detector::parsers::strip_ansi_lines;
+use crate::detector::summary::extract_done_outcome_summary;
 use crate::model::{
     AgentKind, AgentState, DetectionResult, DetectionSource, HostProbeResult, PaneKey, RawPane,
     TrackedPane, WaitKind,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum StateEvent {
     BecameDone {
         key: PaneKey,
@@ -350,9 +354,15 @@ fn resolve_transition(
                     }
 
                     meta.quiet_since = None;
+                    let summary = raw
+                        .captured_ansi
+                        .as_deref()
+                        .map(strip_ansi_lines)
+                        .and_then(|lines| extract_done_outcome_summary(&lines))
+                        .unwrap_or_else(|| "task completed".to_string());
                     return (
                         AgentState::Done {
-                            detail: Some("task completed".to_string()),
+                            detail: Some(summary),
                         },
                         DetectionSource::Heuristic,
                         "working settled to done after hysteresis".to_string(),

@@ -1,12 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::actions::{ImageAttachment, MAX_COMPOSER_ATTACHMENTS};
+use crate::actions::{
+    ImageAttachment, SessionLifecycleAction, WorktreeInspection, WorktreeRemovalRequest,
+    MAX_COMPOSER_ATTACHMENTS,
+};
 use crate::git_diff::{DiffLayout, DiffScope};
+use crate::handoff::{
+    build_handoff_launch_request, build_handoff_prompt, extract_recent_pane_context,
+    select_handoff_candidates, HandoffContext, HandoffInspection, HandoffPlacement,
+};
+use crate::launch::{InstalledAgent, LaunchRequest};
 use crate::model::{HostHealth, PaneKey, TrackedPane};
+use crate::state::{SessionMeta, SessionMetaStore};
 use crate::supervisor::DashboardSnapshot;
 use crate::ui::diff_view::DiffViewState;
 use crate::ui::launch_modal::LaunchModalState;
@@ -27,8 +36,115 @@ pub enum InputMode {
     QuickAction,
     Compose,
     Rename,
+    Lifecycle,
+    Handoff,
+    SessionMeta,
+    Search,
     Launch,
     Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionMetaField {
+    #[default]
+    Group,
+    Note,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionMetaModalState {
+    pub field: SessionMetaField,
+    pub group_input: String,
+    pub group_cursor: usize,
+    pub note_input: String,
+    pub note_cursor: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleConfirmGuard {
+    NoTarget,
+    NeedsDirtyWorktreeForce(usize),
+    Ready(Option<WorktreeRemovalRequest>),
+}
+
+#[derive(Debug, Clone)]
+pub struct HandoffModalState {
+    pub generation: u64,
+    pub inspecting: bool,
+    pub launching: bool,
+    pub error: Option<String>,
+    pub candidates: Vec<InstalledAgent>,
+    pub selected_idx: usize,
+    pub existing_sessions: Vec<String>,
+    pub git_branch: Option<String>,
+    pub dirty_files: Vec<String>,
+    pub recent_context: Vec<String>,
+    pub include_prompt: bool,
+    pub placement: HandoffPlacement,
+}
+
+impl HandoffModalState {
+    fn new(generation: u64, recent_context: Vec<String>) -> Self {
+        Self {
+            generation,
+            inspecting: true,
+            launching: false,
+            error: None,
+            candidates: Vec::new(),
+            selected_idx: 0,
+            existing_sessions: Vec::new(),
+            git_branch: None,
+            dirty_files: Vec::new(),
+            recent_context,
+            include_prompt: true,
+            placement: HandoffPlacement::NewWindowInSession,
+        }
+    }
+
+    pub fn selected_candidate(&self) -> Option<&InstalledAgent> {
+        self.candidates.get(self.selected_idx)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LifecycleModalState {
+    pub generation: u64,
+    pub action: SessionLifecycleAction,
+    pub inspecting_worktree: bool,
+    pub worktree_info: Option<WorktreeInspection>,
+    pub worktree_error: Option<String>,
+    pub remove_worktree: bool,
+    pub force_dirty_worktree: bool,
+    pub other_panes_in_session: usize,
+}
+
+impl LifecycleModalState {
+    fn new(generation: u64, other_panes_in_session: usize) -> Self {
+        Self {
+            generation,
+            action: SessionLifecycleAction::GracefulStop,
+            inspecting_worktree: true,
+            worktree_info: None,
+            worktree_error: None,
+            remove_worktree: false,
+            force_dirty_worktree: false,
+            other_panes_in_session,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchTarget {
+    #[default]
+    Roster,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviewSearchMatch {
+    pub line: usize,
+    pub col_start: usize,
+    pub col_end: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,6 +152,7 @@ pub enum FocusedPane {
     #[default]
     Roster,
     Preview,
+    PinnedPreview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -107,8 +224,11 @@ pub struct UiLayoutGeometry {
     pub roster_scroll_offset: usize,
     pub preview_area: Rect,
     pub preview_inner: Rect,
+    pub pinned_preview_area: Option<Rect>,
+    pub pinned_preview_inner: Option<Rect>,
     pub composer_area: Option<Rect>,
     pub preview_scroll_y: u16,
+    pub pinned_preview_scroll_y: u16,
     pub split_divider_x: u16,
 }
 
@@ -175,9 +295,16 @@ impl SoftWrapKind {
 pub struct AppState {
     pub snapshot: DashboardSnapshot,
     pub selected_key: Option<PaneKey>,
+    pub pinned_pane_key: Option<PaneKey>,
     pub pending_select_key: Option<PaneKey>,
     pub modal_target: Option<PaneKey>,
     pub launch_modal: Option<LaunchModalState>,
+    pub lifecycle_modal: Option<LifecycleModalState>,
+    lifecycle_generation: u64,
+    pub handoff_modal: Option<HandoffModalState>,
+    handoff_generation: u64,
+    pub session_meta: SessionMetaStore,
+    pub session_meta_modal: Option<SessionMetaModalState>,
     pub diff_view: DiffViewState,
     pub mode: InputMode,
     pub focus: FocusedPane,
@@ -191,6 +318,8 @@ pub struct AppState {
     pub available_update: Option<String>,
     pub preview_scroll: Option<u16>,
     pub last_preview_max_scroll: u16,
+    pub pinned_preview_scroll: Option<u16>,
+    pub last_pinned_preview_max_scroll: u16,
     pub composer_lines: Vec<String>,
     pub composer_row: usize,
     pub composer_col: usize,
@@ -198,6 +327,13 @@ pub struct AppState {
     composer_drafts: HashMap<PaneKey, ComposerDraft>,
     pub rename_input: String,
     pub rename_cursor: usize,
+    pub search_target: SearchTarget,
+    pub roster_search_query: String,
+    pub roster_search_cursor: usize,
+    pub preview_search_query: String,
+    pub preview_search_cursor: usize,
+    pub preview_search_matches: Vec<PreviewSearchMatch>,
+    pub preview_search_index: Option<usize>,
     pub status_toast: Option<(String, Instant, bool)>,
     pub split_percent: u16,
     pub mouse_capture_enabled: bool,
@@ -223,9 +359,16 @@ impl AppState {
         Self {
             snapshot: DashboardSnapshot::default(),
             selected_key: None,
+            pinned_pane_key: None,
             pending_select_key: None,
             modal_target: None,
             launch_modal: None,
+            lifecycle_modal: None,
+            lifecycle_generation: 0,
+            handoff_modal: None,
+            handoff_generation: 0,
+            session_meta: SessionMetaStore::default(),
+            session_meta_modal: None,
             diff_view: DiffViewState::new(),
             mode: InputMode::Browse,
             focus: FocusedPane::Roster,
@@ -239,6 +382,8 @@ impl AppState {
             available_update: None,
             preview_scroll: None,
             last_preview_max_scroll: 0,
+            pinned_preview_scroll: None,
+            last_pinned_preview_max_scroll: 0,
             composer_lines: vec![String::new()],
             composer_row: 0,
             composer_col: 0,
@@ -246,6 +391,13 @@ impl AppState {
             composer_drafts: HashMap::new(),
             rename_input: String::new(),
             rename_cursor: 0,
+            search_target: SearchTarget::Roster,
+            roster_search_query: String::new(),
+            roster_search_cursor: 0,
+            preview_search_query: String::new(),
+            preview_search_cursor: 0,
+            preview_search_matches: Vec::new(),
+            preview_search_index: None,
             status_toast: None,
             split_percent: DEFAULT_SPLIT_PERCENT,
             mouse_capture_enabled: true,
@@ -263,13 +415,29 @@ impl AppState {
 
     pub fn update_snapshot(&mut self, snapshot: DashboardSnapshot) {
         self.snapshot = snapshot;
-        self.composer_drafts
-            .retain(|key, _| self.snapshot.panes.iter().any(|p| &p.key == key));
+        let pending = self.pending_select_key.as_ref();
+        self.composer_drafts.retain(|key, _| {
+            pending == Some(key) || self.snapshot.panes.iter().any(|p| &p.key == key)
+        });
         self.reconcile_selection();
+        if let Some(pinned) = &self.pinned_pane_key {
+            if !self.snapshot.panes.iter().any(|p| &p.key == pinned) {
+                self.pinned_pane_key = None;
+                self.pinned_preview_scroll = None;
+                self.last_pinned_preview_max_scroll = 0;
+                if self.focus == FocusedPane::PinnedPreview {
+                    self.focus = FocusedPane::Preview;
+                }
+            }
+        }
+        if !self.is_pinned_split_active() && self.focus == FocusedPane::PinnedPreview {
+            self.focus = FocusedPane::Preview;
+        }
         self.reconcile_modal_target();
     }
 
     pub fn visible_panes(&self) -> Vec<&TrackedPane> {
+        let search_query = self.roster_search_query.trim();
         let mut panes: Vec<&TrackedPane> = self
             .snapshot
             .panes
@@ -279,14 +447,36 @@ impl AppState {
                 FilterMode::NeedsAttention => pane_needs_attention(pane),
                 FilterMode::Host(host) => pane.key.host == *host,
             })
+            .filter(|pane| {
+                if !search_query.is_empty() {
+                    return true;
+                }
+                !self
+                    .session_meta
+                    .group_for(pane)
+                    .is_some_and(|g| self.session_meta.is_group_collapsed(g))
+            })
+            .filter(|pane| {
+                search_query.is_empty()
+                    || pane_matches_roster_query(
+                        pane,
+                        search_query,
+                        self.session_meta.get_for_pane(pane),
+                    )
+            })
             .collect();
 
         match self.sort {
             SortMode::Urgency => {
                 panes.sort_by(|a, b| {
-                    a.state
-                        .urgency_rank()
-                        .cmp(&b.state.urgency_rank())
+                    let a_urgent = a.state.is_waiting() || a.state.is_error();
+                    let b_urgent = b.state.is_waiting() || b.state.is_error();
+                    let a_fav = self.session_meta.is_favorite(a);
+                    let b_fav = self.session_meta.is_favorite(b);
+                    b_urgent
+                        .cmp(&a_urgent)
+                        .then_with(|| b_fav.cmp(&a_fav))
+                        .then_with(|| a.state.urgency_rank().cmp(&b.state.urgency_rank()))
                         .then_with(|| a.key.host.cmp(&b.key.host))
                         .then_with(|| a.raw.session_name.cmp(&b.raw.session_name))
                         .then_with(|| a.raw.window_index.cmp(&b.raw.window_index))
@@ -296,10 +486,13 @@ impl AppState {
             }
             SortMode::HostAndSession => {
                 panes.sort_by(|a, b| {
+                    let a_fav = self.session_meta.is_favorite(a);
+                    let b_fav = self.session_meta.is_favorite(b);
                     let a_local = a.key.host == "local";
                     let b_local = b.key.host == "local";
-                    b_local
-                        .cmp(&a_local)
+                    b_fav
+                        .cmp(&a_fav)
+                        .then_with(|| b_local.cmp(&a_local))
                         .then_with(|| a.key.host.cmp(&b.key.host))
                         .then_with(|| a.raw.session_name.cmp(&b.raw.session_name))
                         .then_with(|| a.raw.window_index.cmp(&b.raw.window_index))
@@ -310,6 +503,32 @@ impl AppState {
         }
 
         panes
+    }
+
+    pub fn collapsed_group_counts(&self) -> Vec<(String, usize)> {
+        if !self.roster_search_query.trim().is_empty()
+            || self.session_meta.collapsed_groups.is_empty()
+        {
+            return Vec::new();
+        }
+        let mut counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for pane in &self.snapshot.panes {
+            let matches_filter = match &self.filter {
+                FilterMode::All => true,
+                FilterMode::NeedsAttention => pane_needs_attention(pane),
+                FilterMode::Host(host) => pane.key.host == *host,
+            };
+            if !matches_filter {
+                continue;
+            }
+            if let Some(group) = self.session_meta.group_for(pane) {
+                if self.session_meta.is_group_collapsed(group) {
+                    *counts.entry(group.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        counts.into_iter().collect()
     }
 
     pub fn selected_pane(&self) -> Option<&TrackedPane> {
@@ -447,6 +666,124 @@ impl AppState {
         self.preview_wrap = !self.preview_wrap;
         self.clear_preview_selection();
         self.preview_wrap
+    }
+
+    pub fn pinned_pane(&self) -> Option<&TrackedPane> {
+        let key = self.pinned_pane_key.as_ref()?;
+        self.snapshot.panes.iter().find(|p| &p.key == key)
+    }
+
+    pub fn is_pinned_split_active(&self) -> bool {
+        let Some(pinned) = self.pinned_pane_key.as_ref() else {
+            return false;
+        };
+        self.selected_key.as_ref() != Some(pinned) && self.pinned_pane().is_some()
+    }
+
+    pub fn watched_pane_keys(&self) -> HashSet<PaneKey> {
+        let mut keys = HashSet::new();
+        if let Some(sel) = &self.selected_key {
+            keys.insert(sel.clone());
+        }
+        if let Some(pin) = &self.pinned_pane_key {
+            keys.insert(pin.clone());
+        }
+        keys
+    }
+
+    /// Pins the currently selected pane for side-by-side monitoring, or unpins it if
+    /// it is already the pinned pane. Returns `true` when pinned, `false` when unpinned
+    /// or no pane is selected.
+    pub fn toggle_pin_selected(&mut self) -> bool {
+        let Some(sel) = self.selected_key.clone() else {
+            return false;
+        };
+        if self.pinned_pane_key.as_ref() == Some(&sel) {
+            self.pinned_pane_key = None;
+            self.pinned_preview_scroll = None;
+            self.last_pinned_preview_max_scroll = 0;
+            if self.focus == FocusedPane::PinnedPreview {
+                self.focus = FocusedPane::Preview;
+            }
+            return false;
+        }
+        self.pinned_pane_key = Some(sel);
+        self.pinned_preview_scroll = None;
+        self.last_pinned_preview_max_scroll = 0;
+        true
+    }
+
+    pub fn toggle_pinned_focus(&mut self) -> bool {
+        if !self.is_pinned_split_active() {
+            return false;
+        }
+        self.pending_g_chord = false;
+        self.focus = if self.focus == FocusedPane::PinnedPreview {
+            FocusedPane::Preview
+        } else {
+            FocusedPane::PinnedPreview
+        };
+        true
+    }
+
+    pub fn scroll_pinned_preview_up(&mut self, lines: u16) {
+        let current = self
+            .pinned_preview_scroll
+            .unwrap_or(self.last_pinned_preview_max_scroll)
+            .min(self.last_pinned_preview_max_scroll);
+        self.pinned_preview_scroll = Some(current.saturating_sub(lines));
+    }
+
+    pub fn scroll_pinned_preview_down(&mut self, lines: u16) {
+        let Some(current) = self.pinned_preview_scroll else {
+            return;
+        };
+        let next = current.saturating_add(lines);
+        if next >= self.last_pinned_preview_max_scroll {
+            self.pinned_preview_scroll = None;
+        } else {
+            self.pinned_preview_scroll = Some(next);
+        }
+    }
+
+    pub fn snap_pinned_preview_top(&mut self) {
+        self.pinned_preview_scroll = Some(0);
+    }
+
+    pub fn snap_pinned_preview_bottom(&mut self) {
+        self.pinned_preview_scroll = None;
+    }
+
+    pub fn scroll_active_preview_up(&mut self, lines: u16) {
+        if self.focus == FocusedPane::PinnedPreview && self.is_pinned_split_active() {
+            self.scroll_pinned_preview_up(lines);
+        } else {
+            self.scroll_preview_up(lines);
+        }
+    }
+
+    pub fn scroll_active_preview_down(&mut self, lines: u16) {
+        if self.focus == FocusedPane::PinnedPreview && self.is_pinned_split_active() {
+            self.scroll_pinned_preview_down(lines);
+        } else {
+            self.scroll_preview_down(lines);
+        }
+    }
+
+    pub fn snap_active_preview_top(&mut self) {
+        if self.focus == FocusedPane::PinnedPreview && self.is_pinned_split_active() {
+            self.snap_pinned_preview_top();
+        } else {
+            self.snap_preview_top();
+        }
+    }
+
+    pub fn snap_active_preview_bottom(&mut self) {
+        if self.focus == FocusedPane::PinnedPreview && self.is_pinned_split_active() {
+            self.snap_pinned_preview_bottom();
+        } else {
+            self.snap_preview_bottom();
+        }
     }
 
     pub fn scroll_preview_up(&mut self, lines: u16) {
@@ -648,6 +985,32 @@ impl AppState {
         self.selected_key
             .as_ref()
             .is_some_and(|k| self.composer_drafts.contains_key(k))
+    }
+
+    pub fn has_draft_for(&self, key: &PaneKey) -> bool {
+        self.composer_drafts.contains_key(key)
+    }
+
+    pub fn stage_composer_draft(&mut self, key: PaneKey, text: &str) {
+        let mut lines: Vec<String> = text.lines().map(ToString::to_string).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let row = lines.len() - 1;
+        let col = lines[row].chars().count();
+        if lines.iter().all(|l| l.trim().is_empty()) {
+            lines.clear();
+            return;
+        }
+        self.composer_drafts.insert(
+            key,
+            ComposerDraft {
+                lines,
+                row,
+                col,
+                attachments: Vec::new(),
+            },
+        );
     }
 
     pub fn enter_visual(&mut self, mode: SelectionMode) -> bool {
@@ -1125,6 +1488,265 @@ impl AppState {
         true
     }
 
+    pub fn enter_handoff(&mut self) -> Option<u64> {
+        let pane = self.selected_pane().cloned()?;
+        self.pending_g_chord = false;
+        self.handoff_generation = self.handoff_generation.wrapping_add(1);
+        let gen = self.handoff_generation;
+        let recent_context = extract_recent_pane_context(&pane, 10);
+        self.handoff_modal = Some(HandoffModalState::new(gen, recent_context));
+        self.modal_target = Some(pane.key);
+        self.mode = InputMode::Handoff;
+        Some(gen)
+    }
+
+    pub fn apply_handoff_inspection(
+        &mut self,
+        generation: u64,
+        result: Result<HandoffInspection, String>,
+    ) {
+        let source_agent = self.modal_target_pane().map(|p| p.agent.clone());
+        let Some(modal) = self.handoff_modal.as_mut() else {
+            return;
+        };
+        if modal.generation != generation {
+            return;
+        }
+        modal.inspecting = false;
+        match result {
+            Ok(info) => {
+                let candidates = match source_agent {
+                    Some(src) => select_handoff_candidates(&info.installed_agents, &src),
+                    None => info.installed_agents,
+                };
+                modal.candidates = candidates;
+                modal.selected_idx = 0;
+                modal.existing_sessions = info.existing_sessions;
+                modal.git_branch = info.git_branch;
+                modal.dirty_files = info.dirty_files;
+                modal.error = if modal.candidates.is_empty() {
+                    Some("No installed coding agents detected on this host".to_string())
+                } else {
+                    None
+                };
+            }
+            Err(err) => {
+                modal.error = Some(err);
+            }
+        }
+    }
+
+    pub fn handoff_next(&mut self) {
+        if let Some(modal) = self.handoff_modal.as_mut() {
+            if !modal.candidates.is_empty() && !modal.launching {
+                modal.selected_idx = (modal.selected_idx + 1) % modal.candidates.len();
+                modal.error = None;
+            }
+        }
+    }
+
+    pub fn handoff_prev(&mut self) {
+        if let Some(modal) = self.handoff_modal.as_mut() {
+            if !modal.candidates.is_empty() && !modal.launching {
+                modal.selected_idx = if modal.selected_idx == 0 {
+                    modal.candidates.len() - 1
+                } else {
+                    modal.selected_idx - 1
+                };
+                modal.error = None;
+            }
+        }
+    }
+
+    pub fn handoff_toggle_prompt(&mut self) {
+        if let Some(modal) = self.handoff_modal.as_mut() {
+            if !modal.launching {
+                modal.include_prompt = !modal.include_prompt;
+            }
+        }
+    }
+
+    pub fn handoff_toggle_placement(&mut self) {
+        if let Some(modal) = self.handoff_modal.as_mut() {
+            if !modal.launching {
+                modal.placement = modal.placement.toggle();
+            }
+        }
+    }
+
+    pub fn build_handoff_submission(&self) -> Option<(LaunchRequest, Option<String>)> {
+        let pane = self.modal_target_pane()?;
+        let modal = self.handoff_modal.as_ref()?;
+        if modal.inspecting || modal.launching {
+            return None;
+        }
+        let target = modal.selected_candidate()?;
+        let req = build_handoff_launch_request(
+            &pane.key.host,
+            target,
+            &pane.raw.pane_current_path,
+            &pane.raw.session_name,
+            &modal.existing_sessions,
+            modal.placement,
+        );
+        let prompt = modal.include_prompt.then(|| {
+            build_handoff_prompt(&HandoffContext {
+                source_agent: pane.agent.clone(),
+                host: pane.key.host.clone(),
+                working_dir: pane.raw.pane_current_path.clone(),
+                session_name: pane.raw.session_name.clone(),
+                git_branch: modal.git_branch.clone(),
+                dirty_files: modal.dirty_files.clone(),
+                recent_context: modal.recent_context.clone(),
+            })
+        });
+        Some((req, prompt))
+    }
+
+    pub fn enter_lifecycle(&mut self) -> bool {
+        let Some(pane) = self.selected_pane().cloned() else {
+            return false;
+        };
+        self.pending_g_chord = false;
+        self.lifecycle_generation = self.lifecycle_generation.wrapping_add(1);
+        let other_panes = self
+            .snapshot
+            .panes
+            .iter()
+            .filter(|p| {
+                p.key.host == pane.key.host
+                    && p.raw.session_name == pane.raw.session_name
+                    && p.key != pane.key
+            })
+            .count();
+        self.lifecycle_modal = Some(LifecycleModalState::new(
+            self.lifecycle_generation,
+            other_panes,
+        ));
+        self.modal_target = Some(pane.key);
+        self.mode = InputMode::Lifecycle;
+        true
+    }
+
+    pub fn apply_lifecycle_worktree_info(
+        &mut self,
+        generation: u64,
+        result: Result<WorktreeInspection, String>,
+    ) {
+        let Some(modal) = self.lifecycle_modal.as_mut() else {
+            return;
+        };
+        if modal.generation != generation {
+            return;
+        }
+        modal.inspecting_worktree = false;
+        match result {
+            Ok(info) => {
+                modal.worktree_info = Some(info);
+                modal.worktree_error = None;
+            }
+            Err(err) => {
+                modal.worktree_info = None;
+                modal.worktree_error = Some(err);
+            }
+        }
+    }
+
+    pub fn lifecycle_select_action(&mut self, action: SessionLifecycleAction) {
+        if let Some(modal) = self.lifecycle_modal.as_mut() {
+            modal.action = action;
+            if !action.allows_worktree_cleanup() {
+                modal.remove_worktree = false;
+                modal.force_dirty_worktree = false;
+            }
+        }
+    }
+
+    pub fn lifecycle_next_action(&mut self) {
+        if let Some(modal) = self.lifecycle_modal.as_mut() {
+            let idx = SessionLifecycleAction::ALL
+                .iter()
+                .position(|&a| a == modal.action)
+                .unwrap_or(0);
+            let next = SessionLifecycleAction::ALL[(idx + 1) % SessionLifecycleAction::ALL.len()];
+            self.lifecycle_select_action(next);
+        }
+    }
+
+    pub fn lifecycle_prev_action(&mut self) {
+        if let Some(modal) = self.lifecycle_modal.as_mut() {
+            let idx = SessionLifecycleAction::ALL
+                .iter()
+                .position(|&a| a == modal.action)
+                .unwrap_or(0);
+            let prev = if idx == 0 {
+                SessionLifecycleAction::ALL.len() - 1
+            } else {
+                idx - 1
+            };
+            self.lifecycle_select_action(SessionLifecycleAction::ALL[prev]);
+        }
+    }
+
+    pub fn lifecycle_toggle_worktree(&mut self) {
+        let Some(modal) = self.lifecycle_modal.as_mut() else {
+            return;
+        };
+        if !modal.action.allows_worktree_cleanup() {
+            return;
+        }
+        let is_linked = modal
+            .worktree_info
+            .as_ref()
+            .is_some_and(|w| w.is_linked_worktree);
+        if !is_linked {
+            return;
+        }
+        modal.remove_worktree = !modal.remove_worktree;
+        if !modal.remove_worktree {
+            modal.force_dirty_worktree = false;
+        }
+    }
+
+    pub fn lifecycle_toggle_force_dirty(&mut self) {
+        let Some(modal) = self.lifecycle_modal.as_mut() else {
+            return;
+        };
+        if !modal.action.allows_worktree_cleanup() || !modal.remove_worktree {
+            return;
+        }
+        let is_dirty = modal
+            .worktree_info
+            .as_ref()
+            .is_some_and(|w| w.is_linked_worktree && w.is_dirty);
+        if is_dirty {
+            modal.force_dirty_worktree = !modal.force_dirty_worktree;
+        }
+    }
+
+    pub fn lifecycle_confirm_guard(&self) -> LifecycleConfirmGuard {
+        if self.modal_target_pane().is_none() {
+            return LifecycleConfirmGuard::NoTarget;
+        }
+        let Some(modal) = self.lifecycle_modal.as_ref() else {
+            return LifecycleConfirmGuard::NoTarget;
+        };
+        if modal.action.allows_worktree_cleanup() && modal.remove_worktree {
+            if let Some(info) = modal.worktree_info.as_ref() {
+                if info.is_linked_worktree {
+                    if info.is_dirty && !modal.force_dirty_worktree {
+                        return LifecycleConfirmGuard::NeedsDirtyWorktreeForce(info.dirty_count);
+                    }
+                    return LifecycleConfirmGuard::Ready(Some(WorktreeRemovalRequest {
+                        inspection: info.clone(),
+                        force: info.is_dirty && modal.force_dirty_worktree,
+                    }));
+                }
+            }
+        }
+        LifecycleConfirmGuard::Ready(None)
+    }
+
     pub fn rename_insert_char(&mut self, ch: char) {
         if ch.is_control() {
             return;
@@ -1216,6 +1838,529 @@ impl AppState {
         }
     }
 
+    pub fn toggle_selected_favorite(&mut self) -> Option<bool> {
+        let pane = self.selected_pane().cloned()?;
+        let is_fav = self.session_meta.toggle_favorite(&pane);
+        Some(is_fav)
+    }
+
+    pub fn toggle_selected_group_collapse(&mut self) -> Option<(String, bool)> {
+        let pane = self.selected_pane().cloned()?;
+        let group = self.session_meta.group_for(&pane)?.to_string();
+        let collapsed = self.session_meta.toggle_group_collapsed(&group);
+        self.reconcile_selection();
+        Some((group, collapsed))
+    }
+
+    pub fn expand_all_groups(&mut self) -> usize {
+        let count = self.session_meta.expand_all_groups();
+        if count > 0 {
+            self.reconcile_selection();
+        }
+        count
+    }
+
+    pub fn enter_session_meta(&mut self) -> bool {
+        let Some(pane) = self.selected_pane().cloned() else {
+            return false;
+        };
+        self.pending_g_chord = false;
+        let group = self
+            .session_meta
+            .group_for(&pane)
+            .unwrap_or_default()
+            .to_string();
+        let note = self
+            .session_meta
+            .note_for(&pane)
+            .unwrap_or_default()
+            .to_string();
+        self.session_meta_modal = Some(SessionMetaModalState {
+            field: SessionMetaField::Group,
+            group_cursor: group.chars().count(),
+            group_input: group,
+            note_cursor: note.chars().count(),
+            note_input: note,
+        });
+        self.modal_target = Some(pane.key);
+        self.mode = InputMode::SessionMeta;
+        true
+    }
+
+    pub fn session_meta_switch_field(&mut self) {
+        if let Some(modal) = self.session_meta_modal.as_mut() {
+            modal.field = match modal.field {
+                SessionMetaField::Group => SessionMetaField::Note,
+                SessionMetaField::Note => SessionMetaField::Group,
+            };
+        }
+    }
+
+    pub fn session_meta_insert_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let Some((input, cursor)) = self.active_session_meta_mut() else {
+            return;
+        };
+        let len = input.chars().count();
+        *cursor = (*cursor).min(len);
+        let byte_idx = char_to_byte_idx(input, *cursor);
+        input.insert(byte_idx, ch);
+        *cursor += 1;
+    }
+
+    pub fn session_meta_insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.session_meta_insert_char(ch);
+            }
+        }
+    }
+
+    pub fn session_meta_backspace(&mut self) {
+        let Some((input, cursor)) = self.active_session_meta_mut() else {
+            return;
+        };
+        let len = input.chars().count();
+        *cursor = (*cursor).min(len);
+        if *cursor == 0 {
+            return;
+        }
+        let byte_idx = char_to_byte_idx(input, *cursor - 1);
+        input.remove(byte_idx);
+        *cursor -= 1;
+    }
+
+    pub fn session_meta_delete(&mut self) {
+        let Some((input, cursor)) = self.active_session_meta_mut() else {
+            return;
+        };
+        let len = input.chars().count();
+        if *cursor >= len {
+            return;
+        }
+        let byte_idx = char_to_byte_idx(input, *cursor);
+        input.remove(byte_idx);
+    }
+
+    pub fn session_meta_move_left(&mut self) {
+        if let Some((_, cursor)) = self.active_session_meta_mut() {
+            *cursor = cursor.saturating_sub(1);
+        }
+    }
+
+    pub fn session_meta_move_right(&mut self) {
+        if let Some((input, cursor)) = self.active_session_meta_mut() {
+            let len = input.chars().count();
+            *cursor = (*cursor + 1).min(len);
+        }
+    }
+
+    pub fn session_meta_move_home(&mut self) {
+        if let Some((_, cursor)) = self.active_session_meta_mut() {
+            *cursor = 0;
+        }
+    }
+
+    pub fn session_meta_move_end(&mut self) {
+        if let Some((input, cursor)) = self.active_session_meta_mut() {
+            *cursor = input.chars().count();
+        }
+    }
+
+    pub fn session_meta_clear_field(&mut self) {
+        if let Some((input, cursor)) = self.active_session_meta_mut() {
+            input.clear();
+            *cursor = 0;
+        }
+    }
+
+    pub fn session_meta_delete_word(&mut self) {
+        let Some((input, cursor)) = self.active_session_meta_mut() else {
+            return;
+        };
+        let len = input.chars().count();
+        *cursor = (*cursor).min(len);
+        if *cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = input.chars().collect();
+        let mut new_pos = *cursor;
+        while new_pos > 0 && chars[new_pos - 1].is_whitespace() {
+            new_pos -= 1;
+        }
+        while new_pos > 0 && !chars[new_pos - 1].is_whitespace() {
+            new_pos -= 1;
+        }
+        let start_byte = char_to_byte_idx(input, new_pos);
+        let end_byte = char_to_byte_idx(input, *cursor);
+        input.replace_range(start_byte..end_byte, "");
+        *cursor = new_pos;
+    }
+
+    pub fn commit_session_meta(&mut self) -> bool {
+        let Some(pane) = self.modal_target_pane().cloned() else {
+            self.cancel_modal();
+            return false;
+        };
+        let Some(modal) = self.session_meta_modal.take() else {
+            self.cancel_modal();
+            return false;
+        };
+        self.session_meta.set_group(&pane, Some(modal.group_input));
+        self.session_meta.set_note(&pane, Some(modal.note_input));
+        self.modal_target = None;
+        self.mode = InputMode::Browse;
+        self.reconcile_selection();
+        true
+    }
+
+    fn active_session_meta_mut(&mut self) -> Option<(&mut String, &mut usize)> {
+        let modal = self.session_meta_modal.as_mut()?;
+        Some(match modal.field {
+            SessionMetaField::Group => (&mut modal.group_input, &mut modal.group_cursor),
+            SessionMetaField::Note => (&mut modal.note_input, &mut modal.note_cursor),
+        })
+    }
+
+    pub fn enter_search(&mut self) {
+        self.pending_g_chord = false;
+        self.search_target = match self.focus {
+            FocusedPane::Roster => SearchTarget::Roster,
+            FocusedPane::Preview | FocusedPane::PinnedPreview => SearchTarget::Preview,
+        };
+        match self.search_target {
+            SearchTarget::Roster => {
+                self.roster_search_cursor = self.roster_search_query.chars().count();
+            }
+            SearchTarget::Preview => {
+                self.preview_search_cursor = self.preview_search_query.chars().count();
+                self.recompute_preview_search_matches(true);
+            }
+        }
+        self.mode = InputMode::Search;
+    }
+
+    pub fn active_search_input(&self) -> (&str, usize) {
+        match self.search_target {
+            SearchTarget::Roster => (&self.roster_search_query, self.roster_search_cursor),
+            SearchTarget::Preview => (&self.preview_search_query, self.preview_search_cursor),
+        }
+    }
+
+    pub fn has_active_roster_search(&self) -> bool {
+        !self.roster_search_query.trim().is_empty()
+    }
+
+    pub fn has_active_preview_search(&self) -> bool {
+        !self.preview_search_query.trim().is_empty()
+    }
+
+    pub fn lock_search(&mut self) {
+        if self.mode != InputMode::Search {
+            return;
+        }
+        match self.search_target {
+            SearchTarget::Roster => {
+                if self.roster_search_query.trim().is_empty() {
+                    self.roster_search_query.clear();
+                    self.roster_search_cursor = 0;
+                    self.reconcile_selection();
+                }
+            }
+            SearchTarget::Preview => {
+                if self.preview_search_query.trim().is_empty() {
+                    self.preview_search_query.clear();
+                    self.preview_search_cursor = 0;
+                    self.preview_search_matches.clear();
+                    self.preview_search_index = None;
+                }
+            }
+        }
+        self.mode = InputMode::Browse;
+    }
+
+    pub fn clear_active_search(&mut self) {
+        match self.search_target {
+            SearchTarget::Roster => {
+                self.clear_roster_search();
+            }
+            SearchTarget::Preview => {
+                self.clear_preview_search();
+            }
+        }
+        if self.mode == InputMode::Search {
+            self.mode = InputMode::Browse;
+        }
+    }
+
+    pub fn clear_roster_search(&mut self) -> bool {
+        let had = !self.roster_search_query.is_empty();
+        self.roster_search_query.clear();
+        self.roster_search_cursor = 0;
+        if had {
+            self.reconcile_selection();
+        }
+        had
+    }
+
+    pub fn clear_preview_search(&mut self) -> bool {
+        let had = !self.preview_search_query.is_empty() || !self.preview_search_matches.is_empty();
+        self.preview_search_query.clear();
+        self.preview_search_cursor = 0;
+        self.preview_search_matches.clear();
+        self.preview_search_index = None;
+        had
+    }
+
+    pub fn search_insert_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let (input, cursor) = self.active_search_mut();
+        let len = input.chars().count();
+        *cursor = (*cursor).min(len);
+        let byte_idx = char_to_byte_idx(input, *cursor);
+        input.insert(byte_idx, ch);
+        *cursor += 1;
+        self.on_search_query_changed();
+    }
+
+    pub fn search_insert_str(&mut self, text: &str) {
+        let mut changed = false;
+        {
+            let (input, cursor) = self.active_search_mut();
+            let len = input.chars().count();
+            *cursor = (*cursor).min(len);
+            for ch in text.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                let byte_idx = char_to_byte_idx(input, *cursor);
+                input.insert(byte_idx, ch);
+                *cursor += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn search_backspace(&mut self) {
+        let changed = {
+            let (input, cursor) = self.active_search_mut();
+            let len = input.chars().count();
+            *cursor = (*cursor).min(len);
+            if *cursor == 0 {
+                false
+            } else {
+                let remove_idx = *cursor - 1;
+                let byte_idx = char_to_byte_idx(input, remove_idx);
+                input.remove(byte_idx);
+                *cursor -= 1;
+                true
+            }
+        };
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn search_delete(&mut self) {
+        let changed = {
+            let (input, cursor) = self.active_search_mut();
+            let len = input.chars().count();
+            if *cursor >= len {
+                false
+            } else {
+                let byte_idx = char_to_byte_idx(input, *cursor);
+                input.remove(byte_idx);
+                true
+            }
+        };
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn search_move_left(&mut self) {
+        let (_, cursor) = self.active_search_mut();
+        *cursor = cursor.saturating_sub(1);
+    }
+
+    pub fn search_move_right(&mut self) {
+        let (input, cursor) = self.active_search_mut();
+        let len = input.chars().count();
+        *cursor = (*cursor + 1).min(len);
+    }
+
+    pub fn search_move_home(&mut self) {
+        let (_, cursor) = self.active_search_mut();
+        *cursor = 0;
+    }
+
+    pub fn search_move_end(&mut self) {
+        let (input, cursor) = self.active_search_mut();
+        *cursor = input.chars().count();
+    }
+
+    pub fn search_clear_input(&mut self) {
+        let changed = {
+            let (input, cursor) = self.active_search_mut();
+            let had = !input.is_empty();
+            input.clear();
+            *cursor = 0;
+            had
+        };
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn search_delete_word(&mut self) {
+        let changed = {
+            let (input, cursor) = self.active_search_mut();
+            let len = input.chars().count();
+            *cursor = (*cursor).min(len);
+            if *cursor == 0 {
+                false
+            } else {
+                let chars: Vec<char> = input.chars().collect();
+                let mut new_pos = *cursor;
+                while new_pos > 0 && chars[new_pos - 1].is_whitespace() {
+                    new_pos -= 1;
+                }
+                while new_pos > 0 && !chars[new_pos - 1].is_whitespace() {
+                    new_pos -= 1;
+                }
+                let start_byte = char_to_byte_idx(input, new_pos);
+                let end_byte = char_to_byte_idx(input, *cursor);
+                input.replace_range(start_byte..end_byte, "");
+                *cursor = new_pos;
+                true
+            }
+        };
+        if changed {
+            self.on_search_query_changed();
+        }
+    }
+
+    pub fn recompute_preview_search_matches(&mut self, jump_to_match: bool) {
+        let query = self.preview_search_query.trim();
+        if query.is_empty() {
+            self.preview_search_matches.clear();
+            self.preview_search_index = None;
+            return;
+        }
+
+        let needle_lower: Vec<char> = query.to_lowercase().chars().collect();
+        let prev_match = self
+            .preview_search_index
+            .and_then(|idx| self.preview_search_matches.get(idx).copied());
+
+        let mut matches = Vec::new();
+        for (line_idx, line) in self.preview_plain_lines.iter().enumerate() {
+            matches.extend(find_line_search_matches(line_idx, line, &needle_lower));
+        }
+
+        self.preview_search_matches = matches;
+        if self.preview_search_matches.is_empty() {
+            self.preview_search_index = None;
+            return;
+        }
+
+        if let Some(prev) = prev_match {
+            if let Some(exact) = self.preview_search_matches.iter().position(|m| *m == prev) {
+                self.preview_search_index = Some(exact);
+                if jump_to_match {
+                    self.scroll_preview_to_line(self.preview_search_matches[exact].line);
+                }
+                return;
+            }
+        }
+
+        let cur_scroll = self.effective_preview_scroll_y() as usize;
+        let selected_idx = self
+            .preview_search_matches
+            .iter()
+            .position(|m| m.line >= cur_scroll)
+            .unwrap_or(0);
+        self.preview_search_index = Some(selected_idx);
+        if jump_to_match {
+            self.scroll_preview_to_line(self.preview_search_matches[selected_idx].line);
+        }
+    }
+
+    pub fn preview_search_next(&mut self) -> Option<usize> {
+        if self.preview_search_matches.is_empty() {
+            self.recompute_preview_search_matches(false);
+        }
+        let len = self.preview_search_matches.len();
+        if len == 0 {
+            self.preview_search_index = None;
+            return None;
+        }
+        let next = match self.preview_search_index {
+            Some(idx) => (idx + 1) % len,
+            None => 0,
+        };
+        self.preview_search_index = Some(next);
+        self.scroll_preview_to_line(self.preview_search_matches[next].line);
+        Some(next)
+    }
+
+    pub fn preview_search_prev(&mut self) -> Option<usize> {
+        if self.preview_search_matches.is_empty() {
+            self.recompute_preview_search_matches(false);
+        }
+        let len = self.preview_search_matches.len();
+        if len == 0 {
+            self.preview_search_index = None;
+            return None;
+        }
+        let prev = match self.preview_search_index {
+            Some(0) | None => len - 1,
+            Some(idx) => idx - 1,
+        };
+        self.preview_search_index = Some(prev);
+        self.scroll_preview_to_line(self.preview_search_matches[prev].line);
+        Some(prev)
+    }
+
+    fn active_search_mut(&mut self) -> (&mut String, &mut usize) {
+        match self.search_target {
+            SearchTarget::Roster => (
+                &mut self.roster_search_query,
+                &mut self.roster_search_cursor,
+            ),
+            SearchTarget::Preview => (
+                &mut self.preview_search_query,
+                &mut self.preview_search_cursor,
+            ),
+        }
+    }
+
+    fn on_search_query_changed(&mut self) {
+        match self.search_target {
+            SearchTarget::Roster => {
+                self.reconcile_selection();
+            }
+            SearchTarget::Preview => {
+                self.recompute_preview_search_matches(true);
+            }
+        }
+    }
+
+    fn scroll_preview_to_line(&mut self, line: usize) {
+        let vis_h = self.layout.preview_inner.height.max(1) as usize;
+        let centered = line.saturating_sub(vis_h / 3);
+        let clamped = (centered.min(u16::MAX as usize) as u16).min(self.last_preview_max_scroll);
+        self.preview_scroll = Some(clamped);
+        self.layout.preview_scroll_y = clamped;
+    }
+
     pub fn enter_launch(&mut self) -> bool {
         let mut hosts: Vec<String> = self
             .snapshot
@@ -1268,6 +2413,9 @@ impl AppState {
         }
         self.pending_g_chord = false;
         self.launch_modal = None;
+        self.lifecycle_modal = None;
+        self.handoff_modal = None;
+        self.session_meta_modal = None;
         self.modal_target = None;
         self.mode = InputMode::Browse;
     }
@@ -1498,6 +2646,8 @@ impl AppState {
             self.selected_key = Some(key);
             self.preview_scroll = if self.diff_view.open { Some(0) } else { None };
             self.preview_selection = None;
+            self.preview_search_matches.clear();
+            self.preview_search_index = None;
             self.pending_g_chord = false;
             if self.mode == InputMode::Visual {
                 self.mode = InputMode::Browse;
@@ -1534,7 +2684,12 @@ impl AppState {
     fn reconcile_modal_target(&mut self) {
         if !matches!(
             self.mode,
-            InputMode::Compose | InputMode::QuickAction | InputMode::Rename
+            InputMode::Compose
+                | InputMode::QuickAction
+                | InputMode::Rename
+                | InputMode::Lifecycle
+                | InputMode::Handoff
+                | InputMode::SessionMeta
         ) {
             return;
         }
@@ -1574,6 +2729,126 @@ impl AppState {
 
 pub fn pane_needs_attention(pane: &TrackedPane) -> bool {
     pane.state.is_waiting() || pane.state.is_error() || (pane.state.is_done() && pane.unacked_done)
+}
+
+fn pane_matches_roster_query(pane: &TrackedPane, query: &str, meta: Option<&SessionMeta>) -> bool {
+    let mut meta_haystack = String::new();
+    let push_field = |buf: &mut String, val: &str| {
+        if !val.is_empty() {
+            buf.push_str(val);
+            buf.push('\n');
+        }
+    };
+
+    if let Some(m) = meta {
+        if let Some(group) = m.group.as_deref() {
+            push_field(&mut meta_haystack, group);
+        }
+        if let Some(note) = m.note.as_deref() {
+            push_field(&mut meta_haystack, note);
+        }
+    }
+
+    if let Some(custom) = pane.raw.custom_name.as_deref() {
+        push_field(&mut meta_haystack, custom);
+    }
+    if let Some(meta_title) = pane
+        .raw
+        .metadata_for(&pane.agent)
+        .and_then(|m| m.title.as_deref())
+    {
+        push_field(&mut meta_haystack, meta_title);
+    }
+    push_field(&mut meta_haystack, &pane.raw.pane_title);
+    push_field(&mut meta_haystack, &pane.raw.window_name);
+    push_field(&mut meta_haystack, &pane.raw.pane_current_path);
+    push_field(&mut meta_haystack, &pane.key.host);
+    push_field(&mut meta_haystack, &pane.raw.session_name);
+    push_field(&mut meta_haystack, &pane.key.pane_id);
+    push_field(&mut meta_haystack, pane.agent.as_str());
+    push_field(&mut meta_haystack, pane.state.label());
+    if let Some(detail) = pane.state.detail() {
+        push_field(&mut meta_haystack, detail);
+    }
+
+    let meta_lower = meta_haystack.to_lowercase();
+    let mut scrollback_lower: Option<String> = None;
+
+    for raw_term in query.split_whitespace() {
+        if let Some(scroll_term) = raw_term.strip_prefix('~') {
+            if scroll_term.is_empty() {
+                continue;
+            }
+            let needle = scroll_term.to_lowercase();
+            if meta_lower.contains(&needle) {
+                continue;
+            }
+            let body = scrollback_lower.get_or_insert_with(|| {
+                let mut combined = String::new();
+                if let Some(ansi) = pane.raw.captured_ansi.as_deref() {
+                    combined.push_str(&strip_ansi_escapes::strip_str(ansi));
+                    combined.push('\n');
+                }
+                if let Some(hist) = pane.raw.history_text.as_deref() {
+                    combined.push_str(&strip_ansi_escapes::strip_str(hist));
+                }
+                combined.to_lowercase()
+            });
+            if !body.contains(&needle) {
+                return false;
+            }
+        } else {
+            let needle = raw_term.to_lowercase();
+            if !meta_lower.contains(&needle) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn find_line_search_matches(
+    line_idx: usize,
+    line: &str,
+    needle_lower: &[char],
+) -> Vec<PreviewSearchMatch> {
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut folded: Vec<(char, usize, usize)> = Vec::new();
+    let mut col = 0usize;
+    for ch in line.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let c_start = col;
+        let c_end = if w > 0 { col + w - 1 } else { col };
+        col += w;
+        for lc in ch.to_lowercase() {
+            folded.push((lc, c_start, c_end));
+        }
+    }
+    if folded.len() < needle_lower.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle_lower.len() <= folded.len() {
+        let matched = needle_lower
+            .iter()
+            .enumerate()
+            .all(|(j, &nc)| folded[i + j].0 == nc);
+        if matched {
+            out.push(PreviewSearchMatch {
+                line: line_idx,
+                col_start: folded[i].1,
+                col_end: folded[i + needle_lower.len() - 1].2,
+            });
+            i += needle_lower.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {

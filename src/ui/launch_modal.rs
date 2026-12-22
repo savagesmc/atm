@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
+use crate::github::{issue_to_branch_name, GithubIssue};
 use crate::launch::{
-    branch_to_slug, compute_sibling_worktree_path, sanitize_tmux_session_name, unique_session_name,
-    validate_branch_name, DirGitInfo, DirListing, GitLaunchAction, HostLaunchInfo, InstalledAgent,
-    LaunchRequest, TmuxPlacement,
+    agent_supports_fork, agent_supports_resume, branch_to_slug, compute_sibling_worktree_path,
+    sanitize_tmux_session_name, unique_session_name, validate_branch_name, DirGitInfo, DirListing,
+    GitLaunchAction, HostLaunchInfo, InstalledAgent, LaunchRequest, SessionStartMode,
+    TmuxPlacement,
 };
 
 const BRANCH_PREFIXES: &[&str] = &["feat/", "fix/", "chore/", "refactor/", ""];
@@ -22,6 +24,7 @@ pub enum LaunchStep {
     Agent,
     Directory,
     InspectingDir,
+    SessionMode,
     GitOptions,
     BranchName,
     TmuxTarget,
@@ -127,10 +130,17 @@ pub struct LaunchModalState {
     pub dir_listings: HashMap<String, DirListing>,
     pub dir_listing_inflight: Option<String>,
     pub dir_info: Option<DirGitInfo>,
+    pub session_idx: usize,
+    pub fork_selected_session: bool,
     pub git_options: Vec<GitChoice>,
     pub git_idx: usize,
     pub branch_input: String,
     pub branch_prefix_idx: usize,
+    pub github_issues: Vec<GithubIssue>,
+    pub github_issues_loading: bool,
+    pub github_issues_fetched_for: Option<String>,
+    pub github_issues_generation: u64,
+    pub selected_issue_idx: Option<usize>,
     pub tmux_options: Vec<TmuxChoice>,
     pub tmux_idx: usize,
     pub error: Option<String>,
@@ -153,10 +163,17 @@ impl LaunchModalState {
             dir_listings: HashMap::new(),
             dir_listing_inflight: None,
             dir_info: None,
+            session_idx: 0,
+            fork_selected_session: false,
             git_options: Vec::new(),
             git_idx: 0,
             branch_input: "feat/".to_string(),
             branch_prefix_idx: 0,
+            github_issues: Vec::new(),
+            github_issues_loading: false,
+            github_issues_fetched_for: None,
+            github_issues_generation: 0,
+            selected_issue_idx: None,
             tmux_options: Vec::new(),
             tmux_idx: 0,
             error: None,
@@ -171,6 +188,47 @@ impl LaunchModalState {
         self.host_info
             .as_ref()
             .and_then(|info| info.installed_agents.get(self.agent_idx))
+    }
+
+    pub fn selected_session_mode(&self) -> SessionStartMode {
+        if self.session_idx == 0 {
+            return SessionStartMode::New;
+        }
+        let Some(ses) = self
+            .dir_info
+            .as_ref()
+            .and_then(|d| d.recent_sessions.get(self.session_idx - 1))
+        else {
+            return SessionStartMode::New;
+        };
+        let can_fork = self
+            .selected_agent()
+            .is_some_and(|a| agent_supports_fork(&a.kind));
+        if self.fork_selected_session && can_fork {
+            SessionStartMode::Fork {
+                session_id: ses.session_id.clone(),
+            }
+        } else {
+            SessionStartMode::Resume {
+                session_id: ses.session_id.clone(),
+            }
+        }
+    }
+
+    pub fn has_recent_sessions(&self) -> bool {
+        let supports_resume = self
+            .selected_agent()
+            .is_some_and(|a| agent_supports_resume(&a.kind));
+        supports_resume
+            && self
+                .dir_info
+                .as_ref()
+                .is_some_and(|d| !d.recent_sessions.is_empty())
+    }
+
+    pub fn selected_agent_supports_fork(&self) -> bool {
+        self.selected_agent()
+            .is_some_and(|a| agent_supports_fork(&a.kind))
     }
 
     pub fn selected_git_choice(&self) -> Option<GitChoice> {
@@ -359,6 +417,42 @@ impl LaunchModalState {
         self.dir_listing_inflight.as_deref() == Some(parent_key.as_str())
     }
 
+    /// Returns `(host, repo_dir, generation)` if open GitHub issues should be fetched
+    /// asynchronously for the inspected git repository.
+    pub fn take_needed_github_issues(&mut self) -> Option<(String, String, u64)> {
+        let info = self.dir_info.as_ref()?;
+        if !info.is_git_repo || self.github_issues_loading {
+            return None;
+        }
+        let repo_dir = info
+            .repo_root
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&info.abs_path);
+        if self.github_issues_fetched_for.as_deref() == Some(repo_dir) {
+            return None;
+        }
+        let host = self.selected_host()?.to_string();
+        self.github_issues_loading = true;
+        self.github_issues_fetched_for = Some(repo_dir.to_string());
+        self.github_issues_generation = self.github_issues_generation.wrapping_add(1);
+        Some((host, repo_dir.to_string(), self.github_issues_generation))
+    }
+
+    pub fn apply_github_issues(&mut self, generation: u64, issues: Vec<GithubIssue>) {
+        if generation != self.github_issues_generation {
+            return;
+        }
+        self.github_issues_loading = false;
+        self.github_issues = issues;
+        self.selected_issue_idx = None;
+    }
+
+    pub fn selected_github_issue(&self) -> Option<&GithubIssue> {
+        self.selected_issue_idx
+            .and_then(|idx| self.github_issues.get(idx))
+    }
+
     pub fn preview_worktree_path(&self) -> Option<String> {
         if self.selected_git_choice() != Some(GitChoice::CreateWorktree) {
             return None;
@@ -406,12 +500,34 @@ impl LaunchModalState {
                     self.dir_suggestion_idx = Some(next);
                 }
             }
+            LaunchStep::SessionMode => {
+                let len = self
+                    .dir_info
+                    .as_ref()
+                    .map(|d| d.recent_sessions.len() + 1)
+                    .unwrap_or(1);
+                if len > 0 {
+                    self.session_idx = if self.session_idx == 0 {
+                        len - 1
+                    } else {
+                        self.session_idx - 1
+                    };
+                }
+            }
             LaunchStep::GitOptions if !self.git_options.is_empty() => {
                 self.git_idx = if self.git_idx == 0 {
                     self.git_options.len() - 1
                 } else {
                     self.git_idx - 1
                 };
+            }
+            LaunchStep::BranchName if !self.github_issues.is_empty() => {
+                let len = self.github_issues.len();
+                let next = match self.selected_issue_idx {
+                    None | Some(0) => len - 1,
+                    Some(i) => i.min(len - 1).saturating_sub(1),
+                };
+                self.select_github_issue(next);
             }
             LaunchStep::TmuxTarget if !self.tmux_options.is_empty() => {
                 self.tmux_idx = if self.tmux_idx == 0 {
@@ -447,8 +563,26 @@ impl LaunchModalState {
                     self.dir_suggestion_idx = Some(next);
                 }
             }
+            LaunchStep::SessionMode => {
+                let len = self
+                    .dir_info
+                    .as_ref()
+                    .map(|d| d.recent_sessions.len() + 1)
+                    .unwrap_or(1);
+                if len > 0 {
+                    self.session_idx = (self.session_idx + 1) % len;
+                }
+            }
             LaunchStep::GitOptions if !self.git_options.is_empty() => {
                 self.git_idx = (self.git_idx + 1) % self.git_options.len();
+            }
+            LaunchStep::BranchName if !self.github_issues.is_empty() => {
+                let len = self.github_issues.len();
+                let next = match self.selected_issue_idx {
+                    None => 0,
+                    Some(i) => (i + 1) % len,
+                };
+                self.select_github_issue(next);
             }
             LaunchStep::TmuxTarget if !self.tmux_options.is_empty() => {
                 self.tmux_idx = (self.tmux_idx + 1) % self.tmux_options.len();
@@ -470,11 +604,20 @@ impl LaunchModalState {
             LaunchStep::BranchName => {
                 if !ch.is_whitespace() {
                     self.branch_input.push(ch);
+                    self.selected_issue_idx = None;
                 }
             }
             LaunchStep::Host | LaunchStep::Agent | LaunchStep::GitOptions => match ch {
                 'j' => self.move_down(),
                 'k' => self.move_up(),
+                _ => {}
+            },
+            LaunchStep::SessionMode => match ch {
+                'j' => self.move_down(),
+                'k' => self.move_up(),
+                'f' | 'F' if self.session_idx > 0 && self.selected_agent_supports_fork() => {
+                    self.fork_selected_session = !self.fork_selected_session;
+                }
                 _ => {}
             },
             LaunchStep::TmuxTarget => {
@@ -523,6 +666,7 @@ impl LaunchModalState {
                         self.branch_input.push(ch);
                     }
                 }
+                self.selected_issue_idx = None;
             }
             LaunchStep::TmuxTarget => {
                 if let Some(TmuxChoice::NewSession { session_name }) =
@@ -562,6 +706,11 @@ impl LaunchModalState {
                     self.sync_dir_selection_after_edit();
                 }
             }
+            LaunchStep::SessionMode => {
+                if self.session_idx > 0 && self.selected_agent_supports_fork() {
+                    self.fork_selected_session = !self.fork_selected_session;
+                }
+            }
             LaunchStep::BranchName => {
                 let current_prefix = BRANCH_PREFIXES[self.branch_prefix_idx];
                 let rest = self
@@ -586,6 +735,7 @@ impl LaunchModalState {
             }
             LaunchStep::BranchName => {
                 self.branch_input.pop();
+                self.selected_issue_idx = None;
             }
             LaunchStep::TmuxTarget => {
                 if let Some(TmuxChoice::NewSession { session_name }) =
@@ -611,6 +761,7 @@ impl LaunchModalState {
             }
             LaunchStep::BranchName => {
                 self.branch_input.clear();
+                self.selected_issue_idx = None;
             }
             LaunchStep::TmuxTarget => {
                 if let Some(TmuxChoice::NewSession { session_name }) =
@@ -632,6 +783,7 @@ impl LaunchModalState {
             }
             LaunchStep::BranchName => {
                 delete_last_identifier_segment(&mut self.branch_input);
+                self.selected_issue_idx = None;
             }
             LaunchStep::TmuxTarget => {
                 if let Some(TmuxChoice::NewSession { session_name }) =
@@ -656,9 +808,17 @@ impl LaunchModalState {
             LaunchStep::Directory | LaunchStep::InspectingDir => {
                 self.step = LaunchStep::Agent;
             }
-            LaunchStep::GitOptions => {
+            LaunchStep::SessionMode => {
                 self.step = LaunchStep::Directory;
                 self.sync_dir_selection_after_edit();
+            }
+            LaunchStep::GitOptions => {
+                if self.has_recent_sessions() {
+                    self.step = LaunchStep::SessionMode;
+                } else {
+                    self.step = LaunchStep::Directory;
+                    self.sync_dir_selection_after_edit();
+                }
             }
             LaunchStep::BranchName => {
                 self.step = LaunchStep::GitOptions;
@@ -674,6 +834,8 @@ impl LaunchModalState {
                     } else {
                         LaunchStep::GitOptions
                     };
+                } else if self.has_recent_sessions() {
+                    self.step = LaunchStep::SessionMode;
                 } else {
                     self.step = LaunchStep::Directory;
                     self.sync_dir_selection_after_edit();
@@ -730,6 +892,15 @@ impl LaunchModalState {
                     raw_dir: selected_path,
                     generation: self.generation,
                 }
+            }
+            LaunchStep::SessionMode => {
+                if self.dir_info.as_ref().is_some_and(|d| d.is_git_repo) {
+                    self.step = LaunchStep::GitOptions;
+                } else {
+                    self.prepare_tmux_step();
+                    self.step = LaunchStep::TmuxTarget;
+                }
+                LaunchTransition::Stay
             }
             LaunchStep::GitOptions => match self.selected_git_choice() {
                 Some(GitChoice::CreateWorktree | GitChoice::CreateBranch) => {
@@ -816,8 +987,18 @@ impl LaunchModalState {
             Ok(info) => {
                 let is_git = info.is_git_repo;
                 let protected = info.is_protected_branch;
+                let has_recent = !info.recent_sessions.is_empty()
+                    && self
+                        .selected_agent()
+                        .is_some_and(|a| agent_supports_resume(&a.kind));
                 self.dir_input = info.abs_path.clone();
                 self.dir_info = Some(info);
+                self.session_idx = 0;
+                self.fork_selected_session = false;
+                self.github_issues.clear();
+                self.github_issues_loading = false;
+                self.github_issues_fetched_for = None;
+                self.selected_issue_idx = None;
                 self.error = None;
 
                 if is_git {
@@ -835,10 +1016,16 @@ impl LaunchModalState {
                         ]
                     };
                     self.git_idx = 0;
-                    self.step = LaunchStep::GitOptions;
                 } else {
                     self.git_options = vec![GitChoice::UseAsIs];
                     self.git_idx = 0;
+                }
+
+                if has_recent {
+                    self.step = LaunchStep::SessionMode;
+                } else if is_git {
+                    self.step = LaunchStep::GitOptions;
+                } else {
                     self.prepare_tmux_step();
                     self.step = LaunchStep::TmuxTarget;
                 }
@@ -857,6 +1044,19 @@ impl LaunchModalState {
         }
         self.error = Some(err);
         self.step = LaunchStep::TmuxTarget;
+    }
+
+    fn select_github_issue(&mut self, idx: usize) {
+        if let Some(issue) = self.github_issues.get(idx) {
+            self.selected_issue_idx = Some(idx);
+            self.branch_input = issue_to_branch_name(issue);
+            if let Some(pos) = BRANCH_PREFIXES
+                .iter()
+                .position(|p| !p.is_empty() && self.branch_input.starts_with(p))
+            {
+                self.branch_prefix_idx = pos;
+            }
+        }
     }
 
     fn sync_dir_selection_after_edit(&mut self) {
@@ -952,6 +1152,7 @@ impl LaunchModalState {
             repo_root: dir_info.repo_root.clone(),
             git_action,
             tmux_placement: tmux_choice.to_placement(),
+            session_mode: self.selected_session_mode(),
             initial_size: None,
         })
     }
