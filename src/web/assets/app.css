@@ -836,8 +836,16 @@ code, pre, .terminal-view, .diff-content, .brand-mark, .state-badge, .context-me
 }
 
 .attention-card:hover {
-  transform: translateY(-1px);
   box-shadow: var(--shadow-sm);
+  border-color: var(--wait);
+}
+
+.attention-card.error:hover {
+  border-color: var(--err);
+}
+
+.attention-card.done:hover {
+  border-color: var(--done);
 }
 
 .attention-card.selected {

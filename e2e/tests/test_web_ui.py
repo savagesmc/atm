@@ -516,3 +516,116 @@ def test_web_workspace_read_only_mode_hides_mutations(tmp_path: Path):
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@pytest.mark.web
+def test_web_workspace_preserves_dom_nodes_and_clicks_during_rapid_sse_updates(tmp_path: Path):
+    """Regression test: SSE snapshots arriving mid-click must not flicker, tear down
+    DOM elements, drop clicks, or churn EventSource connections.
+    """
+    proc, base_url, token = _start_atm_serve(tmp_path, read_only=False)
+    snapshot = _sample_snapshot()
+
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+                page = ctx.new_page()
+
+                # Inject an EventSource spy that lets the test push live snapshot frames
+                # on demand and counts how many EventSource instances the app creates.
+                page.add_init_script(
+                    """
+                    window.__esInstances = [];
+                    class SpyEventSource extends EventTarget {
+                      constructor(url) {
+                        super();
+                        this.url = url;
+                        this.readyState = 1;
+                        window.__esInstances.push(this);
+                        setTimeout(() => { if (this.onopen) this.onopen(new Event('open')); }, 0);
+                      }
+                      close() { this.readyState = 2; }
+                    }
+                    window.EventSource = SpyEventSource;
+                    """
+                )
+                _install_mock_api_routes(page, snapshot)
+                page.goto(f"{base_url}/?token={token}", wait_until="networkidle")
+
+                # Push a snapshot frame and verify DOM identity of target, attention, and session cards
+                # stays identical across repeated SSE updates.
+                page.evaluate(
+                    """(snap) => {
+                      window.__targetNode = document.querySelector('#target-list .target-card[data-target="build-box"]');
+                      window.__attnNode = document.querySelector('#attention-list .attention-card[data-key="build-box:%9"]');
+                      window.__sessNode = document.querySelector('#session-list .session-item[data-key="local:%2"]');
+                      const es = window.__esInstances[0];
+                      for (let i = 0; i < 5; i++) {
+                        es.dispatchEvent(new MessageEvent('snapshot', { data: JSON.stringify(snap) }));
+                      }
+                    }""",
+                    snapshot,
+                )
+                preserved = page.evaluate(
+                    """() => ({
+                      target: window.__targetNode === document.querySelector('#target-list .target-card[data-target="build-box"]'),
+                      attn: window.__attnNode === document.querySelector('#attention-list .attention-card[data-key="build-box:%9"]'),
+                      sess: window.__sessNode === document.querySelector('#session-list .session-item[data-key="local:%2"]'),
+                    })"""
+                )
+                assert preserved == {"target": True, "attn": True, "sess": True}, (
+                    f"DOM nodes were replaced on SSE update: {preserved}"
+                )
+
+                # Simulate mousedown -> SSE snapshot arrives -> mouseup on a session card.
+                # The click must succeed on the very first attempt!
+                sess = page.locator('#session-list .session-item[data-key="local:%2"]')
+                box = sess.bounding_box()
+                assert box is not None
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+                page.mouse.down()
+                page.evaluate(
+                    """(snap) => {
+                      window.__esInstances[0].dispatchEvent(
+                        new MessageEvent('snapshot', { data: JSON.stringify(snap) })
+                      );
+                    }""",
+                    snapshot,
+                )
+                page.mouse.up()
+                assert "Cargo clippy sweep" in page.locator("#active-title").inner_text()
+
+                # Simulate mousedown -> SSE snapshot arrives -> mouseup on a target card.
+                tgt = page.locator('#target-list .target-card[data-target="build-box"]')
+                tbox = tgt.bounding_box()
+                assert tbox is not None
+                page.mouse.move(tbox["x"] + tbox["width"] / 2, tbox["y"] + tbox["height"] / 2)
+                page.mouse.down()
+                page.evaluate(
+                    """(snap) => {
+                      window.__esInstances[0].dispatchEvent(
+                        new MessageEvent('snapshot', { data: JSON.stringify(snap) })
+                      );
+                    }""",
+                    snapshot,
+                )
+                page.mouse.up()
+                assert "Docker DNS fix" in page.locator("#active-title").inner_text()
+
+                # Clicking across sessions, targets, and pin/unpin must NEVER recreate EventSource.
+                page.locator("#pin-btn").click()
+                page.locator('#attention-list .attention-card[data-key="local:%1"]').click()
+                page.locator("#unpin-btn").click()
+                es_count = page.evaluate("window.__esInstances.length")
+                assert es_count == 1, f"expected 1 persistent EventSource, got {es_count}"
+                ctx.close()
+            finally:
+                browser.close()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
