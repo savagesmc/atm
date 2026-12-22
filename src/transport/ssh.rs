@@ -12,7 +12,8 @@ use tokio::process::Command;
 
 use crate::model::HostProbeResult;
 use crate::transport::probe_script::{
-    build_probe_script, generate_sentinel, parse_probe_output, shell_quote, ProbeOptions,
+    build_probe_script, generate_sentinel, parse_probe_output, remote_path_export_line,
+    shell_quote, ProbeOptions, REMOTE_PATH_FALLBACK_DIRS,
 };
 use crate::transport::{validate_upload_path, HostTransport};
 
@@ -167,8 +168,21 @@ impl SshTransport {
         parts.join(" ")
     }
 
+    /// Wraps [`Self::build_tmux_remote_command`] in a POSIX `sh -c` invocation
+    /// that appends standard fallback bin directories (Homebrew, MacPorts, Nix,
+    /// `~/.local/bin`) to `PATH` before `exec`ing `tmux`, preserving stdin and
+    /// protecting against non-POSIX remote login shells.
+    pub fn build_tmux_remote_shell_command(&self, args: &[&str]) -> String {
+        let inner = format!(
+            "PATH=\"${{PATH:-}}:{REMOTE_PATH_FALLBACK_DIRS}:${{HOME:-}}/.local/bin\" exec {}",
+            self.build_tmux_remote_command(args)
+        );
+        format!("sh -c {}", shell_quote(&inner))
+    }
+
     pub async fn exec_remote_shell(&self, script: &str) -> Result<String> {
-        self.run_ssh_command(&["sh", "-s"], Some(script.as_bytes()), SSH_EXEC_TIMEOUT)
+        let wrapped = format!("{}{script}", remote_path_export_line());
+        self.run_ssh_command(&["sh", "-s"], Some(wrapped.as_bytes()), SSH_EXEC_TIMEOUT)
             .await
     }
 
@@ -326,7 +340,7 @@ impl HostTransport for SshTransport {
     }
 
     async fn exec_tmux(&self, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String> {
-        let remote_cmd = self.build_tmux_remote_command(args);
+        let remote_cmd = self.build_tmux_remote_shell_command(args);
         self.run_ssh_command(&[&remote_cmd], stdin_data, SSH_EXEC_TIMEOUT)
             .await
     }
@@ -585,5 +599,72 @@ mod tests {
         fs::write(&file, b"not a dir").expect("write file");
         let file_err = ensure_control_dir(&file).expect_err("must reject regular file");
         assert!(file_err.to_string().contains("not a directory"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_tmux_remote_shell_command_adds_fallback_path_and_preserves_stdin_and_quoting() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command as StdCommand, Stdio as StdStdio};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let local_bin = temp.path().join(".local/bin");
+        fs::create_dir_all(&local_bin).expect("mkdir .local/bin");
+        let fake_tmux = local_bin.join("atm-fake-tmux-bin");
+        fs::write(
+            &fake_tmux,
+            "#!/bin/sh\nprintf 'PATH=%s\\n' \"$PATH\"\nfor a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\nprintf 'STDIN='\ncat\n",
+        )
+        .expect("write fake tmux");
+        fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).expect("chmod tmux");
+
+        let transport = SshTransport::with_control_dir(
+            "remote-mac",
+            "remote-mac",
+            Some("atm-fake-tmux-bin".to_string()),
+            None,
+            temp.path().join("ctrl"),
+        );
+
+        let cmd = transport.build_tmux_remote_shell_command(&[
+            "load-buffer",
+            "-b",
+            "atm",
+            "hello 'world' $(echo INJECTED) `id` $HOME",
+            "-",
+        ]);
+        assert!(cmd.contains("/opt/homebrew/bin"));
+        assert!(cmd.contains("/usr/local/bin"));
+
+        // Simulate macOS non-interactive sshd with minimal PATH=/usr/bin:/bin.
+        let mut child = StdCommand::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .stdin(StdStdio::piped())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(b"raw prompt body")
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("wait sh");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8");
+        assert!(stdout.contains("PATH=/usr/bin:/bin:/opt/homebrew/bin:"));
+        assert!(stdout.contains("ARG=load-buffer\n"));
+        assert!(stdout.contains("ARG=hello 'world' $(echo INJECTED) `id` $HOME\n"));
+        assert!(!stdout.contains("INJECTED\n"));
+        assert!(stdout.ends_with("STDIN=raw prompt body"));
     }
 }

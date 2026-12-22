@@ -13,6 +13,20 @@ use crate::model::{AgentMetadata, HostProbeResult, RawPane, TmuxVersion, Unmanag
 
 static SENTINEL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Standard package-manager and user binary directories appended to `PATH` when
+/// running non-interactive remote shells (for example macOS `sshd`, which
+/// defaults to `/usr/bin:/bin:/usr/sbin:/sbin` and omits Homebrew).
+pub const REMOTE_PATH_FALLBACK_DIRS: &str =
+    "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/opt/local/bin:/nix/var/nix/profiles/default/bin";
+
+/// POSIX shell snippet that appends [`REMOTE_PATH_FALLBACK_DIRS`] and
+/// `$HOME/.local/bin` to `PATH` without overriding existing entries.
+pub fn remote_path_export_line() -> String {
+    format!(
+        "PATH=\"${{PATH:-}}:{REMOTE_PATH_FALLBACK_DIRS}:${{HOME:-}}/.local/bin\"\nexport PATH\n"
+    )
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProbeOptions<'a> {
     pub tmux_bin: Option<&'a str>,
@@ -137,8 +151,10 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
     let quoted_meta_py = shell_quote(&assembled_metadata_python());
     let quoted_history_py = shell_quote(&assembled_history_python());
 
+    let path_export = remote_path_export_line();
+
     format!(
-        r##"S={quoted_sentinel}
+        r##"{path_export}S={quoted_sentinel}
 run_tmux() {{
   {quoted_bin}{socket_clause} "$@"
 }}
