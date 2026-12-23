@@ -313,8 +313,9 @@ fn probe_script_uses_deep_scrollback_only_for_selected_pane() {
     assert!(script_2000.contains("KNOWN_PANES=' %1 %7 '"));
     assert!(script_2000.contains("DEEP_PANE_ID='%7'"));
     assert!(script_2000.contains("DEEP_START='-2000'"));
-    assert!(script_2000
-        .contains("if [ -n \"$DEEP_PANE_ID\" ] && [ \"$PANE_ID\" = \"$DEEP_PANE_ID\" ]; then"));
+    assert!(script_2000.contains(
+        "if [ -n \"$ALL_DEEP_PANES\" ] && case \"$ALL_DEEP_PANES\" in *\" $PANE_ID \"*) true ;; *) false ;; esac; then"
+    ));
     assert!(script_2000.contains("capture-pane -e -p -J -t \"$PANE_ID\" -S \"$DEEP_START\""));
     assert!(script_2000.contains("capture-pane -e -p -J -t \"$PANE_ID\" -S -120"));
 
@@ -617,9 +618,9 @@ fn probe_script_collects_readonly_claude_and_hermes_agent_metadata() {
     fs::create_dir_all(&claude_sessions).expect("mkdir claude sessions");
     fs::create_dir_all(&claude_proj).expect("mkdir claude proj");
     fs::write(
-        claude_sessions.join("4200.json"),
+        claude_sessions.join("942001.json"),
         format!(
-            "{{\"pid\":4200,\"sessionId\":\"ses-exact\",\"cwd\":\"{claude_repo}\",\"tmux\":\"work:@0.%2\",\"status\":\"idle\",\"name\":\"Auth refactor\",\"updatedAt\":9000}}"
+            "{{\"pid\":942001,\"sessionId\":\"ses-exact\",\"cwd\":\"{claude_repo}\",\"tmux\":\"work:@0.%2\",\"status\":\"idle\",\"name\":\"Auth refactor\",\"updatedAt\":9000}}"
         ),
     )
     .expect("write session json");
@@ -686,10 +687,10 @@ con.close()
     fs::create_dir_all(&fake_bin).expect("mkdir bin");
     let fake_tmux = fake_bin.join("tmux");
     let claude_row = format!(
-        "work\t1\t0\tclaude\t0\t%2\t0\t4200\t2.1.352\t✳ Auth refactor\t{claude_repo}\t\t\t\t\t\t\t\t\t\t\t1"
+        "work\t1\t0\tclaude\t0\t%2\t0\t942001\t2.1.352\t✳ Auth refactor\t{claude_repo}\t\t\t\t\t\t\t\t\t\t\t1"
     );
     let hermes_row = format!(
-        "work\t1\t1\thermes\t0\t%3\t0\t4300\thermes\tHermes\t{hermes_repo}\t\t\t\t\t\t\t\t\t\t\t0"
+        "work\t1\t1\thermes\t0\t%3\t0\t943001\thermes\tHermes\t{hermes_repo}\t\t\t\t\t\t\t\t\t\t\t0"
     );
     fs::write(
         &fake_tmux,
@@ -838,6 +839,27 @@ con.close()
     )
     .expect("write pi jsonl");
 
+    // 4. Codex rollout JSONL under ~/.codex/sessions/2026/12/23/
+    let codex_dir = fake_home.join(".codex/sessions/2026/12/23");
+    fs::create_dir_all(&codex_dir).expect("mkdir codex sessions");
+    fs::write(
+        codex_dir.join("rollout-2026-12-23T09-00-00-cdx-1.jsonl"),
+        format!(
+            concat!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"cdx-1\",\"cwd\":\"{}\"}}}}\n",
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"<environment_context>hidden</environment_context>\"}}]}}}}\n",
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Analyze stock tickers\"}}}}\n",
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Analyze stock tickers\"}}]}}}}\n",
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{{\\\"cmd\\\":\\\"python3 backtest.py\\\"}}\"}}}}\n",
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"exec_command_begin\",\"command\":[\"bash\",\"-lc\",\"python3 backtest.py\"]}}}}\n",
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"Backtest finished with Sharpe 1.8.\"}}}}\n",
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Backtest finished with Sharpe 1.8.\"}}]}}}}\n"
+            ),
+            repo_dir
+        ),
+    )
+    .expect("write codex jsonl");
+
     let run_case = |pane_id: &str, cmd: &str, alt: &str| {
         let fake_bin = temp.path().join(format!("bin_{cmd}_{alt}"));
         fs::create_dir_all(&fake_bin).expect("mkdir bin");
@@ -928,6 +950,47 @@ con.close()
     assert!(
         pi_hist.contains("Parser refactored cleanly."),
         "got: {pi_hist}"
+    );
+
+    // Codex alt=1 -> history extracted from ~/.codex/sessions/ with deduplication & harness filtering
+    let cdx_res = run_case("%5", "codex", "1");
+    assert!(cdx_res.panes[0].pane_alternate_on);
+    assert!(cdx_res.panes[0]
+        .captured_ansi
+        .as_deref()
+        .unwrap_or("")
+        .contains("-S 0"));
+    let cdx_hist = cdx_res.panes[0]
+        .history_text
+        .as_deref()
+        .expect("codex history");
+    assert!(
+        cdx_hist.contains("❯ Analyze stock tickers"),
+        "got: {cdx_hist}"
+    );
+    assert_eq!(
+        cdx_hist.matches("Analyze stock tickers").count(),
+        1,
+        "user prompt should not duplicate across event_msg + response_item: {cdx_hist}"
+    );
+    assert!(
+        !cdx_hist.contains("<environment_context>"),
+        "harness context should be filtered out: {cdx_hist}"
+    );
+    assert!(
+        cdx_hist.contains("● exec_command(python3 backtest.py)"),
+        "got: {cdx_hist}"
+    );
+    assert!(
+        cdx_hist.contains("Backtest finished with Sharpe 1.8."),
+        "got: {cdx_hist}"
+    );
+    assert_eq!(
+        cdx_hist
+            .matches("Backtest finished with Sharpe 1.8.")
+            .count(),
+        1,
+        "assistant reply should not duplicate across event_msg + response_item: {cdx_hist}"
     );
 
     // Normal screen (alt=0) does NOT emit synthetic HISTORY (uses tmux native -S -2000 scrollback).

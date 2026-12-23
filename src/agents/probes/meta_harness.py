@@ -59,6 +59,8 @@ def parse_inputs():
             args = p[4]
         else:
             args = s.split(None, 2)[2]
+        if "__ATM_PROBE__" in args or "__ATM_BOUNDARY_" in args:
+            continue
         by_pid[pid] = args
         children.setdefault(ppid, []).append((pid, args))
 

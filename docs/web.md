@@ -52,7 +52,7 @@ Then open the tokenized URL printed by `atm serve` (`http://127.0.0.1:7878/?toke
 
 - **Priority Channel (`Needs attention`)**: Always-visible queue of sessions waiting for approval, reporting errors, or awaiting review.
 - **Target & Session Navigation**: Switch between `All targets` and individual hosts with live connection health, recency, and agent counts, or search across targets and output with `/`.
-- **Live ANSI Terminal & Split Pinning**: Renders live `tmux capture-pane` output with theme-aware ANSI colors, line wrapping (`w`), and side-by-side pinned split preview (`p`).
+- **Live ANSI Terminal & Split Pinning**: Renders live `tmux capture-pane` output with theme-aware ANSI color adaptation (`Colors: Adapt` / `Theme` / `Raw` via `c`, defaulting to `preview_colors` from `config.toml`), line wrapping (`w`), and side-by-side pinned split preview (`p`).
 - **Inline Actions & Prompt Composer**: Approve or navigate interactive prompts (`a`), send prompts with clipboard paste or drag-and-drop images (`i`), rename sessions (`,`), and launch new local or remote sessions with git worktrees (`N`).
 - **Git Diff Review**: Inspect Unified and Side-by-Side diffs (`D` / `S`) with a clickable changed-files sidebar and `Working Tree` / `Branch vs Base` scope toggle.
 - **Themes & Responsive Layout**: Defaults to **Workspace Light** and supports all 7 dark/terminal themes (`t`), persisted in `localStorage`. Collapses target and session rails into a slide-over drawer on mobile viewports.

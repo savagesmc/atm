@@ -73,14 +73,22 @@ impl ProbeCaptureCache {
         out
     }
 
-    fn history_checksum_for(&self, pane_id: Option<&str>) -> &str {
-        let Some(id) = pane_id else {
-            return "";
-        };
-        match self.histories.get(id) {
-            Some(blob) if is_safe_checksum(&blob.checksum) => blob.checksum.as_str(),
-            _ => "",
+    fn history_checksums_arg(&self, deep_ids: &[&str]) -> String {
+        let mut out = String::new();
+        for id in deep_ids {
+            if let Some(blob) = self.histories.get(*id) {
+                if is_safe_pane_id(id) && is_safe_checksum(&blob.checksum) {
+                    if out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(id);
+                    out.push('=');
+                    out.push_str(&blob.checksum);
+                    out.push(' ');
+                }
+            }
         }
+        out
     }
 
     fn prune(&mut self, live_pane_ids: &HashSet<&str>) {
@@ -219,8 +227,8 @@ pub fn build_probe_script_with_cache(
     let prev_cap_cks = cache
         .map(|c| c.capture_checksums_arg(&all_deep))
         .unwrap_or_default();
-    let prev_hist_ck = cache
-        .map(|c| c.history_checksum_for(deep_pane).to_string())
+    let prev_hist_cks = cache
+        .map(|c| c.history_checksums_arg(&all_deep))
         .unwrap_or_default();
 
     let quoted_sentinel = shell_quote(sentinel);
@@ -229,7 +237,7 @@ pub fn build_probe_script_with_cache(
     let quoted_extra_deep = shell_quote(&extra_deep_joined);
     let quoted_deep_start = shell_quote(&deep_start_arg);
     let quoted_prev_cap_cks = shell_quote(&prev_cap_cks);
-    let quoted_prev_hist_ck = shell_quote(&prev_hist_ck);
+    let quoted_prev_hist_cks = shell_quote(&prev_hist_cks);
     let quoted_meta_py = shell_quote(&assembled_metadata_python());
     let quoted_history_py = shell_quote(&assembled_history_python());
 
@@ -243,7 +251,7 @@ if [ "$CACHE_ENABLED" -eq 1 ] && command -v cksum >/dev/null 2>&1; then
   HAS_CKSUM=1
 fi
 PREV_CAP_CKS={quoted_prev_cap_cks}
-PREV_HIST_CK={quoted_prev_hist_ck}
+PREV_HIST_CKS={quoted_prev_hist_cks}
 run_tmux() {{
   {quoted_bin}{socket_clause} "$@"
 }}
@@ -332,15 +340,26 @@ if [ -n "$PANES_OUT" ]; then
       }}
     }}
   ')
-  DEEP_ALT_ROW=""
+  DEEP_ALT_ROWS=""
+  ALL_DEEP_PANES=""
   if [ -n "$DEEP_PANE_ID" ]; then
-    DEEP_ALT_ROW=$(printf '%s\n' "$PANES_OUT" | awk -F '\t' -v target="$DEEP_PANE_ID" '$6 == target && $22 == "1" {{ print; exit }}')
+    ALL_DEEP_PANES=" $DEEP_PANE_ID "
+  fi
+  if [ -n "$EXTRA_DEEP_PANES" ]; then
+    ALL_DEEP_PANES="${{ALL_DEEP_PANES:- }}${{EXTRA_DEEP_PANES# }}"
+  fi
+  if [ -n "$ALL_DEEP_PANES" ]; then
+    DEEP_ALT_ROWS=$(printf '%s\n' "$PANES_OUT" | awk -F '\t' -v deep="$ALL_DEEP_PANES" 'index(deep, " " $6 " ") > 0 && $22 == "1" {{ print }}')
+  fi
+  DEEP_ALT_IDS=""
+  if [ -n "$DEEP_ALT_ROWS" ]; then
+    DEEP_ALT_IDS=" $(printf '%s\n' "$DEEP_ALT_ROWS" | awk -F '\t' '{{ printf "%s ", $6 }}')"
   fi
   printf '%s\n' "$PANE_IDS" | while IFS= read -r PANE_ID; do
     [ -n "$PANE_ID" ] || continue
-    if [ -n "$DEEP_PANE_ID" ] && [ "$PANE_ID" = "$DEEP_PANE_ID" ]; then
+    if [ -n "$ALL_DEEP_PANES" ] && case "$ALL_DEEP_PANES" in *" $PANE_ID "*) true ;; *) false ;; esac; then
       if [ "$HAS_CKSUM" -eq 1 ]; then
-        if [ -n "$DEEP_ALT_ROW" ]; then
+        if [ -n "$DEEP_ALT_IDS" ] && case "$DEEP_ALT_IDS" in *" $PANE_ID "*) true ;; *) false ;; esac; then
           _cap=$(run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null; printf x)
         else
           _cap=$(run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null; printf x)
@@ -350,21 +369,11 @@ if [ -n "$PANES_OUT" ]; then
         emit_cached_section CAPTURE "$PANE_ID" "$_prev" "$_cap"
       else
         printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
-        if [ -n "$DEEP_ALT_ROW" ]; then
+        if [ -n "$DEEP_ALT_IDS" ] && case "$DEEP_ALT_IDS" in *" $PANE_ID "*) true ;; *) false ;; esac; then
           run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null || true
         else
           run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
         fi
-      fi
-    elif [ -n "$EXTRA_DEEP_PANES" ] && case "$EXTRA_DEEP_PANES" in *" $PANE_ID "*) true ;; *) false ;; esac; then
-      if [ "$HAS_CKSUM" -eq 1 ]; then
-        _cap=$(run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null; printf x)
-        _cap=${{_cap%x}}
-        _prev=$(lookup_prev_ck "$PREV_CAP_CKS" "$PANE_ID")
-        emit_cached_section CAPTURE "$PANE_ID" "$_prev" "$_cap"
-      else
-        printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
-        run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
       fi
     else
       printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
@@ -376,15 +385,21 @@ if [ -n "$PANES_OUT" ]; then
     printf '%s AGENT_META\n' "$S"
     (printf '%s\n---ATM_META_SPLIT---\n%s\n' "$PANES_OUT" "$PS_OUT") | python3 -c {quoted_meta_py} "$HOME" "${{XDG_DATA_HOME:-}}" 2>/dev/null || true
   fi
-  if [ -n "$DEEP_ALT_ROW" ] && command -v python3 >/dev/null 2>&1; then
-    if [ "$HAS_CKSUM" -eq 1 ]; then
-      _hist=$(printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null; printf x)
-      _hist=${{_hist%x}}
-      emit_cached_section HISTORY "$DEEP_PANE_ID" "$PREV_HIST_CK" "$_hist"
-    else
-      printf '%s HISTORY %s\n' "$S" "$DEEP_PANE_ID"
-      printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
-    fi
+  if [ -n "$DEEP_ALT_ROWS" ] && command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "$DEEP_ALT_ROWS" | while IFS= read -r ALT_ROW; do
+      [ -n "$ALT_ROW" ] || continue
+      ALT_PANE_ID=$(printf '%s\n' "$ALT_ROW" | awk -F '\t' '{{ print $6 }}')
+      [ -n "$ALT_PANE_ID" ] || continue
+      if [ "$HAS_CKSUM" -eq 1 ]; then
+        _hist=$(printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null; printf x)
+        _hist=${{_hist%x}}
+        _prev_hist=$(lookup_prev_ck "$PREV_HIST_CKS" "$ALT_PANE_ID")
+        emit_cached_section HISTORY "$ALT_PANE_ID" "$_prev_hist" "$_hist"
+      else
+        printf '%s HISTORY %s\n' "$S" "$ALT_PANE_ID"
+        printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
+      fi
+    done
   fi
 fi
 printf '%s END\n' "$S"
@@ -457,6 +472,8 @@ try:
             args = p[4]
         else:
             args = s.split(None, 2)[2]
+        if "__ATM_PROBE__" in args or "__ATM_BOUNDARY_" in args:
+            continue
         by_pid[pid] = args
         children.setdefault(ppid, []).append((pid, args))
     desc = []
@@ -471,18 +488,21 @@ try:
                 q.append(cp)
     all_cmds = [cmd, by_pid.get(pane_pid, "")] + desc
     joined = " ".join(all_cmds).lower()
+    hook_agent = (cols[17] if len(cols) > 17 else "").strip().lower()
     agent = None
-    if "opencode" in joined:
+    if "opencode" in joined or hook_agent == "opencode":
         agent = "opencode"
-    elif re.search(r"(^|[\s/])pi(\s|$)|pi-coding-agent", joined):
+    elif re.search(r"(^|[\s/])pi(\s|$)|pi-coding-agent", joined) or hook_agent == "pi":
         agent = "pi"
-    elif "claude" in joined or ("✳" in title) or re.fullmatch(r"\d+\.\d+\.\d+", cmd):
+    elif re.search(r"(^|[\s/])codex(?:[-_][a-z0-9._-]+)?(?:\.js)?(\s|$)|@openai/codex", joined) or hook_agent == "codex":
+        agent = "codex"
+    elif "claude" in joined or hook_agent == "claude" or ("✳" in title) or re.fullmatch(r"\d+\.\d+\.\d+", cmd):
         agent = "claude"
     if not agent or not cwd:
         sys.exit(0)
     ses_id = None
     for c in all_cmds:
-        m = re.search(r"(?:--session|-s)\s+([A-Za-z0-9._-]+)", c)
+        m = re.search(r"(?:--session|-s|--resume)\s+([A-Za-z0-9._-]+)", c)
         if m:
             ses_id = m.group(1)
             break

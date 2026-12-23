@@ -2,6 +2,12 @@
   "use strict";
 
   const DEFAULT_WEB_THEME = "workspace-light";
+  const PREVIEW_COLOR_MODES = ["adapt", "theme", "passthrough"];
+  const PREVIEW_COLOR_LABELS = {
+    adapt: "Adapt",
+    theme: "Theme",
+    passthrough: "Raw",
+  };
   const THEME_LABELS = {
     "workspace-light": "Workspace Light",
     "terminal": "Terminal",
@@ -19,17 +25,22 @@
     document.documentElement.setAttribute("data-theme", initialStoredTheme);
   }
 
+  const CLIENT_ID = `web-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+
   const state = {
     snapshot: { hosts: [], panes: [], worktree_conflicts: [], pr_statuses: [] },
     config: {
       themes: [DEFAULT_WEB_THEME],
       read_only: false,
       default_theme: DEFAULT_WEB_THEME,
+      preview_colors: "adapt",
       version: "",
     },
+    previewColors: "adapt",
     selectedTarget: "all",
     selectedKey: null,
     pinnedKey: null,
+    lastSyncedWatchSig: "",
     filter: "all",
     search: "",
     searchTarget: "all",
@@ -160,117 +171,606 @@
     return document.documentElement.getAttribute("data-theme") === DEFAULT_WEB_THEME;
   }
 
-  // Theme-aware ANSI-to-HTML pipeline supporting 16-color, 256-color, truecolor, and SGR attributes.
-  const ANSI_16_DARK = [
-    "#1e222a", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#dcdfe4",
-    "#5c6370", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#ffffff",
+  // Theme-aware two-pass ANSI-to-HTML pipeline supporting 16-color, 256-color,
+  // truecolor (semicolon & colon ITU T.416), SGR attributes, and dominant canvas
+  // background adaptation matching the TUI's preview_colors modes.
+  const ANSI_16_DARK_RGB = [
+    [30, 34, 42], [224, 108, 117], [152, 195, 121], [229, 192, 123],
+    [97, 175, 239], [198, 120, 221], [86, 182, 194], [220, 223, 228],
+    [92, 99, 112], [247, 118, 142], [158, 206, 106], [224, 175, 104],
+    [122, 162, 247], [187, 154, 247], [125, 207, 255], [255, 255, 255],
   ];
-  const ANSI_16_LIGHT = [
-    "#232620", "#b83232", "#266e2c", "#985e08", "#1d5fa7", "#7e3c98", "#176f7c", "#595e55",
-    "#6d7268", "#cc3333", "#2d7a31", "#a86408", "#2563eb", "#8b3fb0", "#0e7490", "#1c1e1a",
+  const ANSI_16_LIGHT_RGB = [
+    [35, 38, 32], [184, 50, 50], [38, 110, 44], [152, 94, 8],
+    [29, 95, 167], [126, 60, 152], [23, 111, 124], [89, 94, 85],
+    [109, 114, 104], [204, 51, 51], [45, 122, 49], [168, 100, 8],
+    [37, 99, 235], [139, 63, 176], [14, 116, 144], [28, 30, 26],
   ];
 
-  function adaptRgbForLight(r, g, b) {
-    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-    if (lum <= 0.68) return `rgb(${r},${g},${b})`;
-    const scale = 0.52 / lum;
-    return `rgb(${Math.round(r * scale)},${Math.round(g * scale)},${Math.round(b * scale)})`;
+  function rgbCss(r, g, b) {
+    return `rgb(${r},${g},${b})`;
   }
 
-  function ansi256ToCss(n, lightMode, isFg) {
-    const pal = lightMode ? ANSI_16_LIGHT : ANSI_16_DARK;
-    if (n < 16) return pal[n] || pal[7];
-    if (n >= 232) {
-      const v = 8 + (n - 232) * 10;
-      return lightMode && isFg ? adaptRgbForLight(v, v, v) : `rgb(${v},${v},${v})`;
+  function rgbLuma(r, g, b) {
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  }
+
+  function clampByte(n) {
+    return Math.max(0, Math.min(255, Math.round(n)));
+  }
+
+  function ansi256ToRgb(n, useLightAnsi16) {
+    const idx = Math.max(0, Math.min(255, n | 0));
+    if (idx < 16) {
+      return (useLightAnsi16 ? ANSI_16_LIGHT_RGB : ANSI_16_DARK_RGB)[idx];
     }
-    const idx = n - 16;
+    if (idx >= 232) {
+      const v = 8 + (idx - 232) * 10;
+      return [v, v, v];
+    }
+    const offset = idx - 16;
     const steps = [0, 95, 135, 175, 215, 255];
-    const r = steps[Math.floor(idx / 36)];
-    const g = steps[Math.floor((idx % 36) / 6)];
-    const b = steps[idx % 6];
-    return lightMode && isFg ? adaptRgbForLight(r, g, b) : `rgb(${r},${g},${b})`;
+    return [
+      steps[Math.floor(offset / 36)],
+      steps[Math.floor((offset % 36) / 6)],
+      steps[offset % 6],
+    ];
   }
 
-  function stripAnsi(raw) {
-    if (!raw) return "";
-    return raw
-      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  function colorToRgb(color, useLightAnsi16) {
+    if (!color) return null;
+    if (color.kind === "rgb") return [color.r, color.g, color.b];
+    if (color.kind === "ansi16") {
+      return (useLightAnsi16 ? ANSI_16_LIGHT_RGB : ANSI_16_DARK_RGB)[color.idx] || ANSI_16_DARK_RGB[7];
+    }
+    return ansi256ToRgb(color.idx, useLightAnsi16);
   }
 
-  function ansiToHtml(raw) {
-    if (!raw) return '<span class="muted">(waiting for session output...)</span>';
-    const lightMode = isLightThemeActive();
-    const pal = lightMode ? ANSI_16_LIGHT : ANSI_16_DARK;
+  function colorKey(color) {
+    if (!color) return "";
+    if (color.kind === "rgb") return `rgb:${color.r},${color.g},${color.b}`;
+    return `${color.kind}:${color.idx}`;
+  }
+
+  function colorsClose(a, b) {
+    if (!a || !b) return false;
+    if (a.kind === b.kind) {
+      if (a.kind === "rgb") {
+        return (
+          Math.abs(a.r - b.r) <= 8 &&
+          Math.abs(a.g - b.g) <= 8 &&
+          Math.abs(a.b - b.b) <= 8
+        );
+      }
+      return a.idx === b.idx;
+    }
+    return false;
+  }
+
+  function isDeepTealDarkColor(color) {
+    if (!color || color.kind !== "rgb") return false;
+    const { r, g, b } = color;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    return max <= 78 && b >= g && b > r && max - min <= 64;
+  }
+
+  function isNeutralCanvasColor(color) {
+    if (!color) return false;
+    if (color.kind === "ansi16") {
+      return color.idx === 0 || color.idx === 7 || color.idx === 8 || color.idx === 15;
+    }
+    if (color.kind === "ansi256") {
+      const n = color.idx;
+      return (
+        n === 0 || n === 7 || n === 8 || n === 15 || n === 16 ||
+        (n >= 232 && n <= 241) || (n >= 252 && n <= 255)
+      );
+    }
+    const { r, g, b } = color;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const chroma = max - min;
+    if (chroma <= 32 && max <= 80) return true;
+    if (min >= 205 && chroma <= 32) return true;
+    // Deep blue/teal dark themes (e.g. Solarized Dark, Night Owl); excludes green/red diffs.
+    return max <= 60 && b >= g && b > r && chroma <= 56;
+  }
+
+  function isNeutralDarkSurfaceColor(color, allowTealSurface) {
+    if (!color) return false;
+    if (color.kind === "ansi16") return color.idx === 0 || color.idx === 8;
+    if (color.kind === "ansi256") {
+      const n = color.idx;
+      return n === 0 || n === 8 || n === 16 || (n >= 232 && n <= 242);
+    }
+    const { r, g, b } = color;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    if (max - min <= 32 && max <= 92) return true;
+    return Boolean(allowTealSurface) && isDeepTealDarkColor(color);
+  }
+
+  function isNeutralLightSurfaceColor(color) {
+    if (!color) return false;
+    if (color.kind === "ansi16") return color.idx === 7 || color.idx === 15;
+    if (color.kind === "ansi256") {
+      const n = color.idx;
+      return n === 7 || n === 15 || (n >= 248 && n <= 255);
+    }
+    const { r, g, b } = color;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    return min >= 185 && max - min <= 32;
+  }
+
+  function isDarkColor(color) {
+    const rgb = colorToRgb(color, false);
+    return rgb ? rgbLuma(rgb[0], rgb[1], rgb[2]) < 0.5 : false;
+  }
+
+  function adaptRgbForLight(r, g, b, fromDarkSource) {
+    const lum = rgbLuma(r, g, b);
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const chroma = max - min;
+
+    if (chroma <= 24) {
+      if (fromDarkSource) {
+        const target = Math.max(0.13, Math.min(0.68, 0.82 - lum * 0.70));
+        const v = clampByte(target * 255);
+        return rgbCss(v, v, v);
+      }
+      if (lum <= 0.56) return rgbCss(r, g, b);
+      if (lum >= 0.80) {
+        const target = Math.max(0.13, Math.min(0.32, 0.98 - lum * 0.85));
+        const v = clampByte(target * 255);
+        return rgbCss(v, v, v);
+      }
+      const scale = 0.48 / lum;
+      return rgbCss(clampByte(r * scale), clampByte(g * scale), clampByte(b * scale));
+    }
+
+    if (lum <= 0.50) return rgbCss(r, g, b);
+    const scale = 0.46 / lum;
+    return rgbCss(clampByte(r * scale), clampByte(g * scale), clampByte(b * scale));
+  }
+
+  function adaptRgbForDark(r, g, b, fromLightSource) {
+    if (!fromLightSource) return rgbCss(r, g, b);
+    const lum = rgbLuma(r, g, b);
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const chroma = max - min;
+
+    if (chroma <= 24) {
+      const target = Math.max(0.28, Math.min(0.92, 0.96 - lum * 0.72));
+      const v = clampByte(target * 255);
+      return rgbCss(v, v, v);
+    }
+    if (lum >= 0.44) return rgbCss(r, g, b);
+    const lift = (0.60 - lum) / Math.max(0.01, 1 - lum);
+    return rgbCss(
+      clampByte(r + (255 - r) * lift),
+      clampByte(g + (255 - g) * lift),
+      clampByte(b + (255 - b) * lift)
+    );
+  }
+
+  function remapFgToThemeCss(color, fromLightSource) {
+    if (!color) return null;
+    if (color.kind === "ansi16") {
+      switch (color.idx) {
+        case 0: case 8: return fromLightSource ? "var(--term-text)" : "var(--muted)";
+        case 1: case 9: return "var(--err)";
+        case 2: case 10: return "var(--done)";
+        case 3: case 11: return "var(--wait)";
+        case 4: case 6: case 12: case 14: return "var(--work)";
+        case 5: case 13: return "var(--accent)";
+        default: return fromLightSource ? "var(--muted)" : "var(--term-text)";
+      }
+    }
+    const rgb = colorToRgb(color, false);
+    if (!rgb) return null;
+    const [r, g, b] = rgb;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const chroma = max - min;
+
+    if (chroma <= 28) {
+      const lum = rgbLuma(r, g, b);
+      if (fromLightSource) {
+        return lum < 0.42 ? "var(--term-text)" : "var(--muted)";
+      }
+      return lum < 0.60 ? "var(--muted)" : "var(--term-text)";
+    }
+
+    let hue;
+    if (max === r) {
+      hue = 60 * (((g - b) / chroma) % 6);
+    } else if (max === g) {
+      hue = 60 * ((b - r) / chroma + 2);
+    } else {
+      hue = 60 * ((r - g) / chroma + 4);
+    }
+    if (hue < 0) hue += 360;
+
+    if (hue < 25 || hue >= 335) return "var(--err)";
+    if (hue < 75) return "var(--wait)";
+    if (hue < 165) return "var(--done)";
+    if (hue < 255) return "var(--work)";
+    return "var(--accent)";
+  }
+
+  function parseColonSgrColor(parts) {
+    const mode = parseInt(parts[1], 10);
+    if (mode === 5 && parts.length >= 3) {
+      const idx = parseInt(parts[2], 10);
+      if (Number.isFinite(idx) && idx >= 0 && idx <= 255) {
+        return { kind: "ansi256", idx };
+      }
+    } else if (mode === 2 && parts.length >= 5) {
+      // ITU T.416 allows `38:2:<cs>:r:g:b` (6+ parts) or shorthand `38:2:r:g:b` (5 parts).
+      const off = parts.length >= 6 ? 3 : 2;
+      const r = clampByte(parseInt(parts[off], 10) || 0);
+      const g = clampByte(parseInt(parts[off + 1], 10) || 0);
+      const b = clampByte(parseInt(parts[off + 2], 10) || 0);
+      return { kind: "rgb", r, g, b };
+    }
+    return null;
+  }
+
+  function parseAnsiLines(raw) {
     const cleaned = raw
       .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
       .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, "");
 
-    const re = /\x1b\[([0-9;]*)m/g;
-    let last = 0;
-    let out = "";
+    const lines = [[]];
+    let curLine = lines[0];
     let fg = null;
     let bg = null;
     let bold = false;
     let dim = false;
     let italic = false;
     let underline = false;
+    let inverse = false;
+    let strike = false;
 
-    const emit = (chunk) => {
+    const pushChunk = (chunk) => {
       if (!chunk) return;
-      const styles = [];
-      if (fg) styles.push(`color:${fg}`);
-      if (bg) styles.push(`background:${bg}`);
-      if (bold) styles.push("font-weight:700");
-      if (dim) styles.push("opacity:0.7");
-      if (italic) styles.push("font-style:italic");
-      if (underline) styles.push("text-decoration:underline");
-      const safe = escapeHtml(chunk);
-      out += styles.length ? `<span style="${styles.join(";")}">${safe}</span>` : safe;
+      const parts = chunk.split("\n");
+      for (let p = 0; p < parts.length; p++) {
+        if (p > 0) {
+          curLine = [];
+          lines.push(curLine);
+        }
+        const text = parts[p].replace(/\r$/, "");
+        if (!text) continue;
+        curLine.push({ text, fg, bg, bold, dim, italic, underline, inverse, strike });
+      }
     };
 
+    const re = /\x1b\[([0-9;:]*)m/g;
+    let last = 0;
     let m;
     while ((m = re.exec(cleaned)) !== null) {
-      emit(cleaned.slice(last, m.index));
+      pushChunk(cleaned.slice(last, m.index));
       last = re.lastIndex;
-      const codes = m[1] === "" ? [0] : m[1].split(";").map((x) => parseInt(x, 10) || 0);
-      for (let i = 0; i < codes.length; i++) {
-        const c = codes[i];
+      const tokens = m[1] === "" ? ["0"] : m[1].split(";");
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok.includes(":")) {
+          const sub = tok.split(":");
+          const head = parseInt(sub[0], 10) || 0;
+          if (head === 38) {
+            const c = parseColonSgrColor(sub);
+            if (c) fg = c;
+          } else if (head === 48) {
+            const c = parseColonSgrColor(sub);
+            if (c) bg = c;
+          } else if (head === 4) {
+            underline = (parseInt(sub[1], 10) || 0) !== 0;
+          }
+          continue;
+        }
+        const c = parseInt(tok, 10) || 0;
         if (c === 0) {
           fg = bg = null;
-          bold = dim = italic = underline = false;
+          bold = dim = italic = underline = inverse = strike = false;
         } else if (c === 1) bold = true;
         else if (c === 2) dim = true;
         else if (c === 3) italic = true;
         else if (c === 4) underline = true;
+        else if (c === 7) inverse = true;
+        else if (c === 9) strike = true;
         else if (c === 22) { bold = false; dim = false; }
         else if (c === 23) italic = false;
         else if (c === 24) underline = false;
-        else if (c >= 30 && c <= 37) fg = pal[c - 30];
+        else if (c === 27) inverse = false;
+        else if (c === 29) strike = false;
+        else if (c >= 30 && c <= 37) fg = { kind: "ansi16", idx: c - 30 };
         else if (c === 39) fg = null;
-        else if (c >= 40 && c <= 47) bg = ANSI_16_DARK[c - 40];
+        else if (c >= 40 && c <= 47) bg = { kind: "ansi16", idx: c - 40 };
         else if (c === 49) bg = null;
-        else if (c >= 90 && c <= 97) fg = pal[c - 90 + 8];
-        else if (c >= 100 && c <= 107) bg = ANSI_16_DARK[c - 100 + 8];
-        else if (c === 38 && codes[i + 1] === 5 && i + 2 < codes.length) {
-          fg = ansi256ToCss(codes[i + 2], lightMode, true);
+        else if (c >= 90 && c <= 97) fg = { kind: "ansi16", idx: c - 90 + 8 };
+        else if (c >= 100 && c <= 107) bg = { kind: "ansi16", idx: c - 100 + 8 };
+        else if ((c === 38 || c === 48) && i + 2 < tokens.length && (parseInt(tokens[i + 1], 10) || 0) === 5) {
+          const idx = clampByte(parseInt(tokens[i + 2], 10) || 0);
+          const col = { kind: "ansi256", idx };
+          if (c === 38) fg = col;
+          else bg = col;
           i += 2;
-        } else if (c === 48 && codes[i + 1] === 5 && i + 2 < codes.length) {
-          bg = ansi256ToCss(codes[i + 2], false, false);
-          i += 2;
-        } else if (c === 38 && codes[i + 1] === 2 && i + 4 < codes.length) {
-          const [r, g, b] = [codes[i + 2], codes[i + 3], codes[i + 4]];
-          fg = lightMode && !bg ? adaptRgbForLight(r, g, b) : `rgb(${r},${g},${b})`;
-          i += 4;
-        } else if (c === 48 && codes[i + 1] === 2 && i + 4 < codes.length) {
-          bg = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`;
+        } else if ((c === 38 || c === 48) && i + 4 < tokens.length && (parseInt(tokens[i + 1], 10) || 0) === 2) {
+          const col = {
+            kind: "rgb",
+            r: clampByte(parseInt(tokens[i + 2], 10) || 0),
+            g: clampByte(parseInt(tokens[i + 3], 10) || 0),
+            b: clampByte(parseInt(tokens[i + 4], 10) || 0),
+          };
+          if (c === 38) fg = col;
+          else bg = col;
           i += 4;
         }
       }
     }
-    emit(cleaned.slice(last));
-    return out;
+    pushChunk(cleaned.slice(last));
+    return lines;
+  }
+
+  function detectDominantCanvasBg(lines) {
+    const counts = new Map();
+    let totalChars = 0;
+    let totalBgChars = 0;
+
+    for (const line of lines) {
+      for (const run of line) {
+        const len = run.text.length;
+        if (!len) continue;
+        totalChars += len;
+        if (!run.bg || run.inverse) continue;
+        totalBgChars += len;
+        const key = colorKey(run.bg);
+        const prev = counts.get(key);
+        if (prev) {
+          prev.count += len;
+        } else {
+          counts.set(key, { color: run.bg, count: len });
+        }
+      }
+    }
+
+    let best = null;
+    for (const entry of counts.values()) {
+      if (!best || entry.count > best.count) best = entry;
+    }
+    if (!best || !best.count || !isNeutralCanvasColor(best.color)) {
+      return null;
+    }
+    const coversTotal = best.count * 100 >= totalChars * 20;
+    const coversBg = best.count * 100 >= totalBgChars * 40;
+    if (!coversTotal && !coversBg) {
+      return null;
+    }
+
+    // When a large card/modal occupies more cells than the surrounding canvas,
+    // prefer the darkest dark (or lightest light) frequent neutral canvas color
+    // so elevated cards remain distinct as `--term-surface`.
+    const bestIsDark = isDarkColor(best.color);
+    const bestRgb = colorToRgb(best.color, false);
+    let chosen = best.color;
+    let chosenLum = bestRgb ? rgbLuma(bestRgb[0], bestRgb[1], bestRgb[2]) : 0;
+
+    for (const entry of counts.values()) {
+      if (!isNeutralCanvasColor(entry.color)) continue;
+      if (isDarkColor(entry.color) !== bestIsDark) continue;
+      if (entry.count * 100 < totalBgChars * 15) continue;
+      if (colorsClose(entry.color, chosen)) continue;
+      const rgb = colorToRgb(entry.color, false);
+      if (!rgb) continue;
+      const lum = rgbLuma(rgb[0], rgb[1], rgb[2]);
+      if ((bestIsDark && lum < chosenLum) || (!bestIsDark && lum > chosenLum)) {
+        chosen = entry.color;
+        chosenLum = lum;
+      }
+    }
+
+    return chosen;
+  }
+
+  function stripAnsi(raw) {
+    if (!raw) return "";
+    return raw
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+      .replace(/\x1b\[[0-9;:?]*[A-Za-z]/g, "");
+  }
+
+  function ansiToHtml(raw, colorMode) {
+    if (!raw) return '<span class="muted">(waiting for session output...)</span>';
+    const mode = PREVIEW_COLOR_MODES.includes(colorMode) ? colorMode : "adapt";
+    const lightMode = isLightThemeActive();
+    const lines = parseAnsiLines(raw);
+    const dominantBg = mode === "passthrough" ? null : detectDominantCanvasBg(lines);
+    const domIsDark = dominantBg ? isDarkColor(dominantBg) : false;
+    const domIsLight = dominantBg ? !domIsDark : false;
+    const domIsTeal = dominantBg ? isDeepTealDarkColor(dominantBg) : false;
+
+    const renderedLines = lines.map((line) => {
+      const styledRuns = [];
+
+      for (const run of line) {
+        let fgColor = run.fg;
+        let bgColor = run.bg;
+        let cssFg = null;
+        let cssBg = null;
+        let keptVividBg = false;
+        let remappedFromDarkSurface = false;
+        let remappedFromLightSurface = false;
+
+        if (run.inverse) {
+          const origFg = fgColor;
+          const origBg = bgColor;
+          fgColor = origBg;
+          bgColor = origFg;
+          if (!bgColor) {
+            cssBg = "var(--term-text)";
+            cssFg = fgColor ? rgbCss(...colorToRgb(fgColor, lightMode)) : "var(--term-bg)";
+            keptVividBg = true;
+          } else {
+            const bgRgb = colorToRgb(bgColor, false);
+            cssBg = rgbCss(bgRgb[0], bgRgb[1], bgRgb[2]);
+            keptVividBg = true;
+            if (fgColor) {
+              const fgRgb = colorToRgb(fgColor, false);
+              cssFg = rgbCss(fgRgb[0], fgRgb[1], fgRgb[2]);
+            } else {
+              cssFg = rgbLuma(bgRgb[0], bgRgb[1], bgRgb[2]) < 0.5 ? "#f5f7fa" : "#14161a";
+            }
+          }
+        } else if (mode === "passthrough") {
+          if (bgColor) {
+            const bgRgb = colorToRgb(bgColor, false);
+            cssBg = rgbCss(bgRgb[0], bgRgb[1], bgRgb[2]);
+            if (fgColor) {
+              const fgRgb = colorToRgb(fgColor, false);
+              cssFg = rgbCss(fgRgb[0], fgRgb[1], fgRgb[2]);
+            } else {
+              const bgLum = rgbLuma(bgRgb[0], bgRgb[1], bgRgb[2]);
+              if (lightMode && bgLum < 0.45) cssFg = "#e6edf3";
+              else if (!lightMode && bgLum >= 0.65) cssFg = "#1c1e1a";
+            }
+          } else if (fgColor) {
+            const fgRgb = colorToRgb(fgColor, lightMode);
+            cssFg = lightMode
+              ? adaptRgbForLight(fgRgb[0], fgRgb[1], fgRgb[2], false)
+              : rgbCss(fgRgb[0], fgRgb[1], fgRgb[2]);
+          }
+        } else {
+          // Adapt or Theme mode: strip dominant canvas bg, remap neutral card surfaces,
+          // and preserve vivid highlight/button/diff backgrounds with their foregrounds.
+          if (bgColor) {
+            if (dominantBg && colorsClose(bgColor, dominantBg)) {
+              cssBg = null;
+              if (domIsDark) remappedFromDarkSurface = true;
+              else remappedFromLightSurface = true;
+            } else if (isNeutralDarkSurfaceColor(bgColor, domIsTeal)) {
+              cssBg = "var(--term-surface)";
+              remappedFromDarkSurface = true;
+            } else if (isNeutralLightSurfaceColor(bgColor) && (domIsLight || !lightMode)) {
+              cssBg = "var(--term-surface)";
+              remappedFromLightSurface = true;
+            } else {
+              const bgRgb = colorToRgb(bgColor, false);
+              cssBg = rgbCss(bgRgb[0], bgRgb[1], bgRgb[2]);
+              keptVividBg = true;
+            }
+          }
+
+          if (keptVividBg) {
+            if (fgColor) {
+              const fgRgb = colorToRgb(fgColor, false);
+              cssFg = rgbCss(fgRgb[0], fgRgb[1], fgRgb[2]);
+            } else if (bgColor) {
+              const bgRgb = colorToRgb(bgColor, false);
+              const bgLum = rgbLuma(bgRgb[0], bgRgb[1], bgRgb[2]);
+              if (lightMode && bgLum < 0.45) cssFg = "#f5f7fa";
+              else if (!lightMode && bgLum >= 0.55) cssFg = "#14161a";
+            }
+          } else if (fgColor) {
+            const fromDarkSource = domIsDark || remappedFromDarkSurface;
+            const fromLightSource = domIsLight || remappedFromLightSurface;
+            if (mode === "theme") {
+              cssFg = remapFgToThemeCss(fgColor, fromLightSource);
+            } else if (lightMode) {
+              if (fgColor.kind === "ansi16") {
+                const rgb = colorToRgb(fgColor, true);
+                cssFg = rgbCss(rgb[0], rgb[1], rgb[2]);
+              } else {
+                const rgb = colorToRgb(fgColor, false);
+                cssFg = adaptRgbForLight(rgb[0], rgb[1], rgb[2], fromDarkSource);
+              }
+            } else {
+              const rgb = colorToRgb(fgColor, false);
+              cssFg = adaptRgbForDark(rgb[0], rgb[1], rgb[2], fromLightSource);
+            }
+          }
+        }
+
+        styledRuns.push({
+          text: run.text,
+          cssFg,
+          cssBg,
+          bold: run.bold,
+          dim: run.dim,
+          italic: run.italic,
+          underline: run.underline,
+          strike: run.strike,
+        });
+      }
+
+      // Trim trailing whitespace on transparent (stripped canvas) runs so full-width
+      // TUI padding spaces do not wrap into phantom blank lines on narrower viewports.
+      if (mode !== "passthrough") {
+        while (styledRuns.length > 0) {
+          const tail = styledRuns[styledRuns.length - 1];
+          if (tail.cssBg) break;
+          const trimmed = tail.text.replace(/[ \t]+$/, "");
+          if (trimmed.length === 0) {
+            styledRuns.pop();
+          } else {
+            tail.text = trimmed;
+            break;
+          }
+        }
+      }
+
+      // Coalesce adjacent runs with identical rendered styles to keep DOM compact.
+      let lineHtml = "";
+      let i = 0;
+      while (i < styledRuns.length) {
+        const cur = styledRuns[i];
+        let text = cur.text;
+        while (i + 1 < styledRuns.length) {
+          const nxt = styledRuns[i + 1];
+          if (
+            nxt.cssFg === cur.cssFg &&
+            nxt.cssBg === cur.cssBg &&
+            nxt.bold === cur.bold &&
+            nxt.dim === cur.dim &&
+            nxt.italic === cur.italic &&
+            nxt.underline === cur.underline &&
+            nxt.strike === cur.strike
+          ) {
+            text += nxt.text;
+            i++;
+          } else {
+            break;
+          }
+        }
+
+        const styles = [];
+        if (cur.cssFg) styles.push(`color:${cur.cssFg}`);
+        if (cur.cssBg) styles.push(`background:${cur.cssBg}`);
+        if (cur.bold) styles.push("font-weight:700");
+        if (cur.dim) styles.push("opacity:0.7");
+        if (cur.italic) styles.push("font-style:italic");
+        if (cur.underline && cur.strike) styles.push("text-decoration:underline line-through");
+        else if (cur.underline) styles.push("text-decoration:underline");
+        else if (cur.strike) styles.push("text-decoration:line-through");
+
+        const safe = escapeHtml(text);
+        if (styles.length) {
+          const cls = cur.cssBg ? ' class="term-bg"' : "";
+          lineHtml += `<span${cls} style="${styles.join(";")}">${safe}</span>`;
+        } else {
+          lineHtml += safe;
+        }
+        i++;
+      }
+
+      return lineHtml;
+    });
+
+    return renderedLines.join("\n");
   }
 
   function stateInfo(agentState) {
@@ -612,11 +1112,19 @@
       );
     }
 
+    const prevSelectedKey = state.selectedKey;
+    const prevPinnedKey = state.pinnedKey;
     if (!state.selectedKey || !findPane(state.selectedKey)) {
       state.selectedKey = sessions.length ? paneKeyStr(sessions[0].key) : null;
     }
     if (state.pinnedKey && !findPane(state.pinnedKey)) {
       state.pinnedKey = null;
+    }
+    if (
+      (state.selectedKey !== prevSelectedKey || state.pinnedKey !== prevPinnedKey) &&
+      state.eventSource
+    ) {
+      syncWatchedPanes();
     }
 
     const targetHint =
@@ -759,20 +1267,85 @@
     detailEl.textContent = [model, coords].filter(Boolean).join(" · ");
   }
 
+  function applyPreviewColors(mode, persist = true) {
+    const normalized = PREVIEW_COLOR_MODES.includes(mode) ? mode : "adapt";
+    state.previewColors = normalized;
+    if (persist) {
+      localStorage.setItem("atm_preview_colors", normalized);
+    }
+    const btn = el("colors-btn");
+    if (btn) {
+      setText(btn, `Colors: ${PREVIEW_COLOR_LABELS[normalized]}`);
+    }
+    renderPreviews();
+  }
+
+  function renderHistoryHtml(historyText) {
+    const lines = String(historyText).replace(/\r\n/g, "\n").split("\n");
+    const body = lines
+      .map((line) => {
+        if (line.startsWith("❯ ")) {
+          return `<span class="term-hist-prompt">❯ </span><span class="term-hist-user">${escapeHtml(line.slice(2))}</span>`;
+        }
+        if (line.startsWith("  ● ")) {
+          return `<span class="term-hist-tool">${escapeHtml(line)}</span>`;
+        }
+        return escapeHtml(line);
+      })
+      .join("\n");
+    return (
+      '<div class="term-divider"><span>Earlier session history</span></div>' +
+      `${body}\n` +
+      '<div class="term-divider live"><span>Live terminal viewport</span></div>'
+    );
+  }
+
   function renderTerminalInto(container, pane) {
+    const paneKey = pane ? paneKeyStr(pane.key) : "";
     const rawAnsi = pane ? (pane.raw.captured_ansi || "") : "";
+    const rawHistory =
+      pane && pane.raw.pane_alternate_on && pane.raw.history_text && pane.raw.history_text.trim()
+        ? pane.raw.history_text
+        : "";
     const theme = document.documentElement.getAttribute("data-theme") || "";
-    const sig = `${pane ? paneKeyStr(pane.key) : ""}|${theme}|${state.wrap ? 1 : 0}|${rawAnsi}`;
+    const sig = `${paneKey}|${theme}|${state.previewColors}|${state.wrap ? 1 : 0}|${rawHistory.length}:${rawHistory.slice(0, 64)}:${rawHistory.slice(-64)}|${rawAnsi}`;
     container.classList.toggle("nowrap", !state.wrap);
     if (container._lastRenderSig === sig) {
       return;
     }
+
+    const paneChanged = container._lastPaneKey !== paneKey;
+    const prevScrollTop = container.scrollTop;
+    const prevScrollHeight = container.scrollHeight;
+    const distFromBottom = prevScrollHeight - prevScrollTop - container.clientHeight;
+    const atBottom = paneChanged || distFromBottom <= 16;
+
+    const headSample = rawHistory
+      ? `H:${rawHistory.slice(0, 80)}`
+      : `A:${rawAnsi.slice(0, 80)}`;
+    const prependedAbove =
+      !paneChanged &&
+      Boolean(container._lastHeadSample) &&
+      container._lastHeadSample !== headSample &&
+      (rawHistory.length > (container._lastHistoryLen || 0) ||
+        rawAnsi.length > (container._lastAnsiLen || 0));
+
     container._lastRenderSig = sig;
-    const atBottom =
-      container.scrollHeight - container.scrollTop - container.clientHeight < 48;
-    container.innerHTML = ansiToHtml(rawAnsi);
+    container._lastPaneKey = paneKey;
+    container._lastHeadSample = headSample;
+    container._lastHistoryLen = rawHistory.length;
+    container._lastAnsiLen = rawAnsi.length;
+
+    const liveHtml = ansiToHtml(rawAnsi, state.previewColors);
+    container.innerHTML = rawHistory ? `${renderHistoryHtml(rawHistory)}${liveHtml}` : liveHtml;
+
     if (atBottom) {
       container.scrollTop = container.scrollHeight;
+    } else if (prependedAbove) {
+      const delta = container.scrollHeight - prevScrollHeight;
+      container.scrollTop = Math.max(0, prevScrollTop + delta);
+    } else {
+      container.scrollTop = prevScrollTop;
     }
   }
 
@@ -1038,11 +1611,15 @@
   function syncWatchedPanes(keyStr) {
     const pane = findPane(keyStr || state.selectedKey);
     if (!pane) return;
+    const watch = Array.from(new Set([state.selectedKey, state.pinnedKey].filter(Boolean)));
+    const sig = watch.join(",");
+    state.lastSyncedWatchSig = sig;
     const host = encodeURIComponent(pane.key.host);
     const pid = encodeURIComponent(pane.key.pane_id);
-    const watch = [state.selectedKey, state.pinnedKey].filter(Boolean);
-    const qs = watch.length ? `?watch=${encodeURIComponent(watch.join(","))}` : "";
-    api(`/api/v1/panes/${host}/${pid}${qs}`).catch(() => {});
+    const params = new URLSearchParams();
+    params.set("client_id", CLIENT_ID);
+    if (sig) params.set("watch", sig);
+    api(`/api/v1/panes/${host}/${pid}?${params.toString()}`).catch(() => {});
   }
 
   function syncSelectedPaneBackend(keyStr) {
@@ -1069,15 +1646,29 @@
       state.eventSource.close();
       state.eventSource = null;
     }
-    const watch = [state.selectedKey, state.pinnedKey].filter(Boolean);
-    const qs = watch.length ? `?watch=${encodeURIComponent(watch.join(","))}` : "";
-    const es = new EventSource(`/api/v1/events${qs}`);
+    const watch = Array.from(new Set([state.selectedKey, state.pinnedKey].filter(Boolean)));
+    const sig = watch.join(",");
+    const initialWatchSig = sig;
+    let hasOpenedOnce = false;
+    state.lastSyncedWatchSig = sig;
+    const params = new URLSearchParams();
+    params.set("client_id", CLIENT_ID);
+    if (sig) params.set("watch", sig);
+    const es = new EventSource(`/api/v1/events?${params.toString()}`);
     state.eventSource = es;
 
     es.onopen = () => {
       const pill = el("conn-pill");
       setText(pill, "Live");
       setClass(pill, "conn-pill live");
+      const curWatch = Array.from(new Set([state.selectedKey, state.pinnedKey].filter(Boolean))).join(",");
+      if (
+        curWatch &&
+        (curWatch !== state.lastSyncedWatchSig || (hasOpenedOnce && curWatch !== initialWatchSig))
+      ) {
+        syncWatchedPanes();
+      }
+      hasOpenedOnce = true;
     };
 
     es.addEventListener("snapshot", (ev) => {
@@ -1480,6 +2071,13 @@
     });
     el("diff-refresh-btn").addEventListener("click", loadDiff);
 
+    el("colors-btn").addEventListener("click", () => {
+      const idx = PREVIEW_COLOR_MODES.indexOf(state.previewColors);
+      const next = PREVIEW_COLOR_MODES[(idx + 1) % PREVIEW_COLOR_MODES.length];
+      applyPreviewColors(next, true);
+      setStatus(`Preview colors: ${PREVIEW_COLOR_LABELS[next]}`);
+    });
+
     el("wrap-btn").addEventListener("click", () => {
       state.wrap = !state.wrap;
       el("wrap-btn").textContent = state.wrap ? "Wrap: On" : "Wrap: Off";
@@ -1634,6 +2232,9 @@
         state.composeOpen = true;
         renderPreviews();
         el("composer-input").focus();
+      } else if (e.key === "c") {
+        e.preventDefault();
+        el("colors-btn").click();
       } else if (e.key === "w") {
         e.preventDefault();
         el("wrap-btn").click();
@@ -1692,6 +2293,16 @@
       const defaultTheme = cfg.default_theme || DEFAULT_WEB_THEME;
       const activeTheme = savedTheme && themes.includes(savedTheme) ? savedTheme : defaultTheme;
       applyTheme(activeTheme, Boolean(savedTheme));
+
+      const savedPreviewColors = localStorage.getItem("atm_preview_colors");
+      const defaultPreviewColors = PREVIEW_COLOR_MODES.includes(cfg.preview_colors)
+        ? cfg.preview_colors
+        : "adapt";
+      const activePreviewColors =
+        savedPreviewColors && PREVIEW_COLOR_MODES.includes(savedPreviewColors)
+          ? savedPreviewColors
+          : defaultPreviewColors;
+      applyPreviewColors(activePreviewColors, Boolean(savedPreviewColors));
 
       if (cfg.read_only) {
         el("launch-btn").classList.add("hidden");
