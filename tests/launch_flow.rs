@@ -1210,3 +1210,93 @@ fn host_inspect_discovers_agents_in_nvm_and_interactive_bashrc_path() {
         info.installed_agents
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn zsh_launch_without_rc_files_skips_newuser_install_wizard() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let Some(zsh_path) = ["/bin/zsh", "/usr/bin/zsh"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+    else {
+        return;
+    };
+    if Command::new("tmux").arg("-V").output().is_err() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_home = tmp.path().join("empty-home");
+    let sim_bin = tmp.path().join("bin");
+    let work_dir = tmp.path().join("work");
+    let marker = tmp.path().join("agent-started");
+    std::fs::create_dir_all(&fake_home).expect("mkdir home");
+    std::fs::create_dir_all(&sim_bin).expect("mkdir bin");
+    std::fs::create_dir_all(&work_dir).expect("mkdir work");
+
+    let claude_bin = sim_bin.join("claude");
+    std::fs::write(
+        &claude_bin,
+        format!("#!/bin/sh\ntouch '{}'\nsleep 30\n", marker.display()),
+    )
+    .expect("write fake claude");
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod claude");
+
+    let socket = format!("atm-zsh-empty-home-{}", std::process::id());
+    let req = LaunchRequest {
+        host: "local".to_string(),
+        agent: AgentKind::Claude,
+        launch_command: "claude".to_string(),
+        base_dir: work_dir.display().to_string(),
+        repo_root: None,
+        git_action: GitLaunchAction::UseAsIs,
+        tmux_placement: TmuxPlacement::NewSession {
+            session_name: "zsh-test".to_string(),
+        },
+        session_mode: SessionStartMode::New,
+        initial_size: Some((80, 24)),
+    };
+    let sentinel = "__ATM_ZSH_TEST__";
+    let script = atm::launch::build_launch_script(sentinel, &req, None, Some(&socket))
+        .expect("build launch script");
+
+    let path_env = format!("{}:/usr/local/bin:/usr/bin:/bin", sim_bin.display());
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .env_clear()
+        .env("HOME", &fake_home)
+        .env("SHELL", zsh_path)
+        .env("PATH", &path_env)
+        .output()
+        .expect("execute launch script");
+
+    assert!(
+        out.status.success(),
+        "launch script failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Wait briefly for the launched agent inside tmux to create the marker file instead of
+    // blocking on zsh-newuser-install.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let captured = Command::new("tmux")
+        .args(["-L", &socket, "capture-pane", "-p", "-t", "zsh-test"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let _ = Command::new("tmux")
+        .args(["-L", &socket, "kill-server"])
+        .output();
+
+    assert!(
+        marker.exists(),
+        "expected agent to launch under empty-HOME zsh without blocking in zsh-newuser-install; pane captured:\n{captured}"
+    );
+}

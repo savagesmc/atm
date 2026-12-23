@@ -383,10 +383,13 @@ case "$(basename "$USER_SHELL" 2>/dev/null || true)" in
     if [ -n "$_LP" ]; then
       PATH="$_LP:$PATH"
     fi
-    _RAW_IP=$(_atm_shell_probe "$USER_SHELL" +m -ic 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
-    _IP=$(_atm_extract_path "$_RAW_IP")
-    if [ -n "$_IP" ]; then
-      PATH="$_IP:$PATH"
+    _ZDIR="${ZDOTDIR:-$HOME}"
+    if [ -f "$_ZDIR/.zshrc" ] || [ -f "$_ZDIR/.zshenv" ] || [ -f "$_ZDIR/.zprofile" ] || [ -f "$_ZDIR/.zlogin" ]; then
+      _RAW_IP=$(_atm_shell_probe "$USER_SHELL" +m -ic 'printf "__ATM_P__%s__ATM_P__\n" "$PATH"')
+      _IP=$(_atm_extract_path "$_RAW_IP")
+      if [ -n "$_IP" ]; then
+        PATH="$_IP:$PATH"
+      fi
     fi
     ;;
   bash)
@@ -972,7 +975,9 @@ pub fn build_launch_script(
         .map(|(c, r)| (c.clamp(40, 500), r.clamp(12, 200)))
         .unwrap_or((118, 40));
 
-    let shell_flags_block = "case \"$(basename \"$USER_SHELL\" 2>/dev/null || true)\" in\n  zsh|bash|fish) _SHELL_FLAGS=\"-lic\" ;;\n  *) _SHELL_FLAGS=\"-lc\" ;;\nesac\n";
+    // Avoid `-i` for zsh when no user startup files exist; otherwise zsh launches
+    // `zsh-newuser-install` interactively and blocks before executing `-c`.
+    let shell_flags_block = "case \"$(basename \"$USER_SHELL\" 2>/dev/null || true)\" in\n  zsh)\n    _ZDIR=\"${ZDOTDIR:-$HOME}\"\n    if [ -f \"$_ZDIR/.zshrc\" ] || [ -f \"$_ZDIR/.zshenv\" ] || [ -f \"$_ZDIR/.zprofile\" ] || [ -f \"$_ZDIR/.zlogin\" ]; then\n      _SHELL_FLAGS=\"-lic\"\n    else\n      _SHELL_FLAGS=\"-lc\"\n    fi\n    ;;\n  bash|fish) _SHELL_FLAGS=\"-lic\" ;;\n  *) _SHELL_FLAGS=\"-lc\" ;;\nesac\n";
 
     let tmux_block = match &req.tmux_placement {
         TmuxPlacement::NewSession { session_name } => {

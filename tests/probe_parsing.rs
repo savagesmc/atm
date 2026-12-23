@@ -940,3 +940,73 @@ con.close()
         .unwrap_or("")
         .contains("-S -2000"));
 }
+
+#[cfg(unix)]
+#[test]
+fn probe_script_discovers_tmux_from_fallback_path_when_ssh_path_is_minimal() {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let local_bin = temp.path().join(".local/bin");
+    fs::create_dir_all(&local_bin).expect("mkdir .local/bin");
+    let fake_tmux = local_bin.join("atm-fake-tmux-bin");
+    let pane_row =
+        "work\t1\t0\topencode\t0\t%7\t0\t4242\tzsh\topencode\t/tmp/demo\t\t\t\t\t\t\t\t\t\t\t0";
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = \"-u\" ] && shift\ncase \"$1\" in\n  -V) echo 'tmux 3.8a' ;;\n  list-panes) printf '%s\\n' '{pane_row}' ;;\n  capture-pane) printf 'opencode ready\\n' ;;\nesac\n"
+        ),
+    )
+    .expect("write fake tmux");
+    fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).expect("chmod tmux");
+
+    let sentinel = "__ATM_BOUNDARY_fallbackpath__";
+    let script = build_probe_script(
+        sentinel,
+        &ProbeOptions {
+            tmux_bin: Some("atm-fake-tmux-bin"),
+            ..ProbeOptions::default()
+        },
+    );
+    assert!(script.contains("/opt/homebrew/bin"));
+    assert!(script.contains("/usr/local/bin"));
+
+    // Simulate remote macOS non-interactive sshd with minimal PATH=/usr/bin:/bin.
+    let mut child = Command::new("sh")
+        .arg("-s")
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sh");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(script.as_bytes())
+        .expect("write script");
+    let out = child.wait_with_output().expect("wait sh");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed = parse_probe_output(
+        "remote-mac",
+        sentinel,
+        &String::from_utf8(out.stdout).unwrap(),
+    )
+    .expect("parse probe output");
+    assert_eq!(
+        parsed.tmux_version.as_ref().map(|v| v.raw.as_str()),
+        Some("tmux 3.8a")
+    );
+    assert_eq!(parsed.panes.len(), 1);
+    assert_eq!(parsed.panes[0].pane_id, "%7");
+}
