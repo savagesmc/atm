@@ -8,7 +8,7 @@ pub(crate) mod table;
 pub mod theme;
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Stdout, Write};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,6 +55,7 @@ use crate::update::check_for_update_tui;
 
 const UI_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const INPUT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(150);
 
 struct ActionFeedback {
     message: String,
@@ -176,12 +177,65 @@ fn init_file_tracing() {
         .try_init();
 }
 
-fn spawn_input_reader(
+struct SignalOnDrop(std::sync::mpsc::SyncSender<()>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+struct InputReaderHandle {
     stop: Arc<AtomicBool>,
-) -> (mpsc::UnboundedReceiver<Event>, std::thread::JoinHandle<()>) {
+    done_rx: std::sync::mpsc::Receiver<()>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputReaderHandle {
+    fn spawn_with<F>(reader: F) -> Self
+    where
+        F: FnOnce(Arc<AtomicBool>) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let join_handle = std::thread::spawn(move || {
+            let _done = SignalOnDrop(done_tx);
+            reader(stop_for_thread);
+        });
+        Self {
+            stop,
+            done_rx,
+            join_handle: Some(join_handle),
+        }
+    }
+
+    // Crossterm 0.29's Unix mio backend loops forever on EOF or EIO when the
+    // controlling PTY is revoked. Bound shutdown so process exit reaps the thread.
+    fn stop_and_join(mut self, timeout: Duration) -> bool {
+        self.stop.store(true, Ordering::Relaxed);
+        if matches!(
+            self.done_rx.recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return false;
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+        true
+    }
+}
+
+fn spawn_input_reader(
+    stdin_started_as_tty: bool,
+) -> (mpsc::UnboundedReceiver<Event>, InputReaderHandle) {
     let (tx, rx) = mpsc::unbounded_channel();
-    let handle = std::thread::spawn(move || {
+    let handle = InputReaderHandle::spawn_with(move |stop| {
         while !stop.load(Ordering::Relaxed) {
+            if stdin_started_as_tty && !io::stdin().is_terminal() {
+                break;
+            }
             match event::poll(INPUT_POLL_INTERVAL) {
                 Ok(true) => match event::read() {
                     Ok(ev) => {
@@ -247,8 +301,8 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     app.update_snapshot(supervisor.snapshot_rx.borrow().clone());
     supervisor.set_watched_panes(app.watched_pane_keys());
 
-    let stop_input = Arc::new(AtomicBool::new(false));
-    let (mut input_rx, input_thread) = spawn_input_reader(Arc::clone(&stop_input));
+    let stdin_started_as_tty = io::stdin().is_terminal();
+    let (mut input_rx, input_reader) = spawn_input_reader(stdin_started_as_tty);
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionFeedback>();
     let (paste_tx, mut paste_rx) = mpsc::unbounded_channel::<ClipboardReadOutcome>();
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<LaunchAsyncOutcome>();
@@ -271,6 +325,10 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
     let mut loop_result: Result<()> = Ok(());
 
     loop {
+        if stdin_started_as_tty && !io::stdin().is_terminal() {
+            break;
+        }
+
         if needs_redraw {
             let now = Instant::now();
             app.clear_expired_toast(now);
@@ -620,9 +678,8 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
         }
     }
 
-    stop_input.store(true, Ordering::Relaxed);
     supervisor.shutdown();
-    let _ = input_thread.join();
+    let _ = input_reader.stop_and_join(INPUT_SHUTDOWN_TIMEOUT);
     loop_result
 }
 
@@ -2338,4 +2395,40 @@ fn trigger_diff_fetch(
             result,
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_reader_handle_joins_cleanly_when_reader_respects_stop() {
+        let handle = InputReaderHandle::spawn_with(|stop| {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        assert!(handle.stop_and_join(Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn input_reader_handle_returns_within_timeout_when_reader_is_stuck() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let handle = InputReaderHandle::spawn_with(move |_stop| {
+            let _ = release_rx.recv();
+        });
+
+        let started = Instant::now();
+        let joined = handle.stop_and_join(Duration::from_millis(40));
+        let elapsed = started.elapsed();
+
+        drop(release_tx);
+
+        assert!(!joined);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "bounded shutdown took too long: {elapsed:?}"
+        );
+    }
 }

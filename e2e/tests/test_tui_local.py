@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import signal
 import time
 
 import pytest
@@ -264,6 +266,76 @@ def test_tui_local_jump_switches_tmux_client_when_inside_tmux(
         assert f"jump_target:{target.pane_id}" in active_session, (
             f"expected tmux client to jump to jump_target:{target.pane_id}, clients={active_session!r}"
         )
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_for_pid_exit(pid: int, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_is_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not _pid_is_alive(pid)
+
+
+@pytest.mark.local
+def test_tui_exits_when_host_tmux_session_is_killed(
+    local_env: IsolatedTestEnv,
+) -> None:
+    """Closing the hosting tmux session/PTY must not orphan atm spinning on EOF."""
+    local_env.tmux.spawn_agent(
+        "claude",
+        session="bg_agent",
+        window="work",
+        initial_state="idle",
+        tag="BG_AGENT",
+    )
+
+    atm_cmd = f"{local_env.atm_bin} --config {local_env.config_path}"
+    atm_pid = int(
+        local_env.tmux.run_tmux(
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_pid}",
+            "-s",
+            "atm_host",
+            "-n",
+            "dash",
+            "-x",
+            "140",
+            "-y",
+            "40",
+            atm_cmd,
+        ).stdout.strip()
+    )
+
+    try:
+        with _attach_tmux_pty(local_env, "atm_host") as client_pty:
+            client_pty.wait_for_text("bg_agent", timeout=10.0)
+            # Killing the hosting tmux session revokes atm's PTY and delivers SIGHUP
+            # without sending q/Ctrl+C to atm.
+            local_env.tmux.run_tmux("kill-session", "-t", "atm_host")
+
+        assert _wait_for_pid_exit(atm_pid, timeout=3.0), (
+            f"atm pid {atm_pid} stayed alive after hosting tmux session was killed"
+        )
+    finally:
+        if _pid_is_alive(atm_pid):
+            try:
+                os.kill(atm_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def _attach_tmux_pty(local_env: IsolatedTestEnv, session_name: str):
