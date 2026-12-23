@@ -15,8 +15,8 @@ use crate::detector::parsers::strip_ansi_lines;
 use crate::git_diff::conflicts_for_pane;
 use crate::github::{pr_status_for_pane, CiCheckState, PanePrStatus};
 use crate::model::{
-    AgentKind, AgentState, DetectionSource, HostHealth, TokenUsage, TrackedPane, UnmanagedAgent,
-    WaitKind,
+    AgentKind, AgentState, DetectionSource, HostHealth, PaneKey, TokenUsage, TrackedPane,
+    UnmanagedAgent, WaitKind,
 };
 use crate::supervisor::HostInfo;
 use crate::ui::app::{
@@ -26,7 +26,104 @@ use crate::ui::app::{
 use crate::ui::diff_view;
 use crate::ui::launch_modal::{GitChoice, LaunchStep};
 use crate::ui::table;
-use crate::ui::theme::{adapt_preview_colors, Theme};
+use crate::ui::theme::{adapt_preview_colors, PreviewColorMode, Theme, ThemeName};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreviewCacheKey {
+    pane_key: PaneKey,
+    captured_len: usize,
+    captured_hash: u64,
+    pane_alternate_on: bool,
+    history_len: usize,
+    history_hash: u64,
+    inner_width: usize,
+    wrap_width: usize,
+    theme_name: ThemeName,
+    preview_colors: PreviewColorMode,
+}
+
+impl PreviewCacheKey {
+    pub(crate) fn for_pane(
+        pane: &TrackedPane,
+        inner_width: usize,
+        wrap_width: usize,
+        theme_name: ThemeName,
+        preview_colors: PreviewColorMode,
+    ) -> Self {
+        let captured = pane.raw.captured_ansi.as_deref().unwrap_or("");
+        let history = if pane.raw.pane_alternate_on {
+            pane.raw.history_text.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        Self {
+            pane_key: pane.key.clone(),
+            captured_len: captured.len(),
+            captured_hash: fnv1a_64(captured.as_bytes()),
+            pane_alternate_on: pane.raw.pane_alternate_on,
+            history_len: history.len(),
+            history_hash: fnv1a_64(history.as_bytes()),
+            inner_width,
+            wrap_width,
+            theme_name,
+            preview_colors,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewRenderCache {
+    pub(crate) key: PreviewCacheKey,
+    pub(crate) lines: Vec<Line<'static>>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn build_wrapped_preview(
+    pane: &TrackedPane,
+    inner_width: usize,
+    wrap_width: usize,
+    theme: &Theme,
+    preview_colors: PreviewColorMode,
+    placeholder: &'static str,
+) -> WrappedPreview {
+    let mut raw_text = match pane.raw.captured_ansi.as_deref() {
+        Some(raw_ansi) if !raw_ansi.is_empty() => {
+            let mut parsed = parse_ansi_preview(raw_ansi);
+            adapt_preview_colors(&mut parsed, theme, preview_colors);
+            parsed
+        }
+        _ => Text::from(Line::from(Span::styled(
+            placeholder,
+            Style::default().fg(theme.muted),
+        ))),
+    };
+
+    if pane.raw.pane_alternate_on {
+        if let Some(history) = pane.raw.history_text.as_deref() {
+            if !history.trim().is_empty() {
+                let mut combined = build_history_preview_lines(history, inner_width, theme);
+                combined.extend(raw_text.lines);
+                raw_text = Text::from(combined);
+            }
+        }
+    }
+
+    wrap_styled_text(raw_text, wrap_width)
+}
+
+fn slice_visible_lines(lines: &[Line<'static>], scroll_y: u16, height: u16) -> Text<'static> {
+    let start = usize::from(scroll_y).min(lines.len());
+    let end = start.saturating_add(usize::from(height)).min(lines.len());
+    Text::from(lines[start..end].to_vec())
+}
 
 #[derive(Debug, Clone)]
 pub struct WrappedPreview {
@@ -1086,37 +1183,43 @@ fn render_pinned_preview(frame: &mut Frame, state: &mut AppState, area: Rect, th
     let inner = block.inner(area);
     state.layout.pinned_preview_inner = Some(inner);
 
-    let mut raw_text = match pane.raw.captured_ansi.as_deref() {
-        Some(raw_ansi) if !raw_ansi.is_empty() => {
-            let mut parsed = parse_ansi_preview(raw_ansi);
-            adapt_preview_colors(&mut parsed, theme, state.preview_colors);
-            parsed
-        }
-        _ => Text::from(Line::from(Span::styled(
-            "(waiting for pinned pane capture...)",
-            Style::default().fg(theme.muted),
-        ))),
-    };
-
-    if pane.raw.pane_alternate_on {
-        if let Some(history) = pane.raw.history_text.as_deref() {
-            if !history.trim().is_empty() {
-                let mut combined =
-                    build_history_preview_lines(history, inner.width as usize, theme);
-                combined.extend(raw_text.lines);
-                raw_text = Text::from(combined);
-            }
-        }
-    }
-
     let wrap_width = if state.preview_wrap {
         inner.width as usize
     } else {
         0
     };
-    let wrapped = wrap_styled_text(raw_text, wrap_width);
-    let preview_text = Text::from(wrapped.lines);
-    let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
+    let cache_key = PreviewCacheKey::for_pane(
+        &pane,
+        inner.width as usize,
+        wrap_width,
+        state.theme_name,
+        state.preview_colors,
+    );
+    let cache_hit = state
+        .pinned_preview_cache
+        .as_ref()
+        .is_some_and(|cached| cached.key == cache_key);
+    if !cache_hit {
+        let wrapped = build_wrapped_preview(
+            &pane,
+            inner.width as usize,
+            wrap_width,
+            theme,
+            state.preview_colors,
+            "(waiting for pinned pane capture...)",
+        );
+        state.pinned_preview_cache = Some(PreviewRenderCache {
+            key: cache_key,
+            lines: wrapped.lines,
+        });
+    }
+
+    let cached_lines = state
+        .pinned_preview_cache
+        .as_ref()
+        .map(|c| c.lines.as_slice())
+        .unwrap_or(&[]);
+    let total_lines = cached_lines.len().min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner.height);
     state.last_pinned_preview_max_scroll = max_scroll;
 
@@ -1127,7 +1230,8 @@ fn render_pinned_preview(frame: &mut Frame, state: &mut AppState, area: Rect, th
     state.layout.pinned_preview_scroll_y = scroll_y;
 
     frame.render_widget(block, area);
-    let mut paragraph = Paragraph::new(preview_text).scroll((scroll_y, 0));
+    let visible_text = slice_visible_lines(cached_lines, scroll_y, inner.height);
+    let mut paragraph = Paragraph::new(visible_text);
     if theme.preview_bg != Color::Reset {
         paragraph = paragraph.style(Style::default().bg(theme.preview_bg));
     }
@@ -1391,63 +1495,54 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
         (inner_after_note, None)
     };
 
-    let mut raw_preview_text = match pane.raw.captured_ansi.as_deref() {
-        Some(raw_ansi) if !raw_ansi.is_empty() => {
-            let mut parsed = parse_ansi_preview(raw_ansi);
-            adapt_preview_colors(&mut parsed, theme, state.preview_colors);
-            parsed
-        }
-        _ => Text::from(Line::from(Span::styled(
-            "(waiting for pane capture...)",
-            Style::default().fg(theme.muted),
-        ))),
-    };
-
-    if pane.raw.pane_alternate_on {
-        if let Some(history) = pane.raw.history_text.as_deref() {
-            if !history.trim().is_empty() {
-                let mut combined =
-                    build_history_preview_lines(history, inner.width as usize, theme);
-                combined.extend(raw_preview_text.lines);
-                raw_preview_text = Text::from(combined);
-            }
-        }
-    }
-
     let wrap_width = if state.preview_wrap {
         inner.width as usize
     } else {
         0
     };
-    let wrapped = wrap_styled_text(raw_preview_text, wrap_width);
-    state.preview_plain_lines = wrapped.plain_lines;
-    state.preview_soft_wrapped = wrapped.soft_wrapped;
-    state.preview_soft_wrap_kinds = wrapped.soft_wrap_kinds;
-    state.preview_synthetic_indents = wrapped.synthetic_indents;
-    let mut preview_text = Text::from(wrapped.lines);
+    let cache_key = PreviewCacheKey::for_pane(
+        &pane,
+        inner.width as usize,
+        wrap_width,
+        state.theme_name,
+        state.preview_colors,
+    );
+    let cache_hit = state
+        .preview_cache
+        .as_ref()
+        .is_some_and(|cached| cached.key == cache_key);
+    if !cache_hit {
+        let wrapped = build_wrapped_preview(
+            &pane,
+            inner.width as usize,
+            wrap_width,
+            theme,
+            state.preview_colors,
+            "(waiting for pane capture...)",
+        );
+        state.preview_plain_lines = wrapped.plain_lines;
+        state.preview_soft_wrapped = wrapped.soft_wrapped;
+        state.preview_soft_wrap_kinds = wrapped.soft_wrap_kinds;
+        state.preview_synthetic_indents = wrapped.synthetic_indents;
+        state.preview_cache = Some(PreviewRenderCache {
+            key: cache_key,
+            lines: wrapped.lines,
+        });
+    }
 
-    let total_lines = preview_text.lines.len().min(u16::MAX as usize) as u16;
+    let cached_len = state
+        .preview_cache
+        .as_ref()
+        .map(|c| c.lines.len())
+        .unwrap_or(0);
+    let total_lines = cached_len.min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner.height);
     state.last_preview_max_scroll = max_scroll;
     state.layout.preview_inner = inner;
 
-    if state.has_active_preview_search() {
+    let has_search = state.has_active_preview_search();
+    if has_search {
         state.recompute_preview_search_matches(false);
-        let match_style = Style::default()
-            .bg(theme.wait)
-            .fg(theme.badge_fg)
-            .add_modifier(Modifier::BOLD);
-        let active_style = Style::default()
-            .bg(theme.accent)
-            .fg(theme.badge_fg)
-            .add_modifier(Modifier::BOLD);
-        apply_search_highlights(
-            &mut preview_text,
-            &state.preview_search_matches,
-            state.preview_search_index,
-            match_style,
-            active_style,
-        );
     }
 
     let scroll_y = match state.preview_scroll {
@@ -1457,7 +1552,53 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
 
     state.layout.preview_scroll_y = scroll_y;
 
-    if state.has_active_preview_search() && !preview_search_editing && !has_selection {
+    let active_selection = state.preview_selection.filter(|sel| sel.is_non_empty());
+    let (preview_text, render_scroll_y) = if has_search || active_selection.is_some() {
+        let mut full_text = Text::from(
+            state
+                .preview_cache
+                .as_ref()
+                .map(|c| c.lines.clone())
+                .unwrap_or_default(),
+        );
+        if has_search {
+            let match_style = Style::default()
+                .bg(theme.wait)
+                .fg(theme.badge_fg)
+                .add_modifier(Modifier::BOLD);
+            let active_style = Style::default()
+                .bg(theme.accent)
+                .fg(theme.badge_fg)
+                .add_modifier(Modifier::BOLD);
+            apply_search_highlights(
+                &mut full_text,
+                &state.preview_search_matches,
+                state.preview_search_index,
+                match_style,
+                active_style,
+            );
+        }
+        if let Some(sel) = active_selection {
+            let sel_style = Style::default()
+                .bg(theme.preview_sel_bg)
+                .fg(theme.preview_sel_fg);
+            let cursor_style = Style::default()
+                .bg(theme.accent)
+                .fg(theme.badge_fg)
+                .add_modifier(Modifier::BOLD);
+            apply_selection_highlight(&mut full_text, sel, sel_style, cursor_style);
+        }
+        (full_text, scroll_y)
+    } else {
+        let cached_lines = state
+            .preview_cache
+            .as_ref()
+            .map(|c| c.lines.as_slice())
+            .unwrap_or(&[]);
+        (slice_visible_lines(cached_lines, scroll_y, inner.height), 0)
+    };
+
+    if has_search && !preview_search_editing && !has_selection {
         let count_str = format_search_match_count(
             state.preview_search_matches.len(),
             state.preview_search_index,
@@ -1476,19 +1617,6 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
             ))
             .alignment(Alignment::Left),
         );
-    }
-
-    if let Some(sel) = state.preview_selection {
-        if sel.is_non_empty() {
-            let sel_style = Style::default()
-                .bg(theme.preview_sel_bg)
-                .fg(theme.preview_sel_fg);
-            let cursor_style = Style::default()
-                .bg(theme.accent)
-                .fg(theme.badge_fg)
-                .add_modifier(Modifier::BOLD);
-            apply_selection_highlight(&mut preview_text, sel, sel_style, cursor_style);
-        }
     }
 
     frame.render_widget(block, area);
@@ -1534,7 +1662,7 @@ fn render_preview(frame: &mut Frame, state: &mut AppState, area: Rect, theme: &T
             note_rect,
         );
     }
-    let mut paragraph = Paragraph::new(preview_text).scroll((scroll_y, 0));
+    let mut paragraph = Paragraph::new(preview_text).scroll((render_scroll_y, 0));
     if theme.preview_bg != Color::Reset {
         paragraph = paragraph.style(Style::default().bg(theme.preview_bg));
     }
@@ -4960,16 +5088,25 @@ fn compact_path(raw_path: &str) -> String {
     trimmed.to_string()
 }
 
-fn format_elapsed(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let secs = now.signed_duration_since(since).num_seconds().max(0);
+pub(crate) fn elapsed_display_bucket(since: DateTime<Utc>, at: DateTime<Utc>) -> (u8, i64) {
+    let secs = at.signed_duration_since(since).num_seconds().max(0);
     if secs < 60 {
-        format!("{secs}s")
+        (0, secs)
     } else if secs < 3600 {
-        format!("{}m", secs / 60)
+        (1, secs / 60)
     } else if secs < 86_400 {
-        format!("{}h", secs / 3600)
+        (2, secs / 3600)
     } else {
-        format!("{}d", secs / 86_400)
+        (3, secs / 86_400)
+    }
+}
+
+fn format_elapsed(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    match elapsed_display_bucket(since, now) {
+        (0, secs) => format!("{secs}s"),
+        (1, mins) => format!("{mins}m"),
+        (2, hours) => format!("{hours}h"),
+        (_, days) => format!("{days}d"),
     }
 }
 
@@ -5289,4 +5426,96 @@ fn truncate_to_width(input: &str, max_width: usize) -> String {
     }
     out.push_str("...");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentKind, AgentState, DetectionSource, RawPane};
+
+    fn sample_tracked_pane(ansi: &str, history: Option<&str>, alt_on: bool) -> TrackedPane {
+        let now = Utc::now();
+        TrackedPane {
+            key: PaneKey::new("remote-a", "%1"),
+            raw: RawPane {
+                pane_id: "%1".to_string(),
+                session_name: "work".to_string(),
+                pane_alternate_on: alt_on,
+                captured_ansi: Some(ansi.to_string()),
+                history_text: history.map(ToString::to_string),
+                ..RawPane::default()
+            },
+            agent: AgentKind::Claude,
+            state: AgentState::Idle,
+            source: DetectionSource::Heuristic,
+            reason: "idle".to_string(),
+            tokens: None,
+            state_since: now,
+            unacked_done: false,
+            last_seen: now,
+        }
+    }
+
+    #[test]
+    fn preview_cache_key_hits_for_identical_inputs_and_invalidates_on_changes() {
+        let p1 = sample_tracked_pane("line 1\nline 2", Some("hist"), true);
+        let p1_clone = sample_tracked_pane("line 1\nline 2", Some("hist"), true);
+        let k1 =
+            PreviewCacheKey::for_pane(&p1, 80, 80, ThemeName::Terminal, PreviewColorMode::Adapt);
+        let k1_same = PreviewCacheKey::for_pane(
+            &p1_clone,
+            80,
+            80,
+            ThemeName::Terminal,
+            PreviewColorMode::Adapt,
+        );
+        assert_eq!(k1, k1_same);
+
+        let p_changed_ansi = sample_tracked_pane("line 1\nline 3", Some("hist"), true);
+        assert_ne!(
+            k1,
+            PreviewCacheKey::for_pane(
+                &p_changed_ansi,
+                80,
+                80,
+                ThemeName::Terminal,
+                PreviewColorMode::Adapt
+            )
+        );
+        assert_ne!(
+            k1,
+            PreviewCacheKey::for_pane(&p1, 100, 100, ThemeName::Terminal, PreviewColorMode::Adapt)
+        );
+        assert_ne!(
+            k1,
+            PreviewCacheKey::for_pane(&p1, 80, 0, ThemeName::Terminal, PreviewColorMode::Adapt)
+        );
+        assert_ne!(
+            k1,
+            PreviewCacheKey::for_pane(&p1, 80, 80, ThemeName::Midnight, PreviewColorMode::Adapt)
+        );
+        assert_ne!(
+            k1,
+            PreviewCacheKey::for_pane(
+                &p1,
+                80,
+                80,
+                ThemeName::Terminal,
+                PreviewColorMode::Passthrough
+            )
+        );
+    }
+
+    #[test]
+    fn slice_visible_lines_returns_only_viewport_window() {
+        let lines: Vec<Line<'static>> = (0..100).map(|i| Line::from(format!("row-{i}"))).collect();
+        let sliced = slice_visible_lines(&lines, 25, 10);
+        assert_eq!(sliced.lines.len(), 10);
+        assert_eq!(sliced.lines[0].to_string(), "row-25");
+        assert_eq!(sliced.lines[9].to_string(), "row-34");
+
+        let clamped = slice_visible_lines(&lines, 95, 10);
+        assert_eq!(clamped.lines.len(), 5);
+        assert_eq!(clamped.lines[0].to_string(), "row-95");
+    }
 }

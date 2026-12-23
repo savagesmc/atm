@@ -37,6 +37,64 @@ pub struct ProbeOptions<'a> {
     pub deep_capture_lines: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CachedPaneBlob {
+    pub checksum: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProbeCaptureCache {
+    pub captures: HashMap<String, CachedPaneBlob>,
+    pub histories: HashMap<String, CachedPaneBlob>,
+}
+
+impl ProbeCaptureCache {
+    pub fn clear(&mut self) {
+        self.captures.clear();
+        self.histories.clear();
+    }
+
+    fn capture_checksums_arg(&self, deep_ids: &[&str]) -> String {
+        let mut out = String::new();
+        for id in deep_ids {
+            if let Some(blob) = self.captures.get(*id) {
+                if is_safe_pane_id(id) && is_safe_checksum(&blob.checksum) {
+                    if out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(id);
+                    out.push('=');
+                    out.push_str(&blob.checksum);
+                    out.push(' ');
+                }
+            }
+        }
+        out
+    }
+
+    fn history_checksum_for(&self, pane_id: Option<&str>) -> &str {
+        let Some(id) = pane_id else {
+            return "";
+        };
+        match self.histories.get(id) {
+            Some(blob) if is_safe_checksum(&blob.checksum) => blob.checksum.as_str(),
+            _ => "",
+        }
+    }
+
+    fn prune(&mut self, live_pane_ids: &HashSet<&str>) {
+        self.captures
+            .retain(|pane_id, _| live_pane_ids.contains(pane_id.as_str()));
+        self.histories
+            .retain(|pane_id, _| live_pane_ids.contains(pane_id.as_str()));
+    }
+}
+
+fn is_safe_checksum(ck: &str) -> bool {
+    !ck.is_empty() && ck.bytes().all(|b| b.is_ascii_digit() || b == b':')
+}
+
 pub fn generate_sentinel() -> String {
     let state = RandomState::new();
     let mut hasher = state.build_hasher();
@@ -67,6 +125,14 @@ pub fn shell_quote(raw: &str) -> String {
 }
 
 pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
+    build_probe_script_with_cache(sentinel, opts, None)
+}
+
+pub fn build_probe_script_with_cache(
+    sentinel: &str,
+    opts: &ProbeOptions<'_>,
+    cache: Option<&ProbeCaptureCache>,
+) -> String {
     let tmux_bin = opts
         .tmux_bin
         .map(str::trim)
@@ -91,6 +157,12 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
         .map(|s| s.trim())
         .filter(|id| is_safe_pane_id(id) && Some(*id) != deep_pane)
         .collect();
+
+    let mut all_deep: Vec<&str> = Vec::new();
+    if let Some(id) = deep_pane {
+        all_deep.push(id);
+    }
+    all_deep.extend(extra_deep.iter().copied());
 
     let mut known_ids: Vec<&str> = opts
         .known_pane_ids
@@ -143,11 +215,21 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
         opts.deep_capture_lines.clamp(200, 4000)
     };
 
+    let cache_enabled = if cache.is_some() { 1 } else { 0 };
+    let prev_cap_cks = cache
+        .map(|c| c.capture_checksums_arg(&all_deep))
+        .unwrap_or_default();
+    let prev_hist_ck = cache
+        .map(|c| c.history_checksum_for(deep_pane).to_string())
+        .unwrap_or_default();
+
     let quoted_sentinel = shell_quote(sentinel);
     let quoted_known = shell_quote(&known_joined);
     let quoted_deep_pane = shell_quote(deep_pane.unwrap_or(""));
     let quoted_extra_deep = shell_quote(&extra_deep_joined);
     let quoted_deep_start = shell_quote(&deep_start_arg);
+    let quoted_prev_cap_cks = shell_quote(&prev_cap_cks);
+    let quoted_prev_hist_ck = shell_quote(&prev_hist_ck);
     let quoted_meta_py = shell_quote(&assembled_metadata_python());
     let quoted_history_py = shell_quote(&assembled_history_python());
 
@@ -155,8 +237,53 @@ pub fn build_probe_script(sentinel: &str, opts: &ProbeOptions<'_>) -> String {
 
     format!(
         r##"{path_export}S={quoted_sentinel}
+CACHE_ENABLED={cache_enabled}
+HAS_CKSUM=0
+if [ "$CACHE_ENABLED" -eq 1 ] && command -v cksum >/dev/null 2>&1; then
+  HAS_CKSUM=1
+fi
+PREV_CAP_CKS={quoted_prev_cap_cks}
+PREV_HIST_CK={quoted_prev_hist_ck}
 run_tmux() {{
   {quoted_bin}{socket_clause} "$@"
+}}
+lookup_prev_ck() {{
+  case "$1" in
+    *" $2="*)
+      _rest=${{1#*" $2="}}
+      printf '%s' "${{_rest%% *}}"
+      ;;
+  esac
+}}
+emit_cached_section() {{
+  _tag="$1"
+  _pane="$2"
+  _prev="$3"
+  _raw="$4"
+  if [ "$HAS_CKSUM" -eq 1 ]; then
+    _ck=$(printf '%s' "$_raw" | cksum 2>/dev/null | awk '{{print $1 ":" $2}}')
+    if [ -n "$_ck" ] && [ -n "$_prev" ] && [ "$_ck" = "$_prev" ]; then
+      printf '%s %s_UNCHANGED %s %s\n' "$S" "$_tag" "$_pane" "$_ck"
+      return
+    fi
+    if [ -n "$_ck" ]; then
+      printf '%s %s_CK %s %s\n' "$S" "$_tag" "$_pane" "$_ck"
+      printf '%s' "$_raw"
+      case "$_raw" in
+        ""|*"
+") ;;
+        *) printf '\n' ;;
+      esac
+      return
+    fi
+  fi
+  printf '%s %s %s\n' "$S" "$_tag" "$_pane"
+  printf '%s' "$_raw"
+  case "$_raw" in
+    ""|*"
+") ;;
+    *) printf '\n' ;;
+  esac
 }}
 printf '%s VERSION\n' "$S"
 run_tmux -V 2>/dev/null || true
@@ -211,16 +338,36 @@ if [ -n "$PANES_OUT" ]; then
   fi
   printf '%s\n' "$PANE_IDS" | while IFS= read -r PANE_ID; do
     [ -n "$PANE_ID" ] || continue
-    printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
     if [ -n "$DEEP_PANE_ID" ] && [ "$PANE_ID" = "$DEEP_PANE_ID" ]; then
-      if [ -n "$DEEP_ALT_ROW" ]; then
-        run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null || true
+      if [ "$HAS_CKSUM" -eq 1 ]; then
+        if [ -n "$DEEP_ALT_ROW" ]; then
+          _cap=$(run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null; printf x)
+        else
+          _cap=$(run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null; printf x)
+        fi
+        _cap=${{_cap%x}}
+        _prev=$(lookup_prev_ck "$PREV_CAP_CKS" "$PANE_ID")
+        emit_cached_section CAPTURE "$PANE_ID" "$_prev" "$_cap"
       else
-        run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
+        printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
+        if [ -n "$DEEP_ALT_ROW" ]; then
+          run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null || true
+        else
+          run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
+        fi
       fi
     elif [ -n "$EXTRA_DEEP_PANES" ] && case "$EXTRA_DEEP_PANES" in *" $PANE_ID "*) true ;; *) false ;; esac; then
-      run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
+      if [ "$HAS_CKSUM" -eq 1 ]; then
+        _cap=$(run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null; printf x)
+        _cap=${{_cap%x}}
+        _prev=$(lookup_prev_ck "$PREV_CAP_CKS" "$PANE_ID")
+        emit_cached_section CAPTURE "$PANE_ID" "$_prev" "$_cap"
+      else
+        printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
+        run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
+      fi
     else
+      printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
       run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
     fi
   done
@@ -230,8 +377,14 @@ if [ -n "$PANES_OUT" ]; then
     (printf '%s\n---ATM_META_SPLIT---\n%s\n' "$PANES_OUT" "$PS_OUT") | python3 -c {quoted_meta_py} "$HOME" "${{XDG_DATA_HOME:-}}" 2>/dev/null || true
   fi
   if [ -n "$DEEP_ALT_ROW" ] && command -v python3 >/dev/null 2>&1; then
-    printf '%s HISTORY %s\n' "$S" "$DEEP_PANE_ID"
-    printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
+    if [ "$HAS_CKSUM" -eq 1 ]; then
+      _hist=$(printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null; printf x)
+      _hist=${{_hist%x}}
+      emit_cached_section HISTORY "$DEEP_PANE_ID" "$PREV_HIST_CK" "$_hist"
+    else
+      printf '%s HISTORY %s\n' "$S" "$DEEP_PANE_ID"
+      printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
+    fi
   fi
 fi
 printf '%s END\n' "$S"
@@ -391,6 +544,15 @@ enum Section {
 }
 
 pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<HostProbeResult> {
+    parse_probe_output_with_cache(host, sentinel, stdout, None)
+}
+
+pub fn parse_probe_output_with_cache(
+    host: &str,
+    sentinel: &str,
+    stdout: &str,
+    mut cache: Option<&mut ProbeCaptureCache>,
+) -> Result<HostProbeResult> {
     if sentinel.is_empty() {
         bail!("probe sentinel must not be empty");
     }
@@ -406,7 +568,11 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
     let mut agent_meta_lines: Vec<&str> = Vec::new();
     let mut opencode_db_lines: Vec<&str> = Vec::new();
     let mut captures: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut capture_cks: HashMap<String, String> = HashMap::new();
+    let mut capture_unchanged: HashMap<String, String> = HashMap::new();
     let mut histories: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut history_cks: HashMap<String, String> = HashMap::new();
+    let mut history_unchanged: HashMap<String, String> = HashMap::new();
 
     for line in stdout.lines() {
         if let Some(header) = line.strip_prefix(&prefix) {
@@ -446,12 +612,50 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
                 section = Section::None;
                 continue;
             }
+            if let Some(rest) = header.strip_prefix("CAPTURE_UNCHANGED ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(pane_id), Some(ck)) = (parts.next(), parts.next()) {
+                    seen_sentinel = true;
+                    section = Section::None;
+                    capture_unchanged.insert(pane_id.to_string(), ck.to_string());
+                    continue;
+                }
+            }
+            if let Some(rest) = header.strip_prefix("CAPTURE_CK ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(pane_id), Some(ck)) = (parts.next(), parts.next()) {
+                    seen_sentinel = true;
+                    section = Section::Capture(pane_id.to_string());
+                    captures.entry(pane_id.to_string()).or_default();
+                    capture_cks.insert(pane_id.to_string(), ck.to_string());
+                    continue;
+                }
+            }
             if let Some(pane_id) = header.strip_prefix("CAPTURE ") {
                 let pane_id = pane_id.trim();
                 if !pane_id.is_empty() {
                     seen_sentinel = true;
                     section = Section::Capture(pane_id.to_string());
                     captures.entry(pane_id.to_string()).or_default();
+                    continue;
+                }
+            }
+            if let Some(rest) = header.strip_prefix("HISTORY_UNCHANGED ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(pane_id), Some(ck)) = (parts.next(), parts.next()) {
+                    seen_sentinel = true;
+                    section = Section::None;
+                    history_unchanged.insert(pane_id.to_string(), ck.to_string());
+                    continue;
+                }
+            }
+            if let Some(rest) = header.strip_prefix("HISTORY_CK ") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(pane_id), Some(ck)) = (parts.next(), parts.next()) {
+                    seen_sentinel = true;
+                    section = Section::History(pane_id.to_string());
+                    histories.entry(pane_id.to_string()).or_default();
+                    history_cks.insert(pane_id.to_string(), ck.to_string());
                     continue;
                 }
             }
@@ -507,13 +711,62 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
         }
         if let Some(mut pane) = parse_pane_line(line) {
             pane.child_commands = collect_descendants(pane.pane_pid, &children_by_ppid, 4);
-            if let Some(captured_lines) = captures.remove(&pane.pane_id) {
-                pane.captured_ansi = Some(captured_lines.join("\n"));
+            if let Some(ck) = capture_unchanged.remove(&pane.pane_id) {
+                if let Some(blob) = cache
+                    .as_deref()
+                    .and_then(|c| c.captures.get(&pane.pane_id))
+                    .filter(|b| b.checksum == ck)
+                {
+                    pane.captured_ansi = Some(blob.content.clone());
+                }
+            } else if let Some(captured_lines) = captures.remove(&pane.pane_id) {
+                let joined = captured_lines.join("\n");
+                if let Some(c) = cache.as_deref_mut() {
+                    if let Some(ck) = capture_cks.remove(&pane.pane_id) {
+                        c.captures.insert(
+                            pane.pane_id.clone(),
+                            CachedPaneBlob {
+                                checksum: ck,
+                                content: joined.clone(),
+                            },
+                        );
+                    } else {
+                        c.captures.remove(&pane.pane_id);
+                    }
+                }
+                pane.captured_ansi = Some(joined);
             }
-            if let Some(history_lines) = histories.remove(&pane.pane_id) {
+            if let Some(ck) = history_unchanged.remove(&pane.pane_id) {
+                if let Some(blob) = cache
+                    .as_deref()
+                    .and_then(|c| c.histories.get(&pane.pane_id))
+                    .filter(|b| b.checksum == ck)
+                {
+                    if !blob.content.trim().is_empty() {
+                        pane.history_text = Some(blob.content.clone());
+                    }
+                }
+            } else if let Some(history_lines) = histories.remove(&pane.pane_id) {
                 let joined = history_lines.join("\n");
+                if let Some(c) = cache.as_deref_mut() {
+                    if let Some(ck) = history_cks.remove(&pane.pane_id) {
+                        c.histories.insert(
+                            pane.pane_id.clone(),
+                            CachedPaneBlob {
+                                checksum: ck,
+                                content: joined.clone(),
+                            },
+                        );
+                    } else {
+                        c.histories.remove(&pane.pane_id);
+                    }
+                }
                 if !joined.trim().is_empty() {
                     pane.history_text = Some(joined);
+                }
+            } else if !pane.pane_alternate_on {
+                if let Some(c) = cache.as_deref_mut() {
+                    c.histories.remove(&pane.pane_id);
                 }
             }
             if let Some(metas) = agent_meta_by_pane.remove(&pane.pane_id) {
@@ -534,6 +787,11 @@ pub fn parse_probe_output(host: &str, sentinel: &str, stdout: &str) -> Result<Ho
             }
             panes.push(pane);
         }
+    }
+
+    if let Some(c) = cache {
+        let live_ids: HashSet<&str> = panes.iter().map(|p| p.pane_id.as_str()).collect();
+        c.prune(&live_ids);
     }
 
     let unmanaged_agents =
