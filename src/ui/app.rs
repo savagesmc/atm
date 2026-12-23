@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use ratatui::layout::Rect;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -16,9 +17,10 @@ use crate::handoff::{
 use crate::launch::{InstalledAgent, LaunchRequest};
 use crate::model::{HostHealth, PaneKey, TrackedPane};
 use crate::state::{SessionMeta, SessionMetaStore};
-use crate::supervisor::DashboardSnapshot;
+use crate::supervisor::{DashboardSnapshot, HostInfo};
 use crate::ui::diff_view::DiffViewState;
 use crate::ui::launch_modal::LaunchModalState;
+use crate::ui::render::{elapsed_display_bucket, PreviewRenderCache};
 use crate::ui::theme::{PreviewColorMode, ThemeName};
 
 const TOAST_INFO_DURATION: Duration = Duration::from_secs(4);
@@ -344,6 +346,8 @@ pub struct AppState {
     pub preview_soft_wrapped: Vec<bool>,
     pub preview_soft_wrap_kinds: Vec<SoftWrapKind>,
     pub preview_synthetic_indents: Vec<usize>,
+    pub(crate) preview_cache: Option<PreviewRenderCache>,
+    pub(crate) pinned_preview_cache: Option<PreviewRenderCache>,
     pub last_synced_pane_size: Option<(PaneKey, u16, u16)>,
     pub resize_sync_not_before: Option<Instant>,
 }
@@ -408,23 +412,37 @@ impl AppState {
             preview_soft_wrapped: Vec::new(),
             preview_soft_wrap_kinds: Vec::new(),
             preview_synthetic_indents: Vec::new(),
+            preview_cache: None,
+            pinned_preview_cache: None,
             last_synced_pane_size: None,
             resize_sync_not_before: None,
         }
     }
 
     pub fn update_snapshot(&mut self, snapshot: DashboardSnapshot) {
+        let _ = self.apply_snapshot(snapshot);
+    }
+
+    /// Replaces the current dashboard snapshot and returns `true` only when
+    /// visible host, pane, conflict, or PR state changed (ignoring poll timestamps).
+    pub fn apply_snapshot(&mut self, snapshot: DashboardSnapshot) -> bool {
+        let changed = snapshot_materially_changed(&self.snapshot, &snapshot);
         self.snapshot = snapshot;
         let pending = self.pending_select_key.as_ref();
         self.composer_drafts.retain(|key, _| {
             pending == Some(key) || self.snapshot.panes.iter().any(|p| &p.key == key)
         });
+        let prev_selected = self.selected_key.clone();
+        let prev_pinned = self.pinned_pane_key.clone();
+        let prev_focus = self.focus;
+        let prev_modal_target = self.modal_target.clone();
         self.reconcile_selection();
         if let Some(pinned) = &self.pinned_pane_key {
             if !self.snapshot.panes.iter().any(|p| &p.key == pinned) {
                 self.pinned_pane_key = None;
                 self.pinned_preview_scroll = None;
                 self.last_pinned_preview_max_scroll = 0;
+                self.pinned_preview_cache = None;
                 if self.focus == FocusedPane::PinnedPreview {
                     self.focus = FocusedPane::Preview;
                 }
@@ -434,6 +452,27 @@ impl AppState {
             self.focus = FocusedPane::Preview;
         }
         self.reconcile_modal_target();
+        changed
+            || self.selected_key != prev_selected
+            || self.pinned_pane_key != prev_pinned
+            || self.focus != prev_focus
+            || self.modal_target != prev_modal_target
+    }
+
+    /// Returns `true` when the 1-second UI timer actually affects rendered output
+    /// (expiring toast, pending resize sync, or a pane elapsed label crossing a unit boundary).
+    pub fn needs_periodic_redraw(
+        &self,
+        now_utc: DateTime<Utc>,
+        last_draw_utc: DateTime<Utc>,
+    ) -> bool {
+        if self.status_toast.is_some() || self.resize_sync_not_before.is_some() {
+            return true;
+        }
+        self.snapshot.panes.iter().any(|pane| {
+            elapsed_display_bucket(pane.state_since, now_utc)
+                != elapsed_display_bucket(pane.state_since, last_draw_utc)
+        })
     }
 
     pub fn visible_panes(&self) -> Vec<&TrackedPane> {
@@ -3189,4 +3228,132 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(idx, _)| idx)
         .unwrap_or(s.len())
+}
+
+fn host_info_materially_eq(a: &HostInfo, b: &HostInfo) -> bool {
+    a.name == b.name
+        && a.ssh_target == b.ssh_target
+        && a.is_local == b.is_local
+        && a.auto_detected == b.auto_detected
+        && a.health == b.health
+        && a.tmux_version == b.tmux_version
+        && a.agent_count == b.agent_count
+}
+
+fn tracked_pane_materially_eq(a: &TrackedPane, b: &TrackedPane) -> bool {
+    a.key == b.key
+        && a.raw == b.raw
+        && a.agent == b.agent
+        && a.state == b.state
+        && a.source == b.source
+        && a.reason == b.reason
+        && a.tokens == b.tokens
+        && a.state_since == b.state_since
+        && a.unacked_done == b.unacked_done
+}
+
+pub(crate) fn snapshot_materially_changed(
+    prev: &DashboardSnapshot,
+    next: &DashboardSnapshot,
+) -> bool {
+    if prev.hosts.len() != next.hosts.len()
+        || !prev
+            .hosts
+            .iter()
+            .zip(&next.hosts)
+            .all(|(a, b)| host_info_materially_eq(a, b))
+    {
+        return true;
+    }
+    if prev.panes.len() != next.panes.len()
+        || !prev
+            .panes
+            .iter()
+            .zip(&next.panes)
+            .all(|(a, b)| tracked_pane_materially_eq(a, b))
+    {
+        return true;
+    }
+    prev.unmanaged_agents != next.unmanaged_agents
+        || prev.worktree_conflicts != next.worktree_conflicts
+        || prev.pr_statuses != next.pr_statuses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AgentKind, AgentState, DetectionSource, RawPane};
+    use chrono::Duration as ChronoDuration;
+
+    fn sample_snapshot(now: DateTime<Utc>, captured: &str) -> DashboardSnapshot {
+        DashboardSnapshot {
+            hosts: vec![HostInfo {
+                name: "remote-a".to_string(),
+                ssh_target: Some("remote-a".to_string()),
+                is_local: false,
+                auto_detected: false,
+                health: HostHealth::Connected,
+                tmux_version: None,
+                agent_count: 1,
+                last_ok: Some(now),
+            }],
+            panes: vec![TrackedPane {
+                key: PaneKey::new("remote-a", "%1"),
+                raw: RawPane {
+                    pane_id: "%1".to_string(),
+                    session_name: "work".to_string(),
+                    captured_ansi: Some(captured.to_string()),
+                    ..RawPane::default()
+                },
+                agent: AgentKind::Claude,
+                state: AgentState::Idle,
+                source: DetectionSource::Heuristic,
+                reason: "idle".to_string(),
+                tokens: None,
+                state_since: now - ChronoDuration::minutes(5),
+                unacked_done: false,
+                last_seen: now,
+            }],
+            unmanaged_agents: Vec::new(),
+            worktree_conflicts: Vec::new(),
+            pr_statuses: Vec::new(),
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn apply_snapshot_ignores_poll_timestamp_only_updates() {
+        let t0 = Utc::now();
+        let t1 = t0 + ChronoDuration::seconds(2);
+        let mut app = AppState::new();
+
+        assert!(app.apply_snapshot(sample_snapshot(t0, "hello world")));
+
+        let mut same_content = sample_snapshot(t1, "hello world");
+        same_content.panes[0].state_since = app.snapshot.panes[0].state_since;
+        assert!(!app.apply_snapshot(same_content));
+
+        let mut changed_content = sample_snapshot(t1, "hello world updated");
+        changed_content.panes[0].state_since = app.snapshot.panes[0].state_since;
+        assert!(app.apply_snapshot(changed_content));
+    }
+
+    #[test]
+    fn needs_periodic_redraw_only_ticks_when_visible_clock_or_toast_changes() {
+        let base = Utc::now();
+        let mut app = AppState::new();
+        let mut snap = sample_snapshot(base, "idle output");
+        snap.panes[0].state_since = base - ChronoDuration::seconds(130);
+        app.update_snapshot(snap);
+
+        // At 130s -> 131s (both display "2m"), no periodic redraw is needed.
+        assert!(!app.needs_periodic_redraw(base + ChronoDuration::seconds(1), base));
+
+        // Crossing 180s ("2m" -> "3m") requires a redraw.
+        assert!(app.needs_periodic_redraw(base + ChronoDuration::seconds(55), base));
+
+        // Active status toast always triggers periodic redraws so it expires on time.
+        app.set_toast("Saved", false, Instant::now());
+        assert!(app.needs_periodic_redraw(base + ChronoDuration::seconds(1), base));
+    }
 }

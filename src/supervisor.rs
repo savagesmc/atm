@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -754,7 +756,10 @@ fn spawn_host_worker(
 ) {
     tokio::spawn(async move {
         let host = transport.host_name().to_string();
+        let is_local = transport.is_local();
         let mut consecutive_failures: u32 = 0;
+        let mut idle_polls: u32 = 0;
+        let mut last_fingerprint: Option<u64> = None;
 
         loop {
             if *stop_rx.borrow() {
@@ -765,6 +770,7 @@ fn spawn_host_worker(
             let known_panes = known_panes_rx.borrow().clone();
             let deep_panes_for_host =
                 watched_panes_for_host(&watched_panes_rx.borrow_and_update(), &host);
+            let has_watched_pane = !deep_panes_for_host.is_empty();
 
             let probe_result = tokio::select! {
                 biased;
@@ -780,6 +786,14 @@ fn spawn_host_worker(
             let wait = match probe_result {
                 Ok(result) => {
                     consecutive_failures = 0;
+                    let has_any_panes = !result.panes.is_empty();
+                    let fp = probe_activity_fingerprint(&result);
+                    if last_fingerprint == Some(fp) {
+                        idle_polls = idle_polls.saturating_add(1);
+                    } else {
+                        last_fingerprint = Some(fp);
+                        idle_polls = 0;
+                    }
                     if cmd_tx
                         .send(CoordinatorMsg::ProbeSucceeded {
                             host: host.clone(),
@@ -789,10 +803,18 @@ fn spawn_host_worker(
                     {
                         break;
                     }
-                    poll_interval
+                    adaptive_poll_interval(
+                        poll_interval,
+                        is_local,
+                        has_watched_pane,
+                        has_any_panes,
+                        idle_polls,
+                    )
                 }
                 Err(err) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
+                    idle_polls = 0;
+                    last_fingerprint = None;
                     if cmd_tx
                         .send(CoordinatorMsg::ProbeFailed {
                             host: host.clone(),
@@ -812,6 +834,7 @@ fn spawn_host_worker(
 
             if refresh_epoch.load(Ordering::SeqCst) != epoch_before {
                 consecutive_failures = 0;
+                idle_polls = 0;
                 continue;
             }
 
@@ -827,6 +850,7 @@ fn spawn_host_worker(
                     .any(|id| !deep_panes_for_host.contains(id))
                 {
                     consecutive_failures = 0;
+                    idle_polls = 0;
                     break;
                 }
 
@@ -840,6 +864,7 @@ fn spawn_host_worker(
                     }
                     _ = &mut notified => {
                         consecutive_failures = 0;
+                        idle_polls = 0;
                         break;
                     }
                     changed = watched_panes_rx.changed() => {
@@ -860,6 +885,49 @@ fn spawn_host_worker(
 
         debug!(host = %host, "host worker stopped");
     });
+}
+
+fn probe_activity_fingerprint(result: &HostProbeResult) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    result.panes.len().hash(&mut hasher);
+    result.unmanaged_agents.len().hash(&mut hasher);
+    for pane in &result.panes {
+        pane.pane_id.hash(&mut hasher);
+        pane.pane_current_command.hash(&mut hasher);
+        pane.pane_title.hash(&mut hasher);
+        pane.pane_last_output_time.hash(&mut hasher);
+        pane.hook_state.hash(&mut hasher);
+        pane.hook_ts.hash(&mut hasher);
+        pane.hook_detail.hash(&mut hasher);
+        pane.pane_alternate_on.hash(&mut hasher);
+        pane.captured_ansi.hash(&mut hasher);
+        pane.history_text.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn adaptive_poll_interval(
+    base: Duration,
+    is_local: bool,
+    has_watched_pane: bool,
+    has_any_panes: bool,
+    idle_polls: u32,
+) -> Duration {
+    const MIN_ADAPTIVE_BASE: Duration = Duration::from_millis(500);
+    if is_local || base < MIN_ADAPTIVE_BASE || idle_polls < 2 {
+        return base;
+    }
+    if has_watched_pane {
+        if idle_polls < 4 {
+            return base;
+        }
+        return base.saturating_mul(2).min(Duration::from_secs(3)).max(base);
+    }
+    if has_any_panes {
+        base.saturating_mul(3).min(Duration::from_secs(5)).max(base)
+    } else {
+        base.saturating_mul(4).min(Duration::from_secs(6)).max(base)
+    }
 }
 
 fn watched_panes_for_host(watched: &HashSet<PaneKey>, host: &str) -> Vec<String> {
@@ -1839,5 +1907,40 @@ mod tests {
         assert!(host_b.recorded_deep_captures().iter().all(Option::is_none));
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn adaptive_poll_interval_scales_idle_remote_hosts_and_preserves_local_and_fast_tests() {
+        let base = Duration::from_millis(1500);
+
+        // Local host always stays at base interval.
+        assert_eq!(adaptive_poll_interval(base, true, false, false, 10), base);
+
+        // Short test intervals (<500ms) never back off.
+        let fast = Duration::from_millis(200);
+        assert_eq!(adaptive_poll_interval(fast, false, false, false, 10), fast);
+
+        // Active / newly idle remote hosts stay at base interval.
+        assert_eq!(adaptive_poll_interval(base, false, false, true, 0), base);
+        assert_eq!(adaptive_poll_interval(base, false, false, true, 1), base);
+
+        // Watched remote host stays responsive for 4 unchanged polls, then gently doubles to 3s.
+        assert_eq!(adaptive_poll_interval(base, false, true, true, 3), base);
+        assert_eq!(
+            adaptive_poll_interval(base, false, true, true, 4),
+            Duration::from_secs(3)
+        );
+
+        // Unwatched remote host with idle agents relaxes to 4.5s (capped at 5s).
+        assert_eq!(
+            adaptive_poll_interval(base, false, false, true, 2),
+            Duration::from_millis(4500)
+        );
+
+        // Unwatched empty remote host (0 panes) relaxes to 6s.
+        assert_eq!(
+            adaptive_poll_interval(base, false, false, false, 2),
+            Duration::from_secs(6)
+        );
     }
 }

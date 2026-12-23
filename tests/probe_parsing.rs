@@ -1010,3 +1010,121 @@ fn probe_script_discovers_tmux_from_fallback_path_when_ssh_path_is_minimal() {
     assert_eq!(parsed.panes.len(), 1);
     assert_eq!(parsed.panes[0].pane_id, "%7");
 }
+
+#[cfg(unix)]
+#[test]
+fn probe_script_hash_gates_unchanged_deep_capture_and_restores_from_cache() {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    use atm::transport::probe_script::{
+        build_probe_script_with_cache, parse_probe_output_with_cache, ProbeCaptureCache,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let local_bin = temp.path().join(".local/bin");
+    fs::create_dir_all(&local_bin).expect("mkdir .local/bin");
+    let capture_file = temp.path().join("capture.txt");
+    let initial_body = "line 1\nUNIQUE_DEEP_SCROLLBACK_PAYLOAD_ALPHA\nline 3\n";
+    fs::write(&capture_file, initial_body).expect("write initial capture");
+
+    let fake_tmux = local_bin.join("atm-fake-tmux-cache");
+    let pane_row =
+        "work\t1\t0\tclaude\t0\t%9\t0\t5151\tzsh\tclaude\t/tmp/demo\t\t\t\t\t\t\t\t\t\t\t0";
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = \"-u\" ] && shift\ncase \"$1\" in\n  -V) echo 'tmux 3.8a' ;;\n  list-panes) printf '%s\\n' '{pane_row}' ;;\n  capture-pane) cat '{}' ;;\nesac\n",
+            capture_file.display()
+        ),
+    )
+    .expect("write fake tmux");
+    fs::set_permissions(&fake_tmux, fs::Permissions::from_mode(0o755)).expect("chmod tmux");
+
+    let run_probe = |sentinel: &str,
+                     deep_pane: Option<&str>,
+                     cache: &mut ProbeCaptureCache|
+     -> (String, atm::model::HostProbeResult) {
+        let script = build_probe_script_with_cache(
+            sentinel,
+            &ProbeOptions {
+                tmux_bin: Some("atm-fake-tmux-cache"),
+                known_pane_ids: &["%9".to_string()],
+                deep_capture_pane: deep_pane,
+                deep_capture_lines: 2000,
+                ..ProbeOptions::default()
+            },
+            Some(cache),
+        );
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(script.as_bytes())
+            .expect("write script");
+        let out = child.wait_with_output().expect("wait sh");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        let parsed = parse_probe_output_with_cache("remote-box", sentinel, &stdout, Some(cache))
+            .expect("parse cached probe");
+        (stdout, parsed)
+    };
+
+    let mut cache = ProbeCaptureCache::default();
+
+    // 1. Cold cache: emits CAPTURE_CK + full body and populates cache.
+    let (stdout1, parsed1) = run_probe("__ATM_CK_1__", Some("%9"), &mut cache);
+    assert!(stdout1.contains("__ATM_CK_1__ CAPTURE_CK %9 "));
+    assert!(stdout1.contains("UNIQUE_DEEP_SCROLLBACK_PAYLOAD_ALPHA"));
+    assert_eq!(
+        parsed1.panes[0].captured_ansi.as_deref(),
+        Some("line 1\nUNIQUE_DEEP_SCROLLBACK_PAYLOAD_ALPHA\nline 3")
+    );
+    assert!(cache.captures.contains_key("%9"));
+
+    // 2. Warm cache with unchanged pane: emits CAPTURE_UNCHANGED without retransmitting body,
+    //    and restores identical captured_ansi from cache.
+    let (stdout2, parsed2) = run_probe("__ATM_CK_2__", Some("%9"), &mut cache);
+    assert!(
+        stdout2.contains("__ATM_CK_2__ CAPTURE_UNCHANGED %9 "),
+        "expected CAPTURE_UNCHANGED in stdout:\n{stdout2}"
+    );
+    assert!(
+        !stdout2.contains("UNIQUE_DEEP_SCROLLBACK_PAYLOAD_ALPHA"),
+        "unchanged payload should not be retransmitted over SSH"
+    );
+    assert_eq!(
+        parsed2.panes[0].captured_ansi,
+        parsed1.panes[0].captured_ansi
+    );
+
+    // 3. Content changes: emits CAPTURE_CK with new payload and updates cache.
+    fs::write(&capture_file, "line 1\nUPDATED_PAYLOAD_BETA\nline 3\n").expect("update capture");
+    let (stdout3, parsed3) = run_probe("__ATM_CK_3__", Some("%9"), &mut cache);
+    assert!(stdout3.contains("__ATM_CK_3__ CAPTURE_CK %9 "));
+    assert!(stdout3.contains("UPDATED_PAYLOAD_BETA"));
+    assert_eq!(
+        parsed3.panes[0].captured_ansi.as_deref(),
+        Some("line 1\nUPDATED_PAYLOAD_BETA\nline 3")
+    );
+
+    // 4. Deselected (shallow capture): evicts cached deep capture so re-selecting later fetches fresh.
+    let (stdout4, _) = run_probe("__ATM_CK_4__", None, &mut cache);
+    assert!(stdout4.contains("__ATM_CK_4__ CAPTURE %9"));
+    assert!(!cache.captures.contains_key("%9"));
+}
