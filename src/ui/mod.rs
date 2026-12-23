@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event,
@@ -322,6 +323,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
 
     let config = Arc::new(config);
     let mut needs_redraw = true;
+    let mut last_draw_utc = Utc::now();
     let mut loop_result: Result<()> = Ok(());
 
     loop {
@@ -331,6 +333,7 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
 
         if needs_redraw {
             let now = Instant::now();
+            last_draw_utc = Utc::now();
             app.clear_expired_toast(now);
             if let Err(err) = terminal
                 .draw(|frame| render::draw(frame, &mut app, now))
@@ -466,9 +469,10 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                     break;
                 }
                 let snapshot = supervisor.snapshot_rx.borrow_and_update().clone();
-                app.update_snapshot(snapshot);
+                if app.apply_snapshot(snapshot) {
+                    needs_redraw = true;
+                }
                 supervisor.set_watched_panes(app.watched_pane_keys());
-                needs_redraw = true;
             }
             maybe_sup_event = supervisor.events_rx.recv() => {
                 if let Ok(sup_event) = maybe_sup_event {
@@ -673,7 +677,9 @@ pub async fn run_tui(config: Config, extra_hosts: Vec<String>) -> Result<()> {
                 }
             }
             _ = ui_tick.tick() => {
-                needs_redraw = true;
+                if app.needs_periodic_redraw(Utc::now(), last_draw_utc) {
+                    needs_redraw = true;
+                }
             }
         }
     }

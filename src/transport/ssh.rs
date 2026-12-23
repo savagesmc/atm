@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -12,8 +13,9 @@ use tokio::process::Command;
 
 use crate::model::HostProbeResult;
 use crate::transport::probe_script::{
-    build_probe_script, generate_sentinel, parse_probe_output, remote_path_export_line,
-    shell_quote, ProbeOptions, REMOTE_PATH_FALLBACK_DIRS,
+    build_probe_script_with_cache, generate_sentinel, parse_probe_output_with_cache,
+    remote_path_export_line, shell_quote, ProbeCaptureCache, ProbeOptions,
+    REMOTE_PATH_FALLBACK_DIRS,
 };
 use crate::transport::{validate_upload_path, HostTransport};
 
@@ -49,6 +51,7 @@ pub struct SshTransport {
     tmux_bin: Option<String>,
     tmux_socket: Option<String>,
     control_dir: PathBuf,
+    capture_cache: Arc<Mutex<ProbeCaptureCache>>,
 }
 
 impl SshTransport {
@@ -80,6 +83,7 @@ impl SshTransport {
             tmux_bin,
             tmux_socket,
             control_dir,
+            capture_cache: Arc::new(Mutex::new(ProbeCaptureCache::default())),
         }
     }
 
@@ -320,23 +324,37 @@ impl HostTransport for SshTransport {
         } else {
             &[]
         };
-        let script = build_probe_script(
-            &sentinel,
-            &ProbeOptions {
-                tmux_bin: self.tmux_bin.as_deref(),
-                tmux_socket: self.tmux_socket.as_deref(),
-                known_pane_ids: capture_panes,
-                deep_capture_pane,
-                extra_deep_capture_panes,
-                deep_capture_lines: deep_lines,
-            },
-        );
+        let script = {
+            let cache_guard = self.capture_cache.lock().ok();
+            build_probe_script_with_cache(
+                &sentinel,
+                &ProbeOptions {
+                    tmux_bin: self.tmux_bin.as_deref(),
+                    tmux_socket: self.tmux_socket.as_deref(),
+                    known_pane_ids: capture_panes,
+                    deep_capture_pane,
+                    extra_deep_capture_panes,
+                    deep_capture_lines: deep_lines,
+                },
+                cache_guard.as_deref(),
+            )
+        };
 
-        let stdout = self
+        let stdout = match self
             .run_ssh_command(&["sh", "-s"], Some(script.as_bytes()), SSH_PROBE_TIMEOUT)
-            .await?;
+            .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                if let Ok(mut cache) = self.capture_cache.lock() {
+                    cache.clear();
+                }
+                return Err(err);
+            }
+        };
 
-        parse_probe_output(&self.name, &sentinel, &stdout)
+        let mut cache_guard = self.capture_cache.lock().ok();
+        parse_probe_output_with_cache(&self.name, &sentinel, &stdout, cache_guard.as_deref_mut())
     }
 
     async fn exec_tmux(&self, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String> {
