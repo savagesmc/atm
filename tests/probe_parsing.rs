@@ -618,9 +618,9 @@ fn probe_script_collects_readonly_claude_and_hermes_agent_metadata() {
     fs::create_dir_all(&claude_sessions).expect("mkdir claude sessions");
     fs::create_dir_all(&claude_proj).expect("mkdir claude proj");
     fs::write(
-        claude_sessions.join("4200.json"),
+        claude_sessions.join("942001.json"),
         format!(
-            "{{\"pid\":4200,\"sessionId\":\"ses-exact\",\"cwd\":\"{claude_repo}\",\"tmux\":\"work:@0.%2\",\"status\":\"idle\",\"name\":\"Auth refactor\",\"updatedAt\":9000}}"
+            "{{\"pid\":942001,\"sessionId\":\"ses-exact\",\"cwd\":\"{claude_repo}\",\"tmux\":\"work:@0.%2\",\"status\":\"idle\",\"name\":\"Auth refactor\",\"updatedAt\":9000}}"
         ),
     )
     .expect("write session json");
@@ -687,10 +687,10 @@ con.close()
     fs::create_dir_all(&fake_bin).expect("mkdir bin");
     let fake_tmux = fake_bin.join("tmux");
     let claude_row = format!(
-        "work\t1\t0\tclaude\t0\t%2\t0\t4200\t2.1.352\t✳ Auth refactor\t{claude_repo}\t\t\t\t\t\t\t\t\t\t\t1"
+        "work\t1\t0\tclaude\t0\t%2\t0\t942001\t2.1.352\t✳ Auth refactor\t{claude_repo}\t\t\t\t\t\t\t\t\t\t\t1"
     );
     let hermes_row = format!(
-        "work\t1\t1\thermes\t0\t%3\t0\t4300\thermes\tHermes\t{hermes_repo}\t\t\t\t\t\t\t\t\t\t\t0"
+        "work\t1\t1\thermes\t0\t%3\t0\t943001\thermes\tHermes\t{hermes_repo}\t\t\t\t\t\t\t\t\t\t\t0"
     );
     fs::write(
         &fake_tmux,

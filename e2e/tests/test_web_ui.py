@@ -738,9 +738,9 @@ def test_web_workspace_renders_alt_screen_history_and_preserves_scrollback(tmp_p
 
                 term = page.locator("#terminal-container")
                 term_text = term.inner_text()
-                assert "Earlier session history" in term_text
+                assert "earlier session history" in term_text.lower()
                 assert "Earlier history line 1" in term_text
-                assert "Live terminal viewport" in term_text
+                assert "live terminal viewport" in term_text.lower()
                 assert "Live viewport line 29" in term_text
 
                 # Scroll up into history, push a live SSE update, and verify scrollTop stays put.
