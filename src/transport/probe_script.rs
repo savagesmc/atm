@@ -205,21 +205,30 @@ if [ -n "$PANES_OUT" ]; then
       }}
     }}
   ')
-  DEEP_ALT_ROW=""
+  DEEP_ALT_ROWS=""
+  ALL_DEEP_PANES=""
   if [ -n "$DEEP_PANE_ID" ]; then
-    DEEP_ALT_ROW=$(printf '%s\n' "$PANES_OUT" | awk -F '\t' -v target="$DEEP_PANE_ID" '$6 == target && $22 == "1" {{ print; exit }}')
+    ALL_DEEP_PANES=" $DEEP_PANE_ID "
+  fi
+  if [ -n "$EXTRA_DEEP_PANES" ]; then
+    ALL_DEEP_PANES="${{ALL_DEEP_PANES:- }}${{EXTRA_DEEP_PANES# }}"
+  fi
+  if [ -n "$ALL_DEEP_PANES" ]; then
+    DEEP_ALT_ROWS=$(printf '%s\n' "$PANES_OUT" | awk -F '\t' -v deep="$ALL_DEEP_PANES" 'index(deep, " " $6 " ") > 0 && $22 == "1" {{ print }}')
+  fi
+  DEEP_ALT_IDS=""
+  if [ -n "$DEEP_ALT_ROWS" ]; then
+    DEEP_ALT_IDS=" $(printf '%s\n' "$DEEP_ALT_ROWS" | awk -F '\t' '{{ printf "%s ", $6 }}')"
   fi
   printf '%s\n' "$PANE_IDS" | while IFS= read -r PANE_ID; do
     [ -n "$PANE_ID" ] || continue
     printf '%s CAPTURE %s\n' "$S" "$PANE_ID"
-    if [ -n "$DEEP_PANE_ID" ] && [ "$PANE_ID" = "$DEEP_PANE_ID" ]; then
-      if [ -n "$DEEP_ALT_ROW" ]; then
+    if [ -n "$ALL_DEEP_PANES" ] && case "$ALL_DEEP_PANES" in *" $PANE_ID "*) true ;; *) false ;; esac; then
+      if [ -n "$DEEP_ALT_IDS" ] && case "$DEEP_ALT_IDS" in *" $PANE_ID "*) true ;; *) false ;; esac; then
         run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S 0 2>/dev/null || true
       else
         run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
       fi
-    elif [ -n "$EXTRA_DEEP_PANES" ] && case "$EXTRA_DEEP_PANES" in *" $PANE_ID "*) true ;; *) false ;; esac; then
-      run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S "$DEEP_START" 2>/dev/null || true
     else
       run_tmux -u capture-pane -e -p -J -t "$PANE_ID" -S -120 2>/dev/null || true
     fi
@@ -229,9 +238,14 @@ if [ -n "$PANES_OUT" ]; then
     printf '%s AGENT_META\n' "$S"
     (printf '%s\n---ATM_META_SPLIT---\n%s\n' "$PANES_OUT" "$PS_OUT") | python3 -c {quoted_meta_py} "$HOME" "${{XDG_DATA_HOME:-}}" 2>/dev/null || true
   fi
-  if [ -n "$DEEP_ALT_ROW" ] && command -v python3 >/dev/null 2>&1; then
-    printf '%s HISTORY %s\n' "$S" "$DEEP_PANE_ID"
-    printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$DEEP_ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
+  if [ -n "$DEEP_ALT_ROWS" ] && command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' "$DEEP_ALT_ROWS" | while IFS= read -r ALT_ROW; do
+      [ -n "$ALT_ROW" ] || continue
+      ALT_PANE_ID=$(printf '%s\n' "$ALT_ROW" | awk -F '\t' '{{ print $6 }}')
+      [ -n "$ALT_PANE_ID" ] || continue
+      printf '%s HISTORY %s\n' "$S" "$ALT_PANE_ID"
+      printf '%s\n' "$PS_OUT" | python3 -c {quoted_history_py} "$ALT_ROW" "$HOME" "${{XDG_DATA_HOME:-}}" "{deep_history_limit}" 2>/dev/null || true
+    done
   fi
 fi
 printf '%s END\n' "$S"
@@ -318,18 +332,21 @@ try:
                 q.append(cp)
     all_cmds = [cmd, by_pid.get(pane_pid, "")] + desc
     joined = " ".join(all_cmds).lower()
+    hook_agent = (cols[17] if len(cols) > 17 else "").strip().lower()
     agent = None
-    if "opencode" in joined:
+    if "opencode" in joined or hook_agent == "opencode":
         agent = "opencode"
-    elif re.search(r"(^|[\s/])pi(\s|$)|pi-coding-agent", joined):
+    elif re.search(r"(^|[\s/])pi(\s|$)|pi-coding-agent", joined) or hook_agent == "pi":
         agent = "pi"
-    elif "claude" in joined or ("✳" in title) or re.fullmatch(r"\d+\.\d+\.\d+", cmd):
+    elif re.search(r"(^|[\s/])codex(?:[-_][a-z0-9._-]+)?(?:\.js)?(\s|$)|@openai/codex", joined) or hook_agent == "codex":
+        agent = "codex"
+    elif "claude" in joined or hook_agent == "claude" or ("✳" in title) or re.fullmatch(r"\d+\.\d+\.\d+", cmd):
         agent = "claude"
     if not agent or not cwd:
         sys.exit(0)
     ses_id = None
     for c in all_cmds:
-        m = re.search(r"(?:--session|-s)\s+([A-Za-z0-9._-]+)", c)
+        m = re.search(r"(?:--session|-s|--resume)\s+([A-Za-z0-9._-]+)", c)
         if m:
             ses_id = m.group(1)
             break

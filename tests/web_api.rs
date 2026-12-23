@@ -206,6 +206,7 @@ async fn web_server_enforces_security_serves_spa_and_api_and_sse() {
     assert!(body.contains("attention-list"));
     assert!(body.contains("target-list"));
     assert!(body.contains("session-list"));
+    assert!(body.contains("colors-btn"));
 
     let (css_status, _, css_body) = send_raw_http(
         addr,
@@ -214,6 +215,8 @@ async fn web_server_enforces_security_serves_spa_and_api_and_sse() {
     assert_eq!(css_status, 200);
     assert!(css_body.contains(r#"[data-theme="workspace-light"]"#));
     assert!(css_body.contains("--bg"));
+    assert!(css_body.contains("--term-surface"));
+    assert!(css_body.contains(".term-bg"));
 
     let (js_status, _, js_body) = send_raw_http(
         addr,
@@ -221,6 +224,7 @@ async fn web_server_enforces_security_serves_spa_and_api_and_sse() {
     );
     assert_eq!(js_status, 200);
     assert!(js_body.contains("EventSource"));
+    assert!(js_body.contains("detectDominantCanvasBg"));
 
     // 2. Unauthenticated API call rejected (401).
     let (unauth_status, _, _) = send_raw_http(
@@ -280,6 +284,7 @@ async fn web_server_enforces_security_serves_spa_and_api_and_sse() {
     let cfg_json: serde_json::Value = serde_json::from_str(&cfg_body).expect("config json");
     let themes = cfg_json["themes"].as_array().unwrap();
     assert_eq!(cfg_json["default_theme"], "workspace-light");
+    assert_eq!(cfg_json["preview_colors"], "adapt");
     assert_eq!(themes.len(), 8);
     assert_eq!(themes[0], "workspace-light");
     for dark_theme in [
@@ -590,6 +595,199 @@ async fn web_server_blocks_bare_shell_mutations_with_409_and_accepts_multipart_i
         "unexpected multipart resp: {resp_str}"
     );
 
+    server.shutdown();
+    supervisor.shutdown();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+}
+
+struct MultiPaneDeepWatchTransport {
+    name: String,
+    deep_batches: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl HostTransport for MultiPaneDeepWatchTransport {
+    fn host_name(&self) -> &str {
+        &self.name
+    }
+
+    fn is_local(&self) -> bool {
+        true
+    }
+
+    async fn probe(
+        &self,
+        _capture_panes: &[String],
+        deep_capture: Option<(&str, u32)>,
+    ) -> Result<HostProbeResult> {
+        let batch = deep_capture
+            .map(|(id, _)| vec![id.to_string()])
+            .unwrap_or_default();
+        self.deep_batches.lock().unwrap().push(batch);
+        Ok(self.make_result())
+    }
+
+    async fn probe_multi(
+        &self,
+        _capture_panes: &[String],
+        deep_panes: &[String],
+        _deep_lines: u32,
+    ) -> Result<HostProbeResult> {
+        self.deep_batches.lock().unwrap().push(deep_panes.to_vec());
+        Ok(self.make_result())
+    }
+
+    async fn exec_tmux(&self, _args: &[&str], _stdin_data: Option<&[u8]>) -> Result<String> {
+        Ok(String::new())
+    }
+
+    async fn upload_file(&self, _remote_path: &str, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl MultiPaneDeepWatchTransport {
+    fn make_result(&self) -> HostProbeResult {
+        HostProbeResult {
+            host: self.name.clone(),
+            tmux_version: None,
+            panes: vec![
+                RawPane {
+                    pane_id: "%1".to_string(),
+                    session_name: "work".to_string(),
+                    pane_current_command: "opencode".to_string(),
+                    pane_alternate_on: true,
+                    hook_state: Some("working".to_string()),
+                    hook_agent: Some("opencode".to_string()),
+                    ..RawPane::default()
+                },
+                RawPane {
+                    pane_id: "%5".to_string(),
+                    session_name: "work".to_string(),
+                    pane_current_command: "opencode".to_string(),
+                    pane_alternate_on: true,
+                    hook_state: Some("waiting".to_string()),
+                    hook_agent: Some("opencode".to_string()),
+                    ..RawPane::default()
+                },
+            ],
+            unmanaged_agents: vec![],
+            probed_at: Utc::now(),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_watch_update_with_client_id_replaces_stale_sse_watched_pane() {
+    let config = Arc::new(Config {
+        auto_detect_ssh: false,
+        ..Config::default()
+    });
+    let transport = Arc::new(MultiPaneDeepWatchTransport {
+        name: "local".to_string(),
+        deep_batches: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut supervisor = Supervisor::spawn_with_transports(
+        (*config).clone(),
+        vec![InitialHost {
+            transport: Arc::clone(&transport) as Arc<dyn HostTransport>,
+            ssh_target: None,
+            auto_detected: false,
+            poll_interval: Duration::from_secs(60),
+        }],
+    );
+
+    // Wait for initial probe so both panes exist in snapshot.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if supervisor.snapshot().panes.len() == 2 {
+                break;
+            }
+            let _ = supervisor.snapshot_rx.changed().await;
+        }
+    })
+    .await
+    .expect("initial snapshot");
+
+    let supervisor = Arc::new(supervisor);
+    let server = start_web_server(
+        Arc::clone(&supervisor),
+        Arc::clone(&config),
+        WebServerConfig {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            read_only: false,
+            token: Some("watch-client-id-test-token".to_string()),
+            open_browser: false,
+        },
+    )
+    .await
+    .expect("start server");
+
+    let addr = server.addr;
+    let host_hdr = format!("127.0.0.1:{}", addr.port());
+    let token = &server.token;
+
+    // Open SSE stream watching local:%1 with client_id=tab-1.
+    let mut sse = TcpStream::connect(addr).expect("connect sse");
+    sse.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("sse timeout");
+    sse.write_all(
+        format!(
+            "GET /api/v1/events?client_id=tab-1&watch=local:%251 HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .expect("write sse req");
+    let mut buf = [0u8; 4096];
+    let n = sse.read(&mut buf).expect("read initial sse");
+    assert!(String::from_utf8_lossy(&buf[..n]).contains("event: snapshot"));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if transport
+                .deep_batches
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b == &vec!["%1".to_string()])
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("SSE watch should trigger deep capture for %1");
+
+    // Switch tab-1 to local:%5 without closing the SSE stream.
+    let (st, _, _) = send_raw_http(
+        addr,
+        &format!(
+            "GET /api/v1/panes/local/%255?client_id=tab-1&watch=local:%255 HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(st, 200);
+
+    // Host worker must wake and probe ONLY ["%5"] (not stale ["%1", "%5"]).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if transport
+                .deep_batches
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b == &vec!["%5".to_string()])
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("switching pane with same client_id must replace stale watched pane with %5 only");
+
+    drop(sse);
     server.shutdown();
     supervisor.shutdown();
     tokio::time::sleep(Duration::from_millis(30)).await;

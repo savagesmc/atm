@@ -629,3 +629,140 @@ def test_web_workspace_preserves_dom_nodes_and_clicks_during_rapid_sse_updates(t
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+@pytest.mark.web
+def test_web_workspace_adapts_themed_tui_ansi_colors(tmp_path: Path):
+    """Full-screen themed TUI panes (such as OpenCode) must strip dominant canvas
+    backgrounds, remap neutral dark card surfaces, adapt foreground contrast,
+    and preserve vivid buttons/diffs while letting users cycle Adapt / Theme / Raw.
+    """
+    proc, base_url, token = _start_atm_serve(tmp_path, read_only=False)
+    snapshot = _sample_snapshot()
+    opencode_ansi = "\n".join(
+        [
+            "\x1b[48;2;10;10;10m" + (" " * 80) + "\x1b[0m",
+            "\x1b[48;2;10;10;10m  \x1b[38;2;238;238;238mCompiled \x1b[38;2;127;216;143mgnwDemod\x1b[0m",
+            "\x1b[48;2;20;20;20m\x1b[38;2;92;156;245m┃ \x1b[38;2;238;238;238mUser prompt card   \x1b[0m",
+            "\x1b[48;2;20;20;20m\x1b[38;2;10;10;10m\x1b[48;2;245;167;66m Allow once \x1b[48;2;20;20;20m\x1b[38;2;150;150;150m Reject \x1b[0m",
+        ]
+    )
+    snapshot["panes"][0]["raw"]["captured_ansi"] = opencode_ansi
+
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+                page = ctx.new_page()
+                _install_mock_api_routes(page, snapshot)
+                page.goto(f"{base_url}/?token={token}", wait_until="networkidle")
+
+                # Default Adapt mode strips black canvas bg, remaps dark card bg to theme surface,
+                # darkens white text for Workspace Light, and preserves vivid amber Allow once button.
+                assert page.locator("#colors-btn").inner_text().strip() == "Colors: Adapt"
+                adapt_html = page.locator("#terminal-container").inner_html()
+                assert "background:rgb(10,10,10)" not in adapt_html
+                assert "background:var(--term-surface)" in adapt_html
+                assert "background:rgb(245,167,66)" in adapt_html
+                assert "color:rgb(238,238,238)" not in adapt_html
+
+                # Cycle to Theme mode -> remaps foregrounds to semantic CSS variables.
+                page.locator("#colors-btn").click()
+                assert page.locator("#colors-btn").inner_text().strip() == "Colors: Theme"
+                assert page.evaluate("localStorage.getItem('atm_preview_colors')") == "theme"
+                theme_html = page.locator("#terminal-container").inner_html()
+                assert "color:var(--done)" in theme_html
+                assert "background:rgb(245,167,66)" in theme_html
+
+                # Cycle to Raw (passthrough) -> preserves original agent canvas RGB background.
+                page.locator("#colors-btn").click()
+                assert page.locator("#colors-btn").inner_text().strip() == "Colors: Raw"
+                raw_html = page.locator("#terminal-container").inner_html()
+                assert "background:rgb(10,10,10)" in raw_html
+                assert 'class="term-bg"' in raw_html
+
+                # Reload persists the user's selected preview color mode.
+                page.reload(wait_until="networkidle")
+                assert page.locator("#colors-btn").inner_text().strip() == "Colors: Raw"
+                ctx.close()
+            finally:
+                browser.close()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+@pytest.mark.web
+def test_web_workspace_renders_alt_screen_history_and_preserves_scrollback(tmp_path: Path):
+    """Alternate-screen panes (such as OpenCode) must render `history_text` above the live
+    viewport, keep users scrolled at their reading position during SSE updates, and auto-sync
+    watched panes when switching sessions.
+    """
+    proc, base_url, token = _start_atm_serve(tmp_path, read_only=False)
+    snapshot = _sample_snapshot()
+    history_lines = ["❯ Build the fpga image"] + [f"Earlier history line {i}" for i in range(1, 120)]
+    snapshot["panes"][0]["raw"]["pane_alternate_on"] = True
+    snapshot["panes"][0]["raw"]["history_text"] = "\n".join(history_lines)
+    snapshot["panes"][0]["raw"]["captured_ansi"] = "\n".join(
+        [f"Live viewport line {i}" for i in range(1, 30)]
+    )
+
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+                page = ctx.new_page()
+                page.add_init_script(
+                    """
+                    window.__esInstances = [];
+                    class SpyEventSource extends EventTarget {
+                      constructor(url) {
+                        super();
+                        this.url = url;
+                        this.readyState = 1;
+                        window.__esInstances.push(this);
+                        setTimeout(() => { if (this.onopen) this.onopen(new Event('open')); }, 0);
+                      }
+                      close() { this.readyState = 2; }
+                    }
+                    window.EventSource = SpyEventSource;
+                    """
+                )
+                _install_mock_api_routes(page, snapshot)
+                page.goto(f"{base_url}/?token={token}", wait_until="networkidle")
+
+                term = page.locator("#terminal-container")
+                term_text = term.inner_text()
+                assert "Earlier session history" in term_text
+                assert "Earlier history line 1" in term_text
+                assert "Live terminal viewport" in term_text
+                assert "Live viewport line 29" in term_text
+
+                # Scroll up into history, push a live SSE update, and verify scrollTop stays put.
+                page.evaluate("document.getElementById('terminal-container').scrollTop = 120")
+                updated = json.loads(json.dumps(snapshot))
+                updated["panes"][0]["raw"]["captured_ansi"] += "\nLive viewport line 30"
+                page.evaluate(
+                    """(snap) => {
+                      window.__esInstances[0].dispatchEvent(
+                        new MessageEvent('snapshot', { data: JSON.stringify(snap) })
+                      );
+                    }""",
+                    updated,
+                )
+                scroll_top = page.evaluate("document.getElementById('terminal-container').scrollTop")
+                assert abs(scroll_top - 120) <= 2, f"scrollback jumped on live SSE update: {scroll_top}"
+                ctx.close()
+            finally:
+                browser.close()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()

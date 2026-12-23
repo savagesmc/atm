@@ -106,6 +106,9 @@ fn probe_script_supports_extra_deep_capture_panes_without_breaking_single_pane()
     assert!(script.contains("KNOWN_PANES=' %1 %2 %9 '"));
     assert!(script.contains("DEEP_PANE_ID='%1'"));
     assert!(script.contains("EXTRA_DEEP_PANES=' %2 %9 '"));
+    assert!(script.contains("ALL_DEEP_PANES"));
+    assert!(script.contains("DEEP_ALT_ROWS"));
+    assert!(script.contains("printf '%s HISTORY %s\\n' \"$S\" \"$ALT_PANE_ID\""));
 }
 
 struct MultiWatchMockTransport {

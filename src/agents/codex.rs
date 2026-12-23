@@ -1,4 +1,4 @@
-use crate::agents::{AgentLaunchSpec, AgentPlugin, CommandLineView};
+use crate::agents::{AgentLaunchSpec, AgentPlugin, AgentProbeSpec, CommandLineView};
 use crate::detector::parsers::codex::CodexParser;
 use crate::detector::parsers::{AgentParser, HeuristicAssessment};
 use crate::model::{AgentKind, RawPane};
@@ -18,6 +18,14 @@ impl AgentPlugin for CodexPlugin {
 
     fn parse_state(&self, pane: &RawPane, plain_lines: &[String]) -> HeuristicAssessment {
         CodexParser.parse(pane, plain_lines)
+    }
+
+    fn probe_spec(&self) -> Option<AgentProbeSpec> {
+        Some(AgentProbeSpec {
+            agent_id: "codex",
+            metadata_py: None,
+            history_py: Some(include_str!("probes/codex_history.py")),
+        })
     }
 
     fn launch_spec(&self) -> Option<AgentLaunchSpec> {

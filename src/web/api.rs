@@ -67,18 +67,19 @@ impl WebAppState {
         }
     }
 
-    fn set_client_watched(&self, client_id: u64, panes: HashSet<PaneKey>) {
+    fn set_client_watched(&self, client_id: String, panes: HashSet<PaneKey>) {
         let union = self.watched_registry.set(client_id, panes);
         self.supervisor.set_watched_panes(union);
     }
 
-    fn remove_client_watched(&self, client_id: u64) {
+    fn remove_client_watched(&self, client_id: &str) {
         let union = self.watched_registry.remove(client_id);
         self.supervisor.set_watched_panes(union);
     }
 
-    fn note_inspected_panes(&self, panes: HashSet<PaneKey>) {
-        let union = self.watched_registry.set(0, panes);
+    fn note_inspected_panes(&self, client_id: Option<&str>, panes: HashSet<PaneKey>) {
+        let slot = normalize_client_id(client_id).unwrap_or_else(|| "default".to_string());
+        let union = self.watched_registry.set(slot, panes);
         self.supervisor.set_watched_panes(union);
     }
 }
@@ -86,15 +87,16 @@ impl WebAppState {
 #[derive(Default)]
 struct WatchedPanesRegistry {
     next_id: AtomicU64,
-    by_client: Mutex<HashMap<u64, HashSet<PaneKey>>>,
+    by_client: Mutex<HashMap<String, HashSet<PaneKey>>>,
 }
 
 impl WatchedPanesRegistry {
-    fn alloc_client_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    fn alloc_client_id(&self) -> String {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("sse-{id}")
     }
 
-    fn set(&self, client_id: u64, panes: HashSet<PaneKey>) -> HashSet<PaneKey> {
+    fn set(&self, client_id: String, panes: HashSet<PaneKey>) -> HashSet<PaneKey> {
         let mut guard = self.by_client.lock().unwrap_or_else(|e| e.into_inner());
         if panes.is_empty() {
             guard.remove(&client_id);
@@ -104,18 +106,33 @@ impl WatchedPanesRegistry {
         Self::union(&guard)
     }
 
-    fn remove(&self, client_id: u64) -> HashSet<PaneKey> {
+    fn remove(&self, client_id: &str) -> HashSet<PaneKey> {
         let mut guard = self.by_client.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&client_id);
+        guard.remove(client_id);
         Self::union(&guard)
     }
 
-    fn union(map: &HashMap<u64, HashSet<PaneKey>>) -> HashSet<PaneKey> {
+    fn union(map: &HashMap<String, HashSet<PaneKey>>) -> HashSet<PaneKey> {
         let mut out = HashSet::new();
         for set in map.values() {
             out.extend(set.iter().cloned());
         }
         out
+    }
+}
+
+fn normalize_client_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
     }
 }
 
@@ -257,10 +274,11 @@ fn handle_sse_stream(
     state: Arc<WebAppState>,
     rt: tokio::runtime::Handle,
 ) {
-    let client_id = state.watched_registry.alloc_client_id();
+    let client_id = normalize_client_id(req.query_param("client_id"))
+        .unwrap_or_else(|| state.watched_registry.alloc_client_id());
     let watched = parse_watch_param(req.query_param("watch"));
     if !watched.is_empty() {
-        state.set_client_watched(client_id, watched);
+        state.set_client_watched(client_id.clone(), watched);
     }
 
     let mut snapshot_rx = state.supervisor.snapshot_rx.clone();
@@ -283,12 +301,12 @@ fn handle_sse_stream(
          event: snapshot\ndata: {initial_json}\n\n"
     );
     if stream.write_all(first_chunk.as_bytes()).is_err() || stream.flush().is_err() {
-        state.remove_client_watched(client_id);
+        state.remove_client_watched(&client_id);
         return;
     }
 
     if *shutdown_rx.borrow() {
-        state.remove_client_watched(client_id);
+        state.remove_client_watched(&client_id);
         return;
     }
 
@@ -334,7 +352,7 @@ fn handle_sse_stream(
         }
     });
 
-    state.remove_client_watched(client_id);
+    state.remove_client_watched(&client_id);
 }
 
 fn write_sse_event<T: serde::Serialize>(
@@ -447,7 +465,7 @@ fn handle_get_pane(
     let key = PaneKey::new(host, pane_id);
     let mut watched = parse_watch_param(req.query_param("watch"));
     watched.insert(key.clone());
-    state.note_inspected_panes(watched);
+    state.note_inspected_panes(req.query_param("client_id"), watched);
     let snap = state.supervisor.snapshot();
     let Some(pane) = snap.panes.iter().find(|p| p.key == key) else {
         return HttpResponse::error(404, "Not Found", "pane not found");
