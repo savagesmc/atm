@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: staging-release
+  group: staging-release-${{ github.event.workflow_run.event || 'push' }}
   cancel-in-progress: true
 
 permissions:
