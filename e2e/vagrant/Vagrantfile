@@ -13,6 +13,7 @@
 #                             Defaults to https://registry.vagrant.gusztavvargadr.me
 #                             when ATM_WIN_BOX starts with "gusztavvargadr/".
 #   ATM_VAGRANT_COMM          Communicator: "winrm" (default) or "ssh".
+#   ATM_WIN_VM_NAME           Hypervisor VM name (default: atm-e2e-windows).
 #   ATM_WIN_CPUS              Guest vCPU count (default: 4).
 #   ATM_WIN_MEMORY            Guest RAM in MB (default: 6144).
 #   ATM_LIBVIRT_STORAGE_POOL  Optional libvirt storage pool name (default: "default").
@@ -29,6 +30,7 @@ WIN_BOX_SERVER_URL = ENV.fetch("ATM_WIN_BOX_SERVER_URL", DEFAULT_BOX_SERVER_URL)
 WIN_CPUS = Integer(ENV.fetch("ATM_WIN_CPUS", "4"))
 WIN_MEMORY = Integer(ENV.fetch("ATM_WIN_MEMORY", "6144"))
 COMM = ENV.fetch("ATM_VAGRANT_COMM", "winrm")
+WIN_VM_NAME = ENV.fetch("ATM_WIN_VM_NAME", "atm-e2e-windows")
 
 # Work around a vagrant-parallels + WinRM bug where Parallels reports an IPv6
 # address (fe80:: / fdb2::) before IPv4 DHCP finishes, crashing Ruby's URI.parse
@@ -83,7 +85,7 @@ Vagrant.configure("2") do |config|
     # Parallels Shared Network exposes a direct guest IP, so default WinRM host
     # forwarded ports are unnecessary and avoid host port-collision false positives.
     win.vm.provider "parallels" do |prl, override|
-      prl.name = "atm-e2e-windows"
+      prl.name = WIN_VM_NAME
       prl.cpus = WIN_CPUS
       prl.memory = WIN_MEMORY
       prl.update_guest_tools = false
@@ -93,7 +95,7 @@ Vagrant.configure("2") do |config|
 
     # VirtualBox (x86_64 macOS / Linux / Windows hosts).
     win.vm.provider "virtualbox" do |vb|
-      vb.name = "atm-e2e-windows"
+      vb.name = WIN_VM_NAME
       vb.cpus = WIN_CPUS
       vb.memory = WIN_MEMORY
       vb.gui = false

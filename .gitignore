@@ -10,3 +10,6 @@ __pycache__/
 *.box
 e2e/vagrant/.vagrant/
 e2e/vagrant/.ephemeral/
+e2e/vagrant/packer/output/
+e2e/vagrant/packer/packer_cache/
+e2e/vagrant/.vagrant-*/

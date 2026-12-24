@@ -183,9 +183,11 @@ if (-not (Test-Path (Join-Path $venvDir "Scripts\python.exe"))) {
     & $pythonExe -m venv $venvDir
     if ($LASTEXITCODE -ne 0) { throw "python -m venv failed" }
 }
-$venvPip = Join-Path $venvDir "Scripts\pip.exe"
-& $venvPip install --upgrade pip
-& $venvPip install --upgrade "pytest>=8.3,<10" "pyte>=0.8.2,<1" "pywinpty>=2.0.14,<4"
+$venvPython = Join-Path $venvDir "Scripts\python.exe"
+# pip.exe cannot replace itself on Windows; upgrade it through python -m pip.
+& $venvPython -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) { throw "pip self-upgrade in $venvDir failed" }
+& $venvPython -m pip install --upgrade "pytest>=8.3,<10" "pyte>=0.8.2,<1" "pywinpty>=2.0.14,<4"
 if ($LASTEXITCODE -ne 0) {
     throw "pip install for Windows E2E dependencies failed"
 }

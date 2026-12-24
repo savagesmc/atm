@@ -15,7 +15,7 @@ Simulated agent binaries run inside real `tmux` sessions across local and remote
 - `docker/docker-compose.win-bridge.yml`: Exposes `remote-ubuntu` and `remote-fedora` SSH and control ports to a local Vagrant Windows VM.
 - `docker/pkg-smoke.sh`: Builds `.deb` and `.rpm` packages in Docker and verifies clean installation on Ubuntu and Fedora.
 - `vagrant/Vagrantfile`: Provisions a Windows VM (Parallels on Apple Silicon, VirtualBox/VMware/libvirt on x86_64) for local Windows E2E runs.
-- `vagrant/package-parallels-box.sh`: Packages a stopped Parallels Windows VM into a `.box` archive and registers it with Vagrant.
+- `vagrant/packer/`: Packer build for a clean Windows 11 ARM64 Parallels box (`build-box.sh`).
 - `vagrant/provision-windows.ps1`: Installs Rust, Python (`pytest`, `pyte`, `pywinpty`), Git, .NET SDK, WiX v5, and OpenSSH client inside Windows.
 - `vagrant/msi-smoke.ps1`: Builds `packaging/windows/atm.wxs`, installs silently via `msiexec`, verifies `PATH` and `atm.exe`, and uninstalls cleanly.
 - `vagrant/run-windows-e2e.ps1`: Runs Windows build, MSI smoke test, and `test_windows_e2e.py` in Vagrant or GitHub Actions.
@@ -79,11 +79,36 @@ The default Windows box is `parallels/windows-11-arm64` on arm64 and `gusztavvar
 Set `ATM_WIN_BOX` to override the box name.
 `ATM_WIN_BOX_SERVER_URL` defaults to `https://registry.vagrant.gusztavvargadr.me` for `gusztavvargadr/*` boxes and can be overridden for other registries.
 
-To package an existing stopped Parallels Windows 11 VM into `parallels/windows-11-arm64`:
+#### Build the `parallels/windows-11-arm64` box (Apple Silicon)
 
-```sh
-./e2e/vagrant/package-parallels-box.sh "win11-vagrant-base"
+`vagrant/packer/build-box.sh` builds the box from a clean Microsoft ISO with Packer.
+The box contains a local `vagrant` account (password `vagrant`), WinRM, and the toolchain from `provision-windows.ps1`: Git, Python 3.12, .NET 8 SDK, WiX v5, MSVC Build Tools with the Windows SDK, and Rust.
+Bundled consumer apps, OneDrive, Copilot, widgets, search indexing, and hibernation are removed or disabled.
+Parallels host integration (shared folders, shared profile, clipboard) is off.
+Windows Update does not reboot the VM automatically.
+
+1. Download the Windows 11 ARM64 ISO from <https://www.microsoft.com/software-download/windows11arm64>.
+2. Destroy the existing E2E VM (`cd e2e/vagrant && vagrant destroy -f`). It is a linked clone of the box that the build replaces.
+3. Build and register the box (about 20 to 40 minutes):
+
+   ```sh
+   brew install packer
+   ./e2e/vagrant/packer/build-box.sh ~/Downloads/Win11_ARM64.iso
+   ```
+
+4. Delete `e2e/vagrant/packer/output/` after `vagrant box add` completes.
+
+The box installs Windows 11 Pro with the Microsoft generic installation key and is not activated.
+An unactivated box builds and runs tests normally.
+To activate it with your own key, run this in an elevated prompt inside the VM:
+
+```powershell
+slmgr /ipk XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
+slmgr /ato
 ```
+
+A retail key is valid on one installation at a time.
+Each `vagrant destroy` and `vagrant up` creates a VM with new hardware IDs, so the activation can stop after a rebuild.
 
 Start bridged Linux SSH containers and run the full Windows ConPTY, MSI, and remote SSH suite inside the VM:
 
@@ -96,6 +121,7 @@ Override defaults with environment variables when needed:
 - `ATM_VAGRANT_PROVIDER`: Hypervisor override (`parallels`, `libvirt`, `virtualbox`, `vmware_desktop`).
 - `ATM_SSH_BRIDGE_HOST`: Host IP reachable from the Windows guest (`10.211.55.2` for Parallels, `192.168.121.1` or the active `vagrant-libvirt` gateway for libvirt, `10.0.2.2` for VirtualBox).
 - `ATM_VAGRANT_COMM`: Vagrant communicator (`winrm` default, or `ssh`).
+- `ATM_WIN_VM_NAME`: Hypervisor VM name (`atm-e2e-windows` default). Use a different name with `VAGRANT_DOTFILE_PATH` to run a second box next to the default one.
 - `ATM_LIBVIRT_STORAGE_POOL`: Libvirt storage pool name for VM disk volumes (uses libvirt `default` when unset).
 - `ATM_LIBVIRT_NET`: Libvirt management subnet CIDR (uses `192.168.121.0/24` when unset).
 - `ATM_WIN_UBUNTU_PORT` / `ATM_WIN_FEDORA_PORT` / `ATM_WIN_FEDORA_CTRL_PORT`: Host bridge ports (defaults `2221`, `2222`, `2223`).
